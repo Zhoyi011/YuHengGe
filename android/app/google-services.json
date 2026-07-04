@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "1071172219377",
+    "project_id": "secret-reading",
+    "storage_bucket": "secret-reading.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1071172219377:android:3c834d65937d84063f1450",
+        "android_client_info": {
+          "package_name": "secret.reading"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "1071172219377-vq0o1lai3an9oqkh8r7p416laplhm9ag.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDnsibGcRtiT_4EmfkT5K3wDky_OkZzBJU"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "1071172219377-vq0o1lai3an9oqkh8r7p416laplhm9ag.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

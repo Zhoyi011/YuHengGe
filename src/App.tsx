@@ -430,18 +430,22 @@ export default function App() {
 
   // Sync state changes with the browser URL
   useEffect(() => {
-    if (route === 'home') {
-      window.history.pushState(null, '', '/');
-    } else if (route === 'bookshelf') {
-      window.history.pushState(null, '', '/bookshelf');
-    } else if (route === 'messages') {
-      window.history.pushState(null, '', '/messages');
-    } else if (route === 'profile') {
-      window.history.pushState(null, '', '/profile');
-    } else if (route === 'admin') {
-      window.history.pushState(null, '', '/admin');
-    } else if (route === 'settings') {
-      window.history.pushState(null, '', '/settings');
+    try {
+      if (route === 'home') {
+        window.history.pushState(null, '', '/');
+      } else if (route === 'bookshelf') {
+        window.history.pushState(null, '', '/bookshelf');
+      } else if (route === 'messages') {
+        window.history.pushState(null, '', '/messages');
+      } else if (route === 'profile') {
+        window.history.pushState(null, '', '/profile');
+      } else if (route === 'admin') {
+        window.history.pushState(null, '', '/admin');
+      } else if (route === 'settings') {
+        window.history.pushState(null, '', '/settings');
+      }
+    } catch (e) {
+      console.warn("History pushState is not supported or blocked in this environment:", e);
     }
   }, [route]);
 
