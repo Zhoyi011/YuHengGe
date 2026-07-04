@@ -3,7 +3,8 @@ import { motion, AnimatePresence } from 'motion/react';
 import { 
   X, Smartphone, Download, CheckCircle2, AlertTriangle, Loader2, 
   Copy, Check, Shield, Cpu, Layers, Sparkles, Wifi, 
-  Share, Plus, Compass, AlertCircle, Info, ChevronRight, HelpCircle
+  Share, Plus, Compass, AlertCircle, Info, ChevronRight, HelpCircle,
+  Laptop, Monitor
 } from 'lucide-react';
 
 interface DownloadAndroidModalProps {
@@ -13,11 +14,17 @@ interface DownloadAndroidModalProps {
 }
 
 type ModeType = 'pwa' | 'apk';
-type BrowserTab = 'chrome' | 'safari' | 'wechat' | 'others';
+type BrowserTab = 'desktop' | 'chrome' | 'safari' | 'wechat' | 'others';
 
 export default function DownloadAndroidModal({ isOpen, onClose, deferredPrompt }: DownloadAndroidModalProps) {
   const [activeMode, setActiveMode] = useState<ModeType>('pwa');
-  const [activeTab, setActiveTab] = useState<BrowserTab>('chrome');
+  const [activeTab, setActiveTab] = useState<BrowserTab>(() => {
+    if (typeof window !== 'undefined') {
+      const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+      return isMobile ? 'chrome' : 'desktop';
+    }
+    return 'chrome';
+  });
   const [copied, setCopied] = useState(false);
   const [isPromptAvailable, setIsPromptAvailable] = useState(false);
   const [isSwActive, setIsSwActive] = useState(false);
@@ -162,7 +169,7 @@ export default function DownloadAndroidModal({ isOpen, onClose, deferredPrompt }
                   <div className="flex items-center gap-2">
                     <Sparkles className="h-4 w-4 text-indigo-400 shrink-0 animate-pulse" />
                     <p className="text-[11px] text-indigo-200 font-semibold leading-relaxed">
-                      检测到您的浏览器完美支持「一键极速安装」，可直接在手机屏幕上生成图标！
+                      检测到您的浏览器完美支持「一键极速安装」，可以直接安装至您的电脑桌面或手机屏幕！
                     </p>
                   </div>
                   <button
@@ -272,7 +279,18 @@ export default function DownloadAndroidModal({ isOpen, onClose, deferredPrompt }
               </div>
 
               {/* Multi-Browser Switch Tabs */}
-              <div className="flex border-b border-zinc-800 bg-zinc-950/20 px-2 pt-2 gap-1 overflow-x-auto">
+              <div className="flex border-b border-zinc-800 bg-zinc-950/20 px-2 pt-2 gap-1 overflow-x-auto font-sans scrollbar-none">
+                <button
+                  onClick={() => setActiveTab('desktop')}
+                  className={`px-4 py-2.5 text-xs font-bold transition-all rounded-t-xl flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                    activeTab === 'desktop'
+                      ? 'bg-zinc-900 text-indigo-400 border-t-2 border-indigo-500'
+                      : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/30'
+                  }`}
+                >
+                  <Monitor className="h-3.5 w-3.5" />
+                  <span>1. 电脑端 Chrome/Edge (PWA)</span>
+                </button>
                 <button
                   onClick={() => setActiveTab('chrome')}
                   className={`px-4 py-2.5 text-xs font-bold transition-all rounded-t-xl flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
@@ -282,7 +300,7 @@ export default function DownloadAndroidModal({ isOpen, onClose, deferredPrompt }
                   }`}
                 >
                   <Compass className="h-3.5 w-3.5" />
-                  <span>1. 安卓主流浏览器 (Chrome等)</span>
+                  <span>2. 安卓主流浏览器 (Chrome等)</span>
                 </button>
                 <button
                   onClick={() => setActiveTab('safari')}
@@ -293,7 +311,7 @@ export default function DownloadAndroidModal({ isOpen, onClose, deferredPrompt }
                   }`}
                 >
                   <Share className="h-3.5 w-3.5" />
-                  <span>2. 苹果 iPhone (Safari)</span>
+                  <span>3. 苹果 iPhone (Safari)</span>
                 </button>
                 <button
                   onClick={() => setActiveTab('wechat')}
@@ -304,7 +322,7 @@ export default function DownloadAndroidModal({ isOpen, onClose, deferredPrompt }
                   }`}
                 >
                   <AlertCircle className="h-3.5 w-3.5" />
-                  <span>3. 微信/QQ 无法直接安装</span>
+                  <span>4. 微信/QQ 无法直接安装</span>
                 </button>
                 <button
                   onClick={() => setActiveTab('others')}
@@ -315,12 +333,90 @@ export default function DownloadAndroidModal({ isOpen, onClose, deferredPrompt }
                   }`}
                 >
                   <Smartphone className="h-3.5 w-3.5" />
-                  <span>4. 国产系统自带浏览器</span>
+                  <span>5. 国产系统自带浏览器</span>
                 </button>
               </div>
 
               {/* Guide Details Container */}
               <div className="p-6 text-left space-y-6">
+
+                {/* TAB 0: Desktop Chrome / Edge Standard */}
+                {activeTab === 'desktop' && (
+                  <div className="space-y-4 animate-fade-in">
+                    <div className="p-3.5 bg-indigo-500/5 border border-indigo-500/10 rounded-xl">
+                      <h4 className="text-xs font-bold text-indigo-300 mb-1">
+                        💻 电脑端 Chrome / Edge 极速安装指南 (Windows/Mac/Linux)
+                      </h4>
+                      <p className="text-[11px] text-zinc-400 leading-relaxed font-medium">
+                        电脑端 Chrome/Edge 浏览器原生支持 PWA 应用安装。安装后将获得独立无边框窗口运行体验，完美媲美原生的桌面客户端软件，安全且不占用任何多余内存：
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 pt-1">
+                      
+                      <div className="p-4 bg-zinc-950/35 border border-zinc-800 rounded-xl flex flex-col justify-between animate-fade-in">
+                        <div>
+                          <div className="flex justify-between items-center mb-3">
+                            <span className="text-[10px] bg-indigo-500/10 text-indigo-400 font-bold px-2 py-0.5 rounded-full border border-indigo-500/15">方式一</span>
+                            <Sparkles className="h-4 w-4 text-indigo-400 animate-pulse" />
+                          </div>
+                          <p className="text-[11px] font-bold text-zinc-200 mb-1">弹窗一键安装 (极力推荐)</p>
+                          <p className="text-[10px] text-zinc-400 leading-relaxed">
+                            若您使用的是现代浏览器且没有处于安全沙箱中，可以直接点击本弹窗上方的 <strong className="text-indigo-400">「一键直接安装」</strong> 按钮，浏览器会自动唤出系统级确认安装浮窗，点击“安装”即可。
+                          </p>
+                        </div>
+                        <div className="mt-3">
+                          {isPromptAvailable ? (
+                            <button
+                              onClick={handleNativeInstall}
+                              className="w-full py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-lg text-[10px] transition-colors cursor-pointer flex items-center justify-center gap-1 shadow-sm"
+                            >
+                              <Plus className="h-3 w-3" />
+                              <span>一键直接安装</span>
+                            </button>
+                          ) : (
+                            <div className="w-full py-1.5 bg-zinc-850 text-zinc-500 text-center rounded-lg text-[10px] border border-zinc-800 font-medium select-none">
+                              暂无一键提示 (请看方式二/三)
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="p-4 bg-zinc-950/35 border border-zinc-800 rounded-xl flex flex-col justify-between">
+                        <div>
+                          <div className="flex justify-between items-center mb-3">
+                            <span className="text-[10px] bg-indigo-500/10 text-indigo-400 font-bold px-2 py-0.5 rounded-full border border-indigo-500/15">方式二</span>
+                            <Laptop className="h-4 w-4 text-zinc-500" />
+                          </div>
+                          <p className="text-[11px] font-bold text-zinc-200 mb-1">地址栏一键安装</p>
+                          <p className="text-[10px] text-zinc-400 leading-relaxed">
+                            在浏览器的顶部<strong>地址栏右侧</strong>（即收藏夹五角星左侧），会有一个类似 <strong className="text-zinc-200">“小电脑与向下箭头”</strong> 或 <strong className="text-indigo-400">“安装”</strong> 标志的图标，点击它后在弹出的确认框中选择 <strong className="text-zinc-200">「安装」</strong> 即可。
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="p-4 bg-zinc-950/35 border border-zinc-800 rounded-xl flex flex-col justify-between">
+                        <div>
+                          <div className="flex justify-between items-center mb-3">
+                            <span className="text-[10px] bg-emerald-500/10 text-emerald-400 font-bold px-2 py-0.5 rounded-full border border-emerald-500/15">方式三</span>
+                            <div className="flex gap-0.5 bg-zinc-800 px-1.5 py-1 rounded-md text-[9px] font-mono text-zinc-300 font-bold items-center select-none">
+                              <span className="text-zinc-400">⋮</span> 菜单
+                            </div>
+                          </div>
+                          <p className="text-[11px] font-bold text-zinc-200 mb-1">通过浏览器菜单安装</p>
+                          <p className="text-[10px] text-zinc-400 leading-relaxed">
+                            点击浏览器右上角的三个点 <strong className="text-zinc-200">「⋮」菜单</strong>，寻找并点击 <strong className="text-indigo-400">「安装私密阅读专栏...」</strong> 或选择 <strong className="text-zinc-200">「保存并分享」 ➜ 「安装 页面为应用」</strong> 选项。
+                          </p>
+                        </div>
+                      </div>
+
+                    </div>
+
+                    <div className="p-3 bg-zinc-950/40 rounded-xl border border-zinc-800/80 text-[10.5px] text-zinc-400 leading-relaxed font-medium">
+                      💡 <strong>安装后的独立运行优势：</strong> 页面会完全脱离普通浏览器的多标签页束缚，享有属于自己的图标和独立的无边框极简窗口。它不仅能极大节省内存和 CPU 开销，还支持将图标直接拖放到系统任务栏，随时一键秒开，体验丝滑流畅！
+                    </div>
+                  </div>
+                )}
                 
                 {/* TAB 1: Chrome & Android Standard */}
                 {activeTab === 'chrome' && (
