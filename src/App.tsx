@@ -48,6 +48,13 @@ export default function App() {
   const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
   const [showDownloadModal, setShowDownloadModal] = useState(false);
   const [showFloatBanner, setShowFloatBanner] = useState(false);
+  const [isStandalone, setIsStandalone] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      return window.matchMedia('(display-mode: standalone)').matches || 
+             (window.navigator as any).standalone === true;
+    }
+    return false;
+  });
   const [isOnline, setIsOnline] = useState(() => typeof navigator !== 'undefined' ? navigator.onLine : true);
 
   // Monitor network connection status for premium offline layout updates
@@ -71,13 +78,54 @@ export default function App() {
     }
   }, [user]);
 
+  // Listen for changes in PWA standalone display mode to dynamically show/hide installation components
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    
+    const mediaQuery = window.matchMedia('(display-mode: standalone)');
+    const handleMediaChange = (e: MediaQueryListEvent) => {
+      const standalone = e.matches;
+      setIsStandalone(standalone);
+      if (standalone) {
+        setShowFloatBanner(false);
+        setShowDownloadModal(false);
+      }
+    };
+    
+    // Modern browsers
+    if (mediaQuery.addEventListener) {
+      mediaQuery.addEventListener('change', handleMediaChange);
+    } else {
+      // Legacy support
+      mediaQuery.addListener(handleMediaChange);
+    }
+    
+    // Check initially on mount
+    const checkStandalone = () => {
+      const standalone = mediaQuery.matches || (window.navigator as any).standalone === true;
+      setIsStandalone(standalone);
+      if (standalone) {
+        setShowFloatBanner(false);
+        setShowDownloadModal(false);
+      }
+    };
+    checkStandalone();
+    
+    return () => {
+      if (mediaQuery.removeEventListener) {
+        mediaQuery.removeEventListener('change', handleMediaChange);
+      } else {
+        mediaQuery.removeListener(handleMediaChange);
+      }
+    };
+  }, []);
+
   // Catch Android PWA installation prompt
   useEffect(() => {
     const handleBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();
       setDeferredPrompt(e);
       // Automatically show the install float widget when the browser triggers the beforeinstallprompt event
-      const isStandalone = window.matchMedia('(display-mode: standalone)').matches;
       const isDismissed = safeLocalStorage.getItem('secret_pwa_dismissed') === 'true';
       if (!isStandalone && !isDismissed) {
         setShowFloatBanner(true);
@@ -87,11 +135,10 @@ export default function App() {
     return () => {
       window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
     };
-  }, []);
+  }, [isStandalone]);
 
   // Delay trigger float banner if not already installed as a standalone app, and has not been dismissed
   useEffect(() => {
-    const isStandalone = window.matchMedia('(display-mode: standalone)').matches;
     const isDismissed = safeLocalStorage.getItem('secret_pwa_dismissed') === 'true';
     if (!isStandalone && !isDismissed && !showFloatBanner) {
       const timer = setTimeout(() => {
@@ -99,7 +146,7 @@ export default function App() {
       }, 5000); // Wait 5 seconds after loading
       return () => clearTimeout(timer);
     }
-  }, [showFloatBanner]);
+  }, [isStandalone, showFloatBanner]);
 
   useEffect(() => {
     if (route !== 'post-detail') {
@@ -832,13 +879,15 @@ export default function App() {
                 <span>智能客服</span>
               </button>
 
-              <button
-                onClick={() => setShowDownloadModal(true)}
-                className="hidden md:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all bg-emerald-50 text-emerald-700 hover:bg-emerald-100/85 border border-emerald-200/50 cursor-pointer shadow-3xs"
-              >
-                <Smartphone className="h-3.5 w-3.5 text-emerald-650 animate-pulse" />
-                <span>下載 Android App 📱</span>
-              </button>
+              {!isStandalone && (
+                <button
+                  onClick={() => setShowDownloadModal(true)}
+                  className="hidden md:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all bg-emerald-50 text-emerald-700 hover:bg-emerald-100/85 border border-emerald-200/50 cursor-pointer shadow-3xs"
+                >
+                  <Smartphone className="h-3.5 w-3.5 text-emerald-650 animate-pulse" />
+                  <span>下載 Android App 📱</span>
+                </button>
+              )}
 
               {user.role === 'owner' && (
                 <button
@@ -1135,13 +1184,15 @@ export default function App() {
                     <span>智能客服</span>
                   </button>
 
-                  <button
-                    onClick={() => { setShowDownloadModal(true); setIsMobileMenuOpen(false); }}
-                    className="w-full flex items-center gap-3 px-4 py-3 rounded-xl text-xs font-bold transition-all bg-emerald-50 text-emerald-700 hover:bg-emerald-100/80 cursor-pointer border border-emerald-100"
-                  >
-                    <Smartphone className="h-4.5 w-4.5 text-emerald-650 animate-pulse" />
-                    <span>下載 Android App 📱</span>
-                  </button>
+                  {!isStandalone && (
+                    <button
+                      onClick={() => { setShowDownloadModal(true); setIsMobileMenuOpen(false); }}
+                      className="w-full flex items-center gap-3 px-4 py-3 rounded-xl text-xs font-bold transition-all bg-emerald-50 text-emerald-700 hover:bg-emerald-100/80 cursor-pointer border border-emerald-100"
+                    >
+                      <Smartphone className="h-4.5 w-4.5 text-emerald-650 animate-pulse" />
+                      <span>下載 Android App 📱</span>
+                    </button>
+                  )}
 
                   {user.role === 'owner' && (
                     <button
@@ -1294,7 +1345,7 @@ export default function App() {
 
       {/* Premium Floating 'Install to Desktop' Widget */}
       <AnimatePresence>
-        {showFloatBanner && (
+        {!isStandalone && showFloatBanner && (
           <motion.div
             initial={{ opacity: 0, scale: 0.8, y: 50 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
