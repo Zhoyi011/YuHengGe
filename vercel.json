@@ -26,6 +26,8 @@
     }
   ],
   "rewrites": [
+    { "source": "/(icon-192.png|icon-512.png|manifest.json|sw.js|secret-reading.apk)", "destination": "/$1" },
+    { "source": "/assets/(.*)", "destination": "/assets/$1" },
     { "source": "/(.*)", "destination": "/index.html" }
   ]
 }
