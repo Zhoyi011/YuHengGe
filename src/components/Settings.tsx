@@ -20,6 +20,7 @@ export default function Settings({ user, onBack }: SettingsProps) {
   const [isSaved, setIsSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mongoDoc, setMongoDoc] = useState<MongoUserDoc | null>(null);
+  const [resetSuccess, setResetSuccess] = useState(false);
 
   // Pre-fill fields with user data and fetch MongoDB state
   useEffect(() => {
@@ -206,6 +207,32 @@ export default function Settings({ user, onBack }: SettingsProps) {
               />
               <div className="w-11 h-6 bg-gray-200 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-0.5 after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-600"></div>
             </label>
+          </div>
+
+          {/* R18 Warnings Reset Choice */}
+          <div className="bg-gray-50/55 p-4 rounded-2xl border border-gray-100/80 space-y-2 text-left">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <h4 className="text-xs font-bold text-gray-700">重置 R18 敏感提示警告</h4>
+                <p className="text-[10px] text-gray-400 leading-normal">如果您之前设置了“今天不再提醒”或“不再提醒（永久）”，您可以在此手动清除，重新启用敏感提示。</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  localStorage.removeItem('r18_warning_dismiss_date');
+                  localStorage.removeItem('r18_warning_dismiss_permanent');
+                  setResetSuccess(true);
+                  setTimeout(() => setResetSuccess(false), 2000);
+                }}
+                className={`px-3 py-1.5 border text-[10px] font-bold rounded-lg transition-colors shadow-2xs cursor-pointer shrink-0 ${
+                  resetSuccess 
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-600' 
+                    : 'bg-white border-gray-200 text-gray-600 hover:text-indigo-600 hover:border-indigo-600'
+                }`}
+              >
+                {resetSuccess ? '已重置成功 ✓' : '重置提示选项'}
+              </button>
+            </div>
           </div>
 
           {/* Image Upload Widget */}

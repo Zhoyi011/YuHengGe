@@ -633,6 +633,21 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
   // Expanded state for R18 content
   const [isR18Expanded, setIsR18Expanded] = useState(false);
   const [showR18Warning, setShowR18Warning] = useState(false);
+  const [dismissToday, setDismissToday] = useState(false);
+  const [dismissPermanent, setDismissPermanent] = useState(false);
+
+  // Check if R18 warning is dismissed (today or permanently)
+  const shouldShowR18Warning = () => {
+    if (typeof window === 'undefined') return false;
+    const permanent = safeLocalStorage.getItem('r18_warning_dismiss_permanent') === 'true';
+    if (permanent) return false;
+    
+    const todayStr = new Date().toLocaleDateString();
+    const dailyDismissDate = safeLocalStorage.getItem('r18_warning_dismiss_date');
+    if (dailyDismissDate === todayStr) return false;
+    
+    return true;
+  };
 
   // Bookmark / Bookshelf state
   const [bookmarkState, setBookmarkState] = useState<'none' | 'want' | 'reading' | 'read'>('none');
@@ -817,7 +832,14 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
           setPost(fullPost);
 
           if (loadedData.isR18) {
-            setShowR18Warning(true);
+            const warningNeeded = shouldShowR18Warning();
+            if (warningNeeded) {
+              setShowR18Warning(true);
+              setIsR18Expanded(false);
+            } else {
+              setShowR18Warning(false);
+              setIsR18Expanded(true);
+            }
           }
 
           // Sync the window path to /authorName/shortId for independent-page feeling!
@@ -848,7 +870,14 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
               const parsed = JSON.parse(cached) as Post;
               setPost(parsed);
               if (parsed.isR18) {
-                setShowR18Warning(true);
+                const warningNeeded = shouldShowR18Warning();
+                if (warningNeeded) {
+                  setShowR18Warning(true);
+                  setIsR18Expanded(false);
+                } else {
+                  setShowR18Warning(false);
+                  setIsR18Expanded(true);
+                }
               }
               setToastMessage({ type: 'success', text: '您当前处于离线状态，已为您加载本地缓存版本。' });
               setTimeout(() => setToastMessage(null), 4000);
@@ -866,7 +895,14 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
             const parsed = JSON.parse(cached) as Post;
             setPost(parsed);
             if (parsed.isR18) {
-              setShowR18Warning(true);
+              const warningNeeded = shouldShowR18Warning();
+              if (warningNeeded) {
+                setShowR18Warning(true);
+                setIsR18Expanded(false);
+              } else {
+                setShowR18Warning(false);
+                setIsR18Expanded(true);
+              }
             }
             setToastMessage({ type: 'success', text: '网络连接受限，已为您加载已下载的离线版本。' });
             setTimeout(() => setToastMessage(null), 4000);
@@ -2895,6 +2931,34 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
               ⚠️ 打码说明：在未点击下方“确认年满18岁并继续阅读”前，文章内的所有配图、封面等均保持高度马赛克模糊状态。
             </div>
 
+            {/* Options to skip warning in future */}
+            <div className="space-y-2.5 pt-1 text-left bg-zinc-900/40 p-3 rounded-xl border border-zinc-800/50">
+              <label className="flex items-start gap-2 text-xs text-zinc-400 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={dismissToday}
+                  onChange={(e) => {
+                    setDismissToday(e.target.checked);
+                    if (e.target.checked) setDismissPermanent(false);
+                  }}
+                  className="mt-0.5 rounded border-zinc-700 bg-zinc-900 text-red-600 focus:ring-red-500 focus:ring-offset-zinc-950 accent-red-600"
+                />
+                <span className="font-semibold text-zinc-300 hover:text-white transition-colors">今天不再提醒此警告 (24小时内)</span>
+              </label>
+              <label className="flex items-start gap-2 text-xs text-zinc-400 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={dismissPermanent}
+                  onChange={(e) => {
+                    setDismissPermanent(e.target.checked);
+                    if (e.target.checked) setDismissToday(false);
+                  }}
+                  className="mt-0.5 rounded border-zinc-700 bg-zinc-900 text-red-600 focus:ring-red-500 focus:ring-offset-zinc-950 accent-red-600"
+                />
+                <span className="font-semibold text-zinc-300 hover:text-white transition-colors">不再提醒永久有效 (永久关闭提示)</span>
+              </label>
+            </div>
+
             <div className="flex flex-col sm:flex-row gap-3 pt-2">
               <button
                 type="button"
@@ -2906,6 +2970,12 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
               <button
                 type="button"
                 onClick={() => {
+                  if (dismissToday) {
+                    const todayStr = new Date().toLocaleDateString();
+                    safeLocalStorage.setItem('r18_warning_dismiss_date', todayStr);
+                  } else if (dismissPermanent) {
+                    safeLocalStorage.setItem('r18_warning_dismiss_permanent', 'true');
+                  }
                   setIsR18Expanded(true);
                   setShowR18Warning(false);
                 }}
@@ -3181,8 +3251,8 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
                     {localVoices.length === 0 ? (
                       <option value="">默认系统声线 (正在载入...)</option>
                     ) : (
-                      localVoices.map((v) => (
-                        <option key={v.voiceURI} value={v.voiceURI}>
+                      localVoices.map((v, idx) => (
+                        <option key={`${v.voiceURI || 'voice'}-${v.name}-${idx}`} value={v.voiceURI}>
                           {v.name} ({v.lang})
                         </option>
                       ))
