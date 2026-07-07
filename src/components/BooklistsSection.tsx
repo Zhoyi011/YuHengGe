@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { collection, query, where, getDocs, addDoc, doc, updateDoc, arrayUnion, arrayRemove, increment, onSnapshot } from 'firebase/firestore';
-import { db } from '../firebase';
+import { db, handleFirestoreError, OperationType } from '../firebase';
 import { AppUser, Booklist, Post, Bookmark } from '../types';
 import { Plus, Search, BookOpen, Heart, User, Calendar, Trash2, Check, X, Bookmark as BookmarkIcon, List, Sparkles, ChevronRight } from 'lucide-react';
 
@@ -46,6 +46,7 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
     }, (err) => {
       console.error("Failed to load booklists:", err);
       setLoading(false);
+      handleFirestoreError(err, OperationType.GET, 'booklists');
     });
 
     return () => unsubscribe();
@@ -64,6 +65,7 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
         setAvailablePosts(posts);
       } catch (err) {
         console.warn("Failed to load available posts:", err);
+        handleFirestoreError(err, OperationType.GET, 'posts');
       }
     };
 
@@ -127,6 +129,7 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
     } catch (err: any) {
       console.error("Failed to create booklist:", err);
       alert("创建书单失败: " + err.message);
+      handleFirestoreError(err, OperationType.CREATE, 'booklists');
     }
   };
 
@@ -154,6 +157,7 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
       }
     } catch (err) {
       console.error("Failed to like booklist:", err);
+      handleFirestoreError(err, OperationType.UPDATE, `booklists/${booklistId}`);
     }
   };
 

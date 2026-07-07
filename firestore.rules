@@ -225,7 +225,7 @@ service cloud.firestore {
     }
 
     match /booklists/{booklistId} {
-      allow read: if isSignedIn();
+      allow read: if true;
       allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
       allow update: if isSignedIn() && (
         resource.data.userId == request.auth.uid ||
