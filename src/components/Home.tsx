@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { collection, query, where, orderBy, onSnapshot, doc, getDoc, setDoc, addDoc, updateDoc, deleteDoc } from 'firebase/firestore';
+import { collection, query, where, orderBy, onSnapshot, doc, getDoc, setDoc, addDoc, updateDoc, deleteDoc, arrayUnion, increment } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { Post, AppUser, Announcement, StoryBounty, CPVoteTheme, UserStreak, BountyClaim } from '../types';
 import { Search, PenTool, LayoutGrid, List, Heart, Calendar, User as UserIcon, BookOpen, AlertCircle, Eye, Bookmark, Tag, SlidersHorizontal, Check, X, Megaphone, Sparkles, Star, Flame, Trophy, TrendingUp, Plus, ChevronRight, HelpCircle, Send, Award, Gift, Clock } from 'lucide-react';
@@ -7,6 +7,8 @@ import { searchMatches } from '../utils/chineseConverter';
 import ImageWrapper from './ImageWrapper';
 import { motion } from 'motion/react';
 import AuthorDirectory from './AuthorDirectory';
+import { evaluateUserAchievements } from '../utils/readingTime';
+import BooklistsSection from './BooklistsSection';
 
 interface HomeProps {
   user: AppUser | null;
@@ -74,6 +76,9 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
 
   // 4. Reader Fan List & Trending
   const [topFansList, setTopFansList] = useState<{ userId: string; username: string; avatar: string; score: number }[]>([]);
+
+  // 5. Campaign & Official Events
+  const [campaignEvents, setCampaignEvents] = useState<any[]>([]);
 
   useEffect(() => {
     setLoading(true);
@@ -211,6 +216,13 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
     });
     return () => unsubscribe();
   }, [user]);
+
+  // Synchronize achievement badges when user loads or switches tabs
+  useEffect(() => {
+    if (!user) return;
+    evaluateUserAchievements(user.firebaseUid, user.username)
+      .catch(err => console.warn("Failed syncing achievements on mount/community-switch:", err));
+  }, [user?.firebaseUid, homeTab]);
 
   // Streak Check-In action
   const handleCheckIn = async () => {
@@ -373,6 +385,46 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
     });
     return () => unsubscribe();
   }, []);
+
+  // 5. Listen to Active Campaign Events
+  useEffect(() => {
+    const q = query(collection(db, 'campaign_events'), where('isActive', '==', true));
+    const unsubscribe = onSnapshot(q, (snap) => {
+      const loaded: any[] = [];
+      snap.forEach(d => {
+        loaded.push({ id: d.id, ...d.data() });
+      });
+      loaded.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+      setCampaignEvents(loaded);
+    }, (error) => {
+      console.warn("Failed to load campaign events:", error);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  const handleJoinCampaign = async (eventId: string, currentParticipants: string[] = []) => {
+    if (!user) {
+      alert("请先登录再报名参与活动。");
+      return;
+    }
+
+    if (currentParticipants.includes(user.firebaseUid)) {
+      alert("您已经报名参与这个活动啦！快行动起来吧 ✨");
+      return;
+    }
+
+    try {
+      const docRef = doc(db, 'campaign_events', eventId);
+      await updateDoc(docRef, {
+        participants: arrayUnion(user.firebaseUid),
+        participantCount: increment(1)
+      });
+      alert("报名成功！快去更新博文或阅读打卡挑战自己吧！🎁");
+    } catch (err: any) {
+      console.error("Failed to register for campaign event:", err);
+      alert("报名失败: " + err.message);
+    }
+  };
 
   // Create new bounty
   const handleCreateBounty = async (e: React.FormEvent) => {
@@ -1127,6 +1179,89 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
           {/* Main Two-Column Left Area */}
           <div className="lg:col-span-2 space-y-8">
             
+            {/* 0. 官方置顶活动 (Official Campaigns & Challenges) */}
+            {campaignEvents.length > 0 && (
+              <div className="bg-indigo-950 text-white rounded-2xl p-6 shadow-md border border-indigo-900 space-y-4 relative overflow-hidden">
+                {/* Decorative background ambient glows */}
+                <div className="absolute top-0 right-0 w-48 h-48 bg-indigo-500/10 rounded-full blur-3xl pointer-events-none" />
+                <div className="absolute bottom-0 left-12 w-32 h-32 bg-purple-500/10 rounded-full blur-2xl pointer-events-none" />
+
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <div className="p-1.5 bg-indigo-500/20 text-indigo-300 rounded-xl">
+                      <Trophy className="h-5 w-5 animate-bounce" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-black font-display tracking-tight text-indigo-50">站内特别企划 & 官方挑战</h3>
+                      <p className="text-[10px] text-indigo-300 font-medium">参加官方企划赢取海量积分与绝版「同人神笔」等虚拟成就荣誉勋章！</p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-3 pt-1">
+                  {campaignEvents.map((evt) => {
+                    const isJoined = user && evt.participants?.includes(user.firebaseUid);
+                    return (
+                      <div
+                        key={evt.id}
+                        className="bg-indigo-900/40 hover:bg-indigo-900/50 border border-indigo-800/60 rounded-xl p-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4 transition-colors"
+                      >
+                        <div className="space-y-1.5 min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className={`px-2 py-0.5 rounded text-[8px] font-black uppercase ${
+                              evt.type === 'writing_challenge'
+                                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                                : evt.type === 'reading_punch'
+                                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                                : 'bg-indigo-500/30 text-indigo-200 border border-indigo-500/40'
+                            }`}>
+                              {evt.type === 'writing_challenge' ? '✍️ 写作极限挑战' : evt.type === 'reading_punch' ? '📖 读者阅读打卡' : '🔥 专属CP征文大赛'}
+                            </span>
+                            <span className="font-bold text-xs line-clamp-1">{evt.title}</span>
+                          </div>
+
+                          <p className="text-[11px] text-indigo-200 font-medium line-clamp-2">
+                            {evt.description}
+                          </p>
+
+                          <div className="flex flex-wrap gap-x-3 gap-y-1 text-[9px] text-indigo-300/80 font-bold font-sans">
+                            <span className="flex items-center gap-1"><Clock className="h-3 w-3" /> 周期: {evt.startDate} 至 {evt.endDate}</span>
+                            <span className="flex items-center gap-1 text-emerald-400"><Award className="h-3 w-3 text-emerald-400" /> 奖励: {evt.rewards}</span>
+                          </div>
+                        </div>
+
+                        <div className="flex sm:flex-col items-end justify-between sm:justify-center gap-2 shrink-0 border-t sm:border-t-0 border-indigo-800/40 pt-2.5 sm:pt-0">
+                          <div className="text-right">
+                            <span className="text-[10px] font-bold text-indigo-300 block">已报名人数</span>
+                            <span className="text-sm font-black font-mono text-white">{evt.participantCount || 0} 人</span>
+                          </div>
+
+                          <button
+                            onClick={() => handleJoinCampaign(evt.id, evt.participants)}
+                            disabled={isJoined}
+                            className={`px-3 py-1.5 rounded-lg text-[10px] font-black shadow-xs transition-all flex items-center gap-1 shrink-0 cursor-pointer ${
+                              isJoined
+                                ? 'bg-emerald-600 hover:bg-emerald-700 text-white border border-emerald-500'
+                                : 'bg-white hover:bg-indigo-50 text-indigo-950'
+                            }`}
+                          >
+                            {isJoined ? (
+                              <>
+                                <Check className="h-3 w-3 stroke-[3]" />
+                                <span>已报名参赛</span>
+                              </>
+                            ) : (
+                              <span>立即报名参与</span>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {/* 1. 每日阅读打卡 / 7-Day Streak challenge */}
             <div className="bg-white rounded-2xl border border-gray-100 p-6 shadow-2xs space-y-4">
               <div className="flex items-center justify-between gap-4">
@@ -1536,6 +1671,27 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                   ))
                 )}
               </div>
+            </div>
+
+            {/* 4. 同人书单推荐 (Shareable Custom Booklists) */}
+            <div className="bg-white rounded-2xl border border-gray-100 p-6 shadow-2xs space-y-4">
+              <div className="flex items-center gap-2">
+                <div className="p-1.5 bg-indigo-50 text-indigo-600 rounded-xl">
+                  <List className="h-5 w-5 text-indigo-600" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-gray-900 font-display">同好推荐书单广场</h3>
+                  <p className="text-[10px] text-gray-400">由各位同人爱好者创建的公开精品合集与推荐书单，点击直接跳转畅读！</p>
+                </div>
+              </div>
+              
+              <BooklistsSection
+                user={user}
+                onSelectPost={(postId) => {
+                  onSelectPost(postId);
+                  onNavigate('post-detail');
+                }}
+              />
             </div>
 
           </div>

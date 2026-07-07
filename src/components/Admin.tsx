@@ -4,6 +4,8 @@ import { db, handleFirestoreError, OperationType } from '../firebase';
 import { AppUser, Post, AuthorApplication, Report, Announcement } from '../types';
 import { Users, BookOpen, ShieldAlert, KeyRound, Trash2, Calendar, Shield, ArrowLeft, Loader2, Edit3, Check, X, FileText, AlertTriangle, MessageSquare, Megaphone, Star, Volume2, VolumeX, Search } from 'lucide-react';
 import ImageWrapper from './ImageWrapper';
+import AdminEventsTab from './AdminEventsTab';
+import { Sparkles } from 'lucide-react';
 
 interface AdminProps {
   user: AppUser | null;
@@ -51,7 +53,7 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
   const [loadingPosts, setLoadingPosts] = useState(true);
   const [loadingApps, setLoadingApps] = useState(true);
   const [loadingReports, setLoadingReports] = useState(true);
-  const [activeTab, setActiveTab] = useState<'users' | 'posts' | 'applications' | 'reports' | 'announcements'>('users');
+  const [activeTab, setActiveTab] = useState<'users' | 'posts' | 'applications' | 'reports' | 'announcements' | 'events'>('users');
   const [applicationsList, setApplicationsList] = useState<AuthorApplication[]>([]);
 
   const filteredApplicationsList = applicationsList.filter((app) => {
@@ -804,6 +806,13 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
           >
             <Megaphone className="h-3.5 w-3.5" />
             公告管理 ({announcementsList.length})
+          </button>
+          <button
+            onClick={() => setActiveTab('events')}
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-all shrink-0 ${activeTab === 'events' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            活动管理
           </button>
         </div>
       </div>
@@ -1717,6 +1726,8 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
             </div>
           </div>
         </div>
+      ) : activeTab === 'events' ? (
+        <AdminEventsTab />
       ) : (
         /* Reports Admin Table Section */
         <div className="bg-white border border-gray-100 rounded-2xl shadow-sm overflow-hidden text-left font-sans">

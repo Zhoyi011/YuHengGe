@@ -263,7 +263,13 @@ export default function App() {
       setFirebaseUser(fbUser);
       if (!fbUser) {
         setUser(null);
-        setRoute('login');
+        const pathParts = window.location.pathname.split('/').filter(Boolean);
+        const isSharedPostUrl = pathParts.length === 2 && /^\d{6}$/.test(pathParts[1]);
+        if (isSharedPostUrl) {
+          setRoute('post-detail');
+        } else {
+          setRoute('login');
+        }
         setAuthLoading(false);
         setFirestoreError(null);
         isCreatingProfileRef.current = false;
@@ -393,6 +399,8 @@ export default function App() {
 
   // Handle URL route mapping on startup (e.g. /authorName/123456)
   useEffect(() => {
+    if (authLoading) return;
+
     const handleUrlRoute = async () => {
       const pathParts = window.location.pathname.split('/').filter(Boolean);
       if (pathParts.length === 2) {
@@ -400,7 +408,9 @@ export default function App() {
         if (/^\d{6}$/.test(shortId)) {
           try {
             const postsRef = collection(db, 'posts');
-            const q = query(postsRef, where('shortId', '==', shortId));
+            const q = firebaseUser
+              ? query(postsRef, where('shortId', '==', shortId))
+              : query(postsRef, where('shortId', '==', shortId), where('status', '==', 'published'));
             const snap = await getDocs(q);
             if (!snap.empty) {
               const matchedPostDoc = snap.docs[0];
@@ -426,7 +436,7 @@ export default function App() {
       }
     };
     handleUrlRoute();
-  }, []);
+  }, [authLoading, firebaseUser]);
 
   // Sync state changes with the browser URL
   useEffect(() => {

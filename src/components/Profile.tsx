@@ -2,8 +2,9 @@ import React, { useState, useEffect } from 'react';
 import { collection, query, where, getDocs, onSnapshot, setDoc, doc, addDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { AppUser, Post, Follow, AuthorApplication } from '../types';
-import { User, Calendar, BookOpen, Clock, Edit2, Shield, Heart, HeartOff, PenTool, Users, X, Loader2, Sparkles, Cloud, CheckCircle, AlertCircle, Smartphone, Bell, Settings } from 'lucide-react';
+import { User, Calendar, BookOpen, Clock, Edit2, Shield, Heart, HeartOff, PenTool, Users, X, Loader2, Sparkles, Cloud, CheckCircle, AlertCircle, Smartphone, Bell, Settings, BarChart3 } from 'lucide-react';
 import ImageWrapper from './ImageWrapper';
+import AuthorReportSection from './AuthorReportSection';
 import { getDriveAccessToken, connectGoogleDrive, searchOrCreateFolder, backupPostToDrive } from '../utils/googleDrive';
 
 interface ProfileProps {
@@ -24,6 +25,7 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
   const [profilesMap, setProfilesMap] = useState<Record<string, { username: string; avatar: string }>>({});
   const [showFollowersModal, setShowFollowersModal] = useState(false);
   const [showFollowingModal, setShowFollowingModal] = useState(false);
+  const [showReports, setShowReports] = useState(false);
 
   // Google Drive Backup integration states
   const [driveToken, setDriveToken] = useState<string | null>(getDriveAccessToken());
@@ -392,6 +394,14 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
   const draftCount = myPosts.filter(p => p.status === 'draft').length;
   const totalReceivedLikes = myPosts.reduce((acc, p) => acc + (p.likes || 0), 0);
 
+  if (showReports) {
+    return (
+      <div className="max-w-4xl mx-auto px-4 py-8 animate-fade-in text-left bg-white rounded-3xl border border-gray-150 p-6 sm:p-10 shadow-sm">
+        <AuthorReportSection user={user} onBack={() => setShowReports(false)} />
+      </div>
+    );
+  }
+
   return (
     <div className="max-w-4xl mx-auto px-4 py-8 space-y-8 animate-fade-in text-left">
       {/* User info card */}
@@ -595,6 +605,21 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
                 <span className={statsLabelClass}>获赞总计</span>
               </div>
             </div>
+
+            {/* Monthly Reports & Reader Demographics button */}
+            {(isAuthor || isOwner) && (
+              <button
+                onClick={() => setShowReports(true)}
+                className={`w-full mt-4 py-2 px-4 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 transition-all cursor-pointer border ${
+                  isOwner
+                    ? 'bg-purple-950/40 border-purple-800 text-purple-200 hover:bg-purple-900/60'
+                    : 'bg-indigo-50 border-indigo-100 text-indigo-700 hover:bg-indigo-100/70 shadow-3xs'
+                }`}
+              >
+                <BarChart3 className="h-4 w-4" />
+                <span>查看月度创作者数据周报 & 读者画像 📊</span>
+              </button>
+            )}
           </div>
         );
       })()}

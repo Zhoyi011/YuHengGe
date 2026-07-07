@@ -238,7 +238,61 @@ export interface UserStreak {
   streakCount: number;
   lastCheckedIn: string; // YYYY-MM-DD
   history: string[]; // List of checked-in dates (YYYY-MM-DD)
-  badges: string[]; // Earned virtual badges e.g., '初级书虫', '狂热书圣', '同人真爱粉'
+  badges: string[]; // Earned virtual badges e.g., '初来乍到', '连续七天', '点赞狂魔'
   updatedAt: string;
+}
+
+export interface Booklist {
+  id: string;
+  userId: string;
+  username: string;
+  userAvatar?: string;
+  title: string;
+  description: string;
+  postIds: string[]; // List of post IDs in the booklist
+  postsInfo?: { id: string; title: string; authorName: string }[]; // Cached metadata
+  likes: number;
+  likers: string[]; // User IDs who liked this booklist
+  createdAt: string;
+}
+
+export interface ReadingTimeStats {
+  id: string; // userId
+  userId: string;
+  totalMinutes: number;
+  monthlyMinutes: number;
+  weeklyMinutes: number;
+  lastReadDate?: string; // YYYY-MM-DD
+  history?: { [dateStr: string]: number }; // dateStr (YYYY-MM-DD) -> minutes
+}
+
+export interface CampaignEvent {
+  id: string;
+  title: string;
+  description: string;
+  type: 'writing_challenge' | 'reading_punch' | 'cp_contest';
+  rules: string;
+  startDate: string;
+  endDate: string;
+  isActive: boolean;
+  participantCount: number;
+  participants: string[]; // User IDs
+  rewards: string; // Reward text
+  createdAt: string;
+}
+
+export interface AuthorReport {
+  id: string; // authorId_month (e.g. uid_2026-07)
+  authorId: string;
+  authorName: string;
+  month: string; // YYYY-MM
+  newViews: number;
+  newLikes: number;
+  newCollects: number;
+  newFollowers: number;
+  topArticleTitle: string;
+  topArticleViews: number;
+  keywords: string[]; // Word cloud mock tags
+  createdAt: string;
 }
 

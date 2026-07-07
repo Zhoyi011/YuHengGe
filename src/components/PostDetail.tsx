@@ -4,7 +4,9 @@ import { db, handleFirestoreError, OperationType } from '../firebase';
 import { Post, AppUser, Bookmark, Comment, CommentReply, ShortReview, AuthorQuestion } from '../types';
 import MarkdownRenderer from './MarkdownRenderer';
 import SeriesDirectory from './SeriesDirectory';
-import { ArrowLeft, Heart, Calendar, User, Trash2, Edit, Loader2, Sparkles, AlertTriangle, CheckCircle, X, Copy, UserPlus, UserCheck, MessageSquare, Bookmark as BookmarkIcon, Check, AlertCircle, ChevronDown, Download, Star, BookOpen, Wifi, WifiOff, Smartphone, Cloud, Play, Pause, Square, Volume2, Headphones, Settings, ChevronRight, ChevronLeft } from 'lucide-react';
+import ShareCardModal from './ShareCardModal';
+import { incrementReadingTime, calculateReaderLevel } from '../utils/readingTime';
+import { ArrowLeft, Heart, Calendar, User, Trash2, Edit, Loader2, Sparkles, AlertTriangle, CheckCircle, X, Copy, UserPlus, UserCheck, MessageSquare, Bookmark as BookmarkIcon, Check, AlertCircle, ChevronDown, Download, Star, BookOpen, Wifi, WifiOff, Smartphone, Cloud, Play, Pause, Square, Volume2, Headphones, Settings, ChevronRight, ChevronLeft, Award } from 'lucide-react';
 import ImageWrapper from './ImageWrapper';
 import { safeLocalStorage } from '../utils/safeStorage';
 import { getDriveAccessToken, connectGoogleDrive, searchOrCreateFolder, backupPostToDrive } from '../utils/googleDrive';
@@ -25,6 +27,27 @@ interface PostDetailProps {
 export default function PostDetail({ postId, user, onNavigate, onEditPost, onBack, onSelectPost, onStartChat, onSelectAuthor, isFocusMode = false, onToggleFocusMode }: PostDetailProps) {
   const [post, setPost] = useState<Post | null>(null);
   const [loading, setLoading] = useState(true);
+  const [totalReadingMinutes, setTotalReadingMinutes] = useState(0);
+
+  // Fetch user reading time stats to dynamically compute their reader level
+  useEffect(() => {
+    if (!user) {
+      setTotalReadingMinutes(0);
+      return;
+    }
+    const statsRef = doc(db, 'reading_time_stats', user.firebaseUid);
+    const unsubscribe = onSnapshot(statsRef, (snap) => {
+      if (snap.exists()) {
+        const data = snap.data();
+        setTotalReadingMinutes(data.totalMinutes || 0);
+      } else {
+        setTotalReadingMinutes(0);
+      }
+    }, (error) => {
+      console.warn("Failed fetching reading stats in PostDetail:", error);
+    });
+    return () => unsubscribe();
+  }, [user?.firebaseUid]);
 
   // --- Interaction Hub State ---
   const [activeTab, setActiveTab] = useState<'recommendations' | 'reviews' | 'qa' | 'comments'>('recommendations');
@@ -149,6 +172,19 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
   useEffect(() => {
     safeLocalStorage.setItem('tts_speech_pitch', speechPitch.toString());
   }, [speechPitch]);
+
+  // Active reading time tracker (increments every 60 seconds)
+  useEffect(() => {
+    if (!user || !postId) return;
+    
+    // Set an interval to run every 1 minute
+    const interval = setInterval(() => {
+      incrementReadingTime(user.firebaseUid, user.username, 1)
+        .catch(err => console.warn("Failed tracking reading minute:", err));
+    }, 60000);
+
+    return () => clearInterval(interval);
+  }, [user?.firebaseUid, postId]);
 
   // Reset prefetched audio when settings change
   useEffect(() => {
@@ -661,6 +697,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
 
   // Report state
   const [showReportModal, setShowReportModal] = useState(false);
+  const [showShareCardModal, setShowShareCardModal] = useState(false);
   const [reportReason, setReportReason] = useState('引战');
   const [reportDetails, setReportDetails] = useState('');
   const [submittingReport, setSubmittingReport] = useState(false);
@@ -671,6 +708,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
   const [authorPosts, setAuthorPosts] = useState<Post[]>([]);
   const [tagMatchedPosts, setTagMatchedPosts] = useState<Post[]>([]);
   const [guessYouLikePosts, setGuessYouLikePosts] = useState<Post[]>([]);
+  const [loadingRecommendations, setLoadingRecommendations] = useState(true);
 
   // Reader Short Reviews (读后感) states
   const [shortReviews, setShortReviews] = useState<ShortReview[]>([]);
@@ -821,7 +859,9 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
           let currentShortId = loadedData.shortId;
           if (!currentShortId) {
             currentShortId = Math.floor(100000 + Math.random() * 900000).toString();
-            updateDoc(postRef, { shortId: currentShortId }).catch(err => console.warn("Failed to update shortId:", err));
+            if (user) {
+              updateDoc(postRef, { shortId: currentShortId }).catch(err => console.warn("Failed to update shortId:", err));
+            }
             loadedData.shortId = currentShortId;
           }
           const fullPost: Post = {
@@ -845,9 +885,11 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
           // Sync the window path to /authorName/shortId for independent-page feeling!
           window.history.pushState(null, '', `/${encodeURIComponent(loadedData.authorName)}/${currentShortId}`);
 
-          // Increment views count in firestore (non-blocking)
-          const updatedViews = (loadedData.views || 0) + 1;
-          updateDoc(postRef, { views: updatedViews }).catch(err => console.warn("Failed to update views count:", err));
+          // Increment views count in firestore (non-blocking) if logged in
+          if (user) {
+            const updatedViews = (loadedData.views || 0) + 1;
+            updateDoc(postRef, { views: updatedViews }).catch(err => console.warn("Failed to update views count:", err));
+          }
 
           // Auto-update offline cache if it was already marked for offline
           const offlineListStr = safeLocalStorage.getItem('offline_saved_posts');
@@ -1015,6 +1057,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
   useEffect(() => {
     const fetchRecommendations = async () => {
       if (!post) return;
+      setLoadingRecommendations(true);
       try {
         const postsRef = collection(db, 'posts');
         const snap = await getDocs(query(postsRef, where('status', '==', 'published')));
@@ -1063,6 +1106,8 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
         setRelatedPosts(eligiblePosts.slice(0, 3));
       } catch (err) {
         console.warn("Failed to fetch recommendations:", err);
+      } finally {
+        setLoadingRecommendations(false);
       }
     };
 
@@ -1696,6 +1741,12 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
   const isAuthor = user ? post.authorId === user.firebaseUid : false;
   const isAdminOrOwner = user ? user.role === 'owner' : false;
 
+  const userLevel = calculateReaderLevel(totalReadingMinutes);
+  const requiredLevel = post ? ((post as any).minLevel || 1) : 1;
+  const isLevelTooLow = userLevel < requiredLevel;
+  const isAuthorOrOwner = user && post && (user.firebaseUid === post.authorId || user.role === 'owner' || user.email === 'zhoyilee@gmail.com');
+  const showContentGate = isLevelTooLow && !isAuthorOrOwner;
+
   const currentChapterIndex = post ? seriesChapters.findIndex(ch => ch.id === post.id) : -1;
   const prevChapter = currentChapterIndex > 0 ? seriesChapters[currentChapterIndex - 1] : null;
   const nextChapter = currentChapterIndex >= 0 && currentChapterIndex < seriesChapters.length - 1 ? seriesChapters[currentChapterIndex + 1] : null;
@@ -1942,6 +1993,15 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
                     </>
                   )}
                 </button>
+
+                <button
+                  onClick={() => setShowShareCardModal(true)}
+                  className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-gray-150 text-gray-500 hover:text-indigo-600 hover:border-indigo-100 hover:bg-indigo-50/50 transition-all text-xs font-semibold shadow-2xs cursor-pointer"
+                  title="将博文标题和金句生成美观的分享卡片图片"
+                >
+                  <Download className="h-3.5 w-3.5 text-indigo-500" />
+                  <span>生成分享卡片</span>
+                </button>
               </div>
             )}
           </div>
@@ -2034,7 +2094,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
         {((post.images && post.images.length > 0) || post.coverImage) && (
           <div className="space-y-3">
             <div className={`max-w-md mx-auto w-full rounded-2xl overflow-hidden border border-gray-100 bg-gray-50 flex items-center justify-center max-h-[340px] p-1.5 shadow-2xs relative transition-all duration-500 ${
-              post.isR18 && !isR18Expanded ? 'filter blur-3xl saturate-0 scale-95 select-none pointer-events-none' : ''
+              ((post.isR18 && !isR18Expanded) || !user) ? 'filter blur-3xl saturate-0 scale-95 select-none pointer-events-none' : ''
             }`}>
               <ImageWrapper
                 src={post.images?.[0] || post.coverImage}
@@ -2050,12 +2110,19 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
                   </span>
                 </div>
               )}
+              {!post.isR18 && !user && (
+                <div className="absolute inset-0 bg-black/20 flex items-center justify-center p-3 text-center">
+                  <span className="bg-indigo-600/95 text-white text-[10px] font-bold px-2 py-1 rounded-lg shadow border border-indigo-500 flex items-center gap-1 animate-pulse">
+                    🔒 登录后解锁清晰配图
+                  </span>
+                </div>
+              )}
             </div>
             {post.images.length > 1 && (
               <div className="grid grid-cols-4 gap-2.5">
                 {post.images.slice(1).map((img, idx) => (
                   <div key={idx} className={`aspect-square sm:aspect-video rounded-xl overflow-hidden border border-gray-150/60 bg-gray-50 flex items-center justify-center p-0.5 hover:border-indigo-200 transition-colors cursor-zoom-in relative transition-all duration-500 ${
-                    post.isR18 && !isR18Expanded ? 'filter blur-2xl saturate-0 select-none pointer-events-none' : ''
+                    ((post.isR18 && !isR18Expanded) || !user) ? 'filter blur-2xl saturate-0 select-none pointer-events-none' : ''
                   }`}>
                     <ImageWrapper 
                       src={img} 
@@ -2073,7 +2140,36 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
 
         {/* Article content renderer with R18 gate fold */}
         <div className="py-2 selection:bg-indigo-100" id="reading-content-body">
-          {post.isR18 && !isR18Expanded ? (
+          {!user ? (
+            <div className="space-y-6">
+              <MarkdownRenderer content={post.content.substring(0, 180) + '\n\n...'} />
+              
+              <div className="my-8 p-6 sm:p-8 border border-indigo-100 bg-gradient-to-br from-indigo-50/50 to-purple-50/20 rounded-3xl text-center space-y-4 shadow-sm" id="guest-login-card">
+                <AlertCircle className="h-10 w-10 text-indigo-600 mx-auto animate-pulse" />
+                <div className="space-y-1.5">
+                  <h4 className="text-sm font-bold text-gray-900 font-display">🔒 精彩内容尚未结束，登录解锁完整作品</h4>
+                  <p className="text-xs text-gray-500 leading-relaxed max-w-sm mx-auto">
+                    这是一个受版权保护的私密阅读专栏文章。非登录访客仅能试读博文开头、查看模糊图集和精选评论。
+                  </p>
+                </div>
+                <div className="flex flex-wrap justify-center gap-3 pt-2">
+                  <button
+                    onClick={() => onNavigate('login')}
+                    className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold rounded-xl transition-all shadow-md shadow-indigo-600/15 cursor-pointer flex items-center gap-1"
+                  >
+                    <span>立即登录</span>
+                    <span>➔</span>
+                  </button>
+                  <button
+                    onClick={() => onNavigate('register')}
+                    className="px-6 py-2.5 bg-white hover:bg-gray-50 text-gray-700 border border-gray-250 text-xs font-bold rounded-xl transition-all cursor-pointer shadow-3xs"
+                  >
+                    免费注册专栏账户
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : post.isR18 && !isR18Expanded ? (
             <div className="my-8 p-8 border border-red-250 bg-red-50/50 rounded-3xl text-center space-y-4 shadow-xs" id="r18-content-gate">
               <AlertTriangle className="h-10 w-10 text-red-650 mx-auto animate-bounce" />
               <div className="space-y-1">
@@ -2091,6 +2187,32 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
               >
                 确认展开内容 ➔
               </button>
+            </div>
+          ) : showContentGate ? (
+            <div className="space-y-6">
+              <div className="relative">
+                <MarkdownRenderer content={post.content.substring(0, Math.max(120, Math.floor(post.content.length * 0.15))) + '\n\n...'} />
+                <div className="absolute bottom-0 left-0 right-0 h-24 bg-gradient-to-t from-white to-transparent pointer-events-none" />
+              </div>
+              
+              <div className="my-8 p-6 sm:p-8 border border-amber-200 bg-gradient-to-br from-amber-50/50 to-orange-50/20 rounded-3xl text-center space-y-4 shadow-sm" id="level-gate-card">
+                <Award className="h-10 w-10 text-amber-500 mx-auto animate-bounce" />
+                <div className="space-y-1.5">
+                  <h4 className="text-sm font-bold text-gray-900 font-display">🔒 本文为高级别同好专属作品 (Lv.{requiredLevel})</h4>
+                  <p className="text-xs text-gray-600 leading-relaxed max-w-md mx-auto">
+                    您当前的同好阅读等级为 <span className="font-bold text-indigo-600">Lv.{userLevel}</span>。为了保持高凝聚力的深度圈层氛围，本篇佳作对等级不足的读者开启了10%-20%试读限制。
+                  </p>
+                </div>
+                
+                <div className="bg-white/80 p-4 rounded-2xl border border-amber-100 max-w-sm mx-auto text-left space-y-2">
+                  <span className="text-[9px] font-bold text-amber-800 uppercase tracking-wider block">⚡ 快速升级攻略：</span>
+                  <ul className="text-[10px] text-gray-500 space-y-1.5 list-disc pl-4">
+                    <li><b>深度沉浸</b>：阅读其他同人佳作（<b>每累计满5分钟升1级</b>！）</li>
+                    <li><b>热心互动</b>：给喜爱的作品点赞、参与每日打卡、发表精选评论。</li>
+                    <li><b>当前经验进度</b>：您已累计深读 <span className="font-mono text-xs font-bold text-indigo-600">{totalReadingMinutes}</span> 分钟。</li>
+                  </ul>
+                </div>
+              </div>
             </div>
           ) : (
             <MarkdownRenderer content={post.content} />
@@ -2260,8 +2382,10 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
                       </div>
                     ) : (
                       <div className="space-y-3 bg-gray-50/30 border border-gray-100 p-4 rounded-2xl flex flex-col justify-center items-center text-center">
-                        <Sparkles className="h-5 w-5 text-gray-300" />
-                        <span className="text-[10px] text-gray-400">同题材佳作加载中...</span>
+                        <Sparkles className="h-5 w-5 text-gray-300 animate-pulse" />
+                        <span className="text-[10px] text-gray-400">
+                          {loadingRecommendations ? '同题材佳作加载中...' : '暂无同题材佳作'}
+                        </span>
                       </div>
                     )}
 
@@ -2301,7 +2425,9 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
                     ) : (
                       <div className="space-y-3 bg-gray-50/30 border border-gray-100 p-4 rounded-2xl flex flex-col justify-center items-center text-center">
                         <User className="h-5 w-5 text-gray-300" />
-                        <span className="text-[10px] text-gray-400">暂无作者的其他连载</span>
+                        <span className="text-[10px] text-gray-400">
+                          {loadingRecommendations ? '作者作品加载中...' : '暂无作者的其他连载'}
+                        </span>
                       </div>
                     )}
 
@@ -2340,8 +2466,10 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
                       </div>
                     ) : (
                       <div className="space-y-3 bg-gray-50/30 border border-gray-100 p-4 rounded-2xl flex flex-col justify-center items-center text-center">
-                        <BookOpen className="h-5 w-5 text-gray-300" />
-                        <span className="text-[10px] text-gray-400">热文推荐加载中...</span>
+                        <BookOpen className="h-5 w-5 text-gray-300 animate-pulse" />
+                        <span className="text-[10px] text-gray-400">
+                          {loadingRecommendations ? '热文推荐加载中...' : '暂无热门推荐作品'}
+                        </span>
                       </div>
                     )}
                   </div>
@@ -2725,6 +2853,13 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
             </div>
           </div>
         )}
+
+      {/* Share Card Modal */}
+      <ShareCardModal
+        isOpen={showShareCardModal}
+        onClose={() => setShowShareCardModal(false)}
+        post={post}
+      />
 
       {/* Abuse Report Modal */}
       {showReportModal && (

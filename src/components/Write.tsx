@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { doc, getDoc, updateDoc, deleteDoc, setDoc, addDoc, collection, getDocs, query, where } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { AppUser, Post } from '../types';
-import { ArrowLeft, Save, Play, Loader2, Image as ImageIcon, Crop, RotateCcw, Edit3, Eye, ShieldAlert, CheckCircle, Tag, Calendar, Search, Check, X, Plus, BookOpen } from 'lucide-react';
+import { ArrowLeft, Save, Play, Loader2, Image as ImageIcon, Crop, RotateCcw, Edit3, Eye, ShieldAlert, CheckCircle, Tag, Calendar, Search, Check, X, Plus, BookOpen, Award } from 'lucide-react';
 import ImageUploader from './ImageUploader';
 import ImageCropper from './ImageCropper';
 
@@ -64,6 +64,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
   const [activeTagTab, setActiveTagTab] = useState<string>('全部');
   const [publishAt, setPublishAt] = useState<string>('');
   const [isPinned, setIsPinned] = useState<boolean>(false);
+  const [minLevel, setMinLevel] = useState<number>(1);
 
   // Series/连载 states
   const [seriesId, setSeriesId] = useState('');
@@ -108,6 +109,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
       let dbTags: string[] = [];
       let dbPublishAt = '';
       let dbIsPinned = false;
+      let dbMinLevel = 1;
       let dbSeriesId = '';
       let dbSeriesTitle = '';
       let dbSeriesOrder = 1;
@@ -127,6 +129,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
             dbTags = data.tags || [];
             dbPublishAt = data.publishAt || '';
             dbIsPinned = data.isPinned || false;
+            dbMinLevel = data.minLevel || 1;
             dbSeriesId = data.seriesId || '';
             dbSeriesTitle = data.seriesTitle || '';
             dbSeriesOrder = data.seriesOrder !== undefined ? data.seriesOrder : 1;
@@ -149,7 +152,8 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
             parsed.isR18 !== dbIsR18 || 
             parsed.coverImage !== dbCoverImage || 
             parsed.images?.length !== dbImages.length ||
-            parsed.tags?.length !== dbTags.length
+            parsed.tags?.length !== dbTags.length ||
+            parsed.minLevel !== dbMinLevel
           )) {
             setTitle(parsed.title || '');
             setContent(parsed.content || '');
@@ -158,6 +162,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
             setIsR18(parsed.isR18 !== undefined ? parsed.isR18 : dbIsR18);
             setSelectedTags(parsed.tags || dbTags);
             setPublishAt(parsed.publishAt || dbPublishAt);
+            setMinLevel(parsed.minLevel !== undefined ? parsed.minLevel : dbMinLevel);
             setStatus(dbStatus);
             console.log("[DraftRecovery] Restored unsaved modifications from local storage.");
             return;
@@ -175,6 +180,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
       setSelectedTags(dbTags);
       setPublishAt(dbPublishAt);
       setIsPinned(dbIsPinned);
+      setMinLevel(dbMinLevel);
       setStatus(dbStatus);
       setSeriesId(dbSeriesId);
       setSeriesTitle(dbSeriesTitle);
@@ -198,13 +204,14 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
         tags: selectedTags,
         publishAt,
         isPinned,
+        minLevel,
         seriesId,
         seriesTitle,
         seriesOrder,
         updatedAt: new Date().toISOString()
       }));
     }
-  }, [title, content, images, coverImage, isR18, selectedTags, publishAt, isPinned, seriesId, seriesTitle, seriesOrder, user, draftId]);
+  }, [title, content, images, coverImage, isR18, selectedTags, publishAt, isPinned, minLevel, seriesId, seriesTitle, seriesOrder, user, draftId]);
 
   // Autosave timer: every 30 seconds to the cloud Firestore DB
   useEffect(() => {
@@ -252,6 +259,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
         tags: selectedTags,
         publishAt: publishAt || null,
         isPinned: isPinned || false,
+        minLevel: minLevel || 1,
         shortId: existingShortId,
         seriesId: seriesId || null,
         seriesTitle: seriesId ? seriesTitle : null,
@@ -337,6 +345,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
         tags: selectedTags,
         publishAt: publishAt || null,
         isPinned: isPinned || false,
+        minLevel: minLevel || 1,
         shortId: existingShortId,
         seriesId: seriesId || null,
         seriesTitle: seriesId ? seriesTitle : null,
@@ -978,6 +987,33 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
               >
                 R18 (限制级)
               </button>
+            </div>
+          </div>
+
+          {/* Reading Level Access Gate */}
+          <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-sm space-y-4">
+            <h3 className="text-xs font-bold text-gray-950 uppercase tracking-wider font-display flex items-center gap-1.5">
+              <Award className="h-4 w-4 text-amber-500 shrink-0" />
+              阅读权限与等级限制
+            </h3>
+            <p className="text-[11px] text-gray-400 leading-normal">
+              限制仅达到特定同好等级（通过深读时长等机制获取）的读者方能畅读，非常适合核心向、连载最终章或深度长篇博文。
+            </p>
+
+            <div className="space-y-2">
+              <label className="text-[10px] font-bold text-gray-400 block uppercase">最低阅读等级要求：</label>
+              <select
+                value={minLevel}
+                onChange={(e) => setMinLevel(Number(e.target.value))}
+                className="block w-full rounded-xl border border-gray-250 bg-white p-2.5 text-xs text-gray-700 focus:ring-1 focus:ring-indigo-500 font-bold focus:outline-none cursor-pointer"
+              >
+                <option value={1}>Lv.1 开放阅读 (所有注册用户)</option>
+                <option value={2}>Lv.2 专属同好 (累计阅读达 5 分钟)</option>
+                <option value={3}>Lv.3 资深同好 (累计阅读达 10 分钟)</option>
+                <option value={4}>Lv.4 核心拥趸 (累计阅读达 15 分钟)</option>
+                <option value={5}>Lv.5 真爱同人粉 (累计阅读达 20 分钟)</option>
+                <option value={6}>Lv.6+ 黄金长老 (累计阅读达 25 分钟及以上)</option>
+              </select>
             </div>
           </div>
         </div>
