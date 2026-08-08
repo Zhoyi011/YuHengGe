@@ -249,6 +249,19 @@ export default function App() {
     }
   };
 
+  // Fail-safe timeout to unblock app loading screen if Firebase Auth or Firestore is slow or stuck
+  useEffect(() => {
+    const safetyTimer = setTimeout(() => {
+      if (authLoading || profileLoading) {
+        console.warn("[Loading Safety Net] Forcibly resolving initial loading screen after timeout.");
+        setAuthLoading(false);
+        setProfileLoading(false);
+      }
+    }, 2500);
+
+    return () => clearTimeout(safetyTimer);
+  }, [authLoading, profileLoading]);
+
   // 1. Listen to Firebase authentication status
   useEffect(() => {
     let activeSnapshotUnsubscribe: (() => void) | null = null;
@@ -271,6 +284,7 @@ export default function App() {
           setRoute('login');
         }
         setAuthLoading(false);
+        setProfileLoading(false);
         setFirestoreError(null);
         isCreatingProfileRef.current = false;
         if (bootstrapTimerRef.current) {
@@ -281,6 +295,23 @@ export default function App() {
         // Feed user document from Firestore dynamically
         setProfileLoading(true);
         const userRef = doc(db, 'users', fbUser.uid);
+
+        // Build temporary fallback profile so UI is never blocked if Firestore is slow
+        const emailVal = (fbUser.email || '').toLowerCase().trim();
+        const fallbackProfile: AppUser = {
+          firebaseUid: fbUser.uid,
+          email: emailVal,
+          username: fbUser.displayName || `读者_${fbUser.uid.slice(0, 6)}`,
+          birthday: '',
+          avatar: fbUser.photoURL || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80',
+          role: emailVal === 'zhoyilee@gmail.com' ? 'owner' : 'reader',
+          createdAt: new Date().toISOString(),
+          onboarded: true,
+        };
+
+        if (!user) {
+          setUser(fallbackProfile);
+        }
         
         // Listen in real-time to user profile changes
         activeSnapshotUnsubscribe = onSnapshot(userRef, async (snapshot: any) => {
@@ -305,8 +336,10 @@ export default function App() {
             setAuthLoading(false);
             setFirestoreError(null);
           } else {
-            // If the document does not exist but is loaded from cache (offline replication),
-            // wait for the server response before initiating auto-bootstrap to avoid "client offline" error
+            // Document does not exist yet; unblock loading UI immediately so app does not hang
+            setProfileLoading(false);
+            setAuthLoading(false);
+
             if (snapshot.metadata.fromCache) {
               console.log("[Auto-Bootstrap] Profile missing in local cache; holding for server verification...");
               return;
@@ -323,17 +356,15 @@ export default function App() {
               clearTimeout(bootstrapTimerRef.current);
             }
 
-            // Non-blocking auto-creation with deliberate delay to prevent lockout or race condition errors
+            // Non-blocking auto-creation with deliberate delay
             bootstrapTimerRef.current = setTimeout(async () => {
               try {
-                // Check if user is still logged in before writing
                 if (auth.currentUser) {
-                  const emailVal = fbUser.email || '';
-                  const isBootstrapOwner = emailVal.toLowerCase().trim() === 'zhoyilee@gmail.com';
+                  const isBootstrapOwner = emailVal === 'zhoyilee@gmail.com';
                   const initialRole = isBootstrapOwner ? 'owner' : 'reader';
                   const payload = {
                     firebaseUid: fbUser.uid,
-                    email: emailVal.toLowerCase().trim(),
+                    email: emailVal,
                     username: fbUser.displayName || `读者_${fbUser.uid.slice(0, 6)}`,
                     birthday: '',
                     avatar: fbUser.photoURL || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80',
@@ -342,12 +373,11 @@ export default function App() {
                     onboarded: false,
                   };
                   
-                  // Writing directly using setDoc (Firestore automatically buffers writes locally when completely offline)
                   await setDoc(userRef, payload, { merge: true });
                   console.log("[Auto-Bootstrap] Successfully initialized missing user profile in Firestore.");
                 }
               } catch (bootstrapErr: any) {
-                isCreatingProfileRef.current = false; // Allow retry on subsequent cycles if write fails
+                isCreatingProfileRef.current = false;
                 const errMsg = bootstrapErr?.message || String(bootstrapErr);
                 if (errMsg.includes('offline') || errMsg.includes('client is offline')) {
                   console.warn("Auto-bootstrap profile failed during delay (offline/buffered):", bootstrapErr);
@@ -355,6 +385,9 @@ export default function App() {
                   console.error("Auto-bootstrap profile failed during write:", bootstrapErr);
                   setFirestoreError(`初始化用户配置失败: ${errMsg}`);
                 }
+              } finally {
+                setProfileLoading(false);
+                setAuthLoading(false);
               }
             }, 1000);
           }
@@ -367,7 +400,6 @@ export default function App() {
           }
           setProfileLoading(false);
           setAuthLoading(false);
-          // Set error instead of crashing the React App
           setFirestoreError(err.message || String(err));
         });
       }
@@ -702,9 +734,19 @@ export default function App() {
 
     if (authLoading || profileLoading) {
       return (
-        <div className="flex flex-col items-center justify-center min-h-[60vh] text-center" id="app-loading-screen">
+        <div className="flex flex-col items-center justify-center min-h-[60vh] text-center p-6" id="app-loading-screen">
           <Loader2 className="h-9 w-9 animate-spin text-indigo-600 mb-4" />
-          <p className="text-sm font-medium text-gray-500">正在进入私密阅读专栏，请稍候...</p>
+          <p className="text-sm font-medium text-gray-700">正在进入私密阅读专栏，请稍候...</p>
+          <p className="text-xs text-gray-400 mt-2 max-w-xs">若加载时间较长，您可以点击下方按钮直接进入系统</p>
+          <button
+            onClick={() => {
+              setAuthLoading(false);
+              setProfileLoading(false);
+            }}
+            className="mt-5 px-4 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-600 text-xs font-bold rounded-xl transition-all cursor-pointer border border-indigo-100 shadow-3xs"
+          >
+            直接进入应用 ➔
+          </button>
         </div>
       );
     }

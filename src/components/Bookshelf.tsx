@@ -87,7 +87,10 @@ export default function Bookshelf({ user, onNavigate, onSelectPost }: BookshelfP
   };
 
   useEffect(() => {
-    if (!user) return;
+    if (!user) {
+      setLoading(false);
+      return;
+    }
 
     setLoading(true);
     const bookmarksRef = collection(db, 'bookmarks');
@@ -132,7 +135,10 @@ export default function Bookshelf({ user, onNavigate, onSelectPost }: BookshelfP
   };
 
   useEffect(() => {
-    if (!user) return;
+    if (!user) {
+      setHistoryLoading(false);
+      return;
+    }
 
     setHistoryLoading(true);
     const historyRef = collection(db, 'history');

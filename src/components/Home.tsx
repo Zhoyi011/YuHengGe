@@ -83,6 +83,10 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
   useEffect(() => {
     setLoading(true);
 
+    const safetyTimer = setTimeout(() => {
+      setLoading(false);
+    }, 2500);
+
     const postsRef = collection(db, 'posts');
     
     // Proper indexed query
@@ -106,6 +110,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
       const qToUse = useFallback ? qFallback : qProper;
 
       unsubscribe = onSnapshot(qToUse, (snapshot) => {
+        clearTimeout(safetyTimer);
         const loadedPosts = snapshot.docs.map((d) => ({
           id: d.id,
           ...d.data(),
@@ -118,6 +123,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
         setPosts(loadedPosts);
         setLoading(false);
       }, (error) => {
+        clearTimeout(safetyTimer);
         const errorStr = (error.message || String(error)).toLowerCase();
         if (!useFallback && (errorStr.includes('index') || errorStr.includes('composite') || errorStr.includes('failed-precondition'))) {
           console.warn("Home component detected missing composite index. Falling back to client-side sorting gracefully...", error);
@@ -136,6 +142,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
     startListener(false);
 
     return () => {
+      clearTimeout(safetyTimer);
       if (unsubscribe) unsubscribe();
     };
   }, []);

@@ -68,7 +68,10 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
 
   // 2. Realtime listener for messages where user is sender or recipient
   useEffect(() => {
-    if (!user) return;
+    if (!user) {
+      setLoading(false);
+      return;
+    }
 
     setLoading(true);
     const messagesRef = collection(db, 'messages');
