@@ -98,7 +98,7 @@ export default function DownloadAndroidModal({ isOpen, onClose, deferredPrompt }
 
   return (
     <AnimatePresence>
-      <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-zinc-950/85 backdrop-blur-lg overflow-y-auto">
+      <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-zinc-950/85 backdrop-blur-lg overflow-y-auto">
         
         {/* Modal Outer Card */}
         <motion.div
@@ -106,7 +106,7 @@ export default function DownloadAndroidModal({ isOpen, onClose, deferredPrompt }
           animate={{ opacity: 1, scale: 1, y: 0 }}
           exit={{ opacity: 0, scale: 0.95, y: 20 }}
           transition={{ type: 'spring', damping: 25, stiffness: 180 }}
-          className="bg-zinc-900 border border-zinc-800 rounded-[24px] max-w-2xl w-full overflow-hidden shadow-[0_20px_50px_rgba(79,70,229,0.15)] text-white relative my-8"
+          className="bg-zinc-900 border border-zinc-800 rounded-[24px] max-w-2xl w-full max-w-[calc(100vw-2rem)] max-h-[85dvh] overflow-y-auto shadow-[0_20px_50px_rgba(79,70,229,0.15)] text-white relative my-auto"
         >
           {/* Top aesthetic gradient accent */}
           <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-indigo-500 via-purple-500 to-emerald-500 z-10"></div>

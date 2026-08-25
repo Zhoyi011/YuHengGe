@@ -17,6 +17,7 @@ import Messages from './components/Messages';
 import AuthorProfile from './components/AuthorProfile';
 import CustomerService from './components/CustomerService';
 import DownloadAndroidModal from './components/DownloadAndroidModal';
+import BossKeyOverlay from './components/BossKeyOverlay';
 import { motion, AnimatePresence } from 'motion/react';
 import { BookOpen, User, Shield, Compass, LogOut, Settings as SettingsIcon, Loader2, Bell, BellRing, Heart, UserPlus, Check, Trash2, Bookmark, MessageSquare, ShieldAlert, Menu, X, PenTool, Headphones, Smartphone, Wifi, WifiOff } from 'lucide-react';
 import { safeLocalStorage, safeSessionStorage } from './utils/safeStorage';
@@ -41,13 +42,32 @@ export default function App() {
   const [selectedAuthorId, setSelectedAuthorId] = useState<string | null>(null);
   const [prevRoute, setPrevRoute] = useState<string>('home');
   const [isFocusMode, setIsFocusMode] = useState(false);
+  const [isBossMode, setIsBossMode] = useState(false);
+
+  // Global Boss Key (老板键/防窥模式) hotkey listener (Alt + Shift + P) or Esc to close
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      // Toggle on Alt + Shift + P
+      if (e.altKey && e.shiftKey && (e.key === 'P' || e.key === 'p')) {
+        e.preventDefault();
+        setIsBossMode(prev => !prev);
+      }
+      // Esc to exit boss mode if open
+      if (e.key === 'Escape') {
+        setIsBossMode(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, []);
 
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [showNotifications, setShowNotifications] = useState(false);
   
   const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
   const [showDownloadModal, setShowDownloadModal] = useState(false);
-  const [showFloatBanner, setShowFloatBanner] = useState(false);
   const [isStandalone, setIsStandalone] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
       return window.matchMedia('(display-mode: standalone)').matches || 
@@ -78,7 +98,7 @@ export default function App() {
     }
   }, [user]);
 
-  // Listen for changes in PWA standalone display mode to dynamically show/hide installation components
+  // Listen for changes in PWA standalone display mode
   useEffect(() => {
     if (typeof window === 'undefined') return;
     
@@ -87,7 +107,6 @@ export default function App() {
       const standalone = e.matches;
       setIsStandalone(standalone);
       if (standalone) {
-        setShowFloatBanner(false);
         setShowDownloadModal(false);
       }
     };
@@ -105,7 +124,6 @@ export default function App() {
       const standalone = mediaQuery.matches || (window.navigator as any).standalone === true;
       setIsStandalone(standalone);
       if (standalone) {
-        setShowFloatBanner(false);
         setShowDownloadModal(false);
       }
     };
@@ -120,33 +138,17 @@ export default function App() {
     };
   }, []);
 
-  // Catch Android PWA installation prompt
+  // Catch Android PWA installation prompt for manual modal usage
   useEffect(() => {
     const handleBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();
       setDeferredPrompt(e);
-      // Automatically show the install float widget when the browser triggers the beforeinstallprompt event
-      const isDismissed = safeLocalStorage.getItem('secret_pwa_dismissed') === 'true';
-      if (!isStandalone && !isDismissed) {
-        setShowFloatBanner(true);
-      }
     };
     window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
     return () => {
       window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
     };
-  }, [isStandalone]);
-
-  // Delay trigger float banner if not already installed as a standalone app, and has not been dismissed
-  useEffect(() => {
-    const isDismissed = safeLocalStorage.getItem('secret_pwa_dismissed') === 'true';
-    if (!isStandalone && !isDismissed && !showFloatBanner) {
-      const timer = setTimeout(() => {
-        setShowFloatBanner(true);
-      }, 5000); // Wait 5 seconds after loading
-      return () => clearTimeout(timer);
-    }
-  }, [isStandalone, showFloatBanner]);
+  }, []);
 
   useEffect(() => {
     if (route !== 'post-detail') {
@@ -328,8 +330,23 @@ export default function App() {
             setUser({
               ...data,
             } as AppUser);
-            // Default logged-in navigation
-            if (route === 'login' || route === 'register') {
+            // Default logged-in navigation & smart redirect to pending shortId post if stored
+            const pendingShortId = safeSessionStorage.getItem('pending_redirect_short_id');
+            if (pendingShortId && /^\d{6}$/.test(pendingShortId)) {
+              safeSessionStorage.removeItem('pending_redirect_short_id');
+              const postsRef = collection(db, 'posts');
+              const q = query(postsRef, where('shortId', '==', pendingShortId));
+              getDocs(q).then((snap) => {
+                if (!snap.empty) {
+                  setSelectedPostId(snap.docs[0].id);
+                  setRoute('post-detail');
+                } else {
+                  setRoute('home');
+                }
+              }).catch(() => {
+                setRoute('home');
+              });
+            } else if (route === 'login' || route === 'register') {
               setRoute('home');
             }
             setProfileLoading(false);
@@ -429,31 +446,46 @@ export default function App() {
     };
   }, [route]);
 
-  // Handle URL route mapping on startup (e.g. /authorName/123456)
+  // Handle URL route mapping on startup (e.g. /authorName/123456 or query ?shortId=123456)
   useEffect(() => {
     if (authLoading) return;
 
     const handleUrlRoute = async () => {
       const pathParts = window.location.pathname.split('/').filter(Boolean);
-      if (pathParts.length === 2) {
-        const [authorName, shortId] = pathParts;
-        if (/^\d{6}$/.test(shortId)) {
-          try {
-            const postsRef = collection(db, 'posts');
-            const q = firebaseUser
-              ? query(postsRef, where('shortId', '==', shortId))
-              : query(postsRef, where('shortId', '==', shortId), where('status', '==', 'published'));
-            const snap = await getDocs(q);
-            if (!snap.empty) {
-              const matchedPostDoc = snap.docs[0];
-              setSelectedPostId(matchedPostDoc.id);
-              setRoute('post-detail');
-            } else {
-              console.warn("Post with shortId not found:", shortId);
-            }
-          } catch (err) {
-            console.error("Failed to fetch post by shortId:", err);
+      const urlParams = new URLSearchParams(window.location.search);
+      const queryShortId = urlParams.get('shortId');
+
+      let targetShortId: string | null = null;
+      if (pathParts.length === 2 && /^\d{6}$/.test(pathParts[1])) {
+        targetShortId = pathParts[1];
+      } else if (pathParts.length === 1 && /^\d{6}$/.test(pathParts[0])) {
+        targetShortId = pathParts[0];
+      } else if (queryShortId && /^\d{6}$/.test(queryShortId)) {
+        targetShortId = queryShortId;
+      }
+
+      if (targetShortId) {
+        // If user is unauthenticated, save shortId to session storage and redirect to login
+        if (!firebaseUser) {
+          safeSessionStorage.setItem('pending_redirect_short_id', targetShortId);
+          setRoute('login');
+          return;
+        }
+
+        try {
+          const postsRef = collection(db, 'posts');
+          const q = query(postsRef, where('shortId', '==', targetShortId));
+          const snap = await getDocs(q);
+          if (!snap.empty) {
+            const matchedPostDoc = snap.docs[0];
+            setSelectedPostId(matchedPostDoc.id);
+            setRoute('post-detail');
+            safeSessionStorage.removeItem('pending_redirect_short_id');
+          } else {
+            console.warn("Post with shortId not found:", targetShortId);
           }
+        } catch (err) {
+          console.error("Failed to fetch post by shortId:", err);
         }
       } else if (pathParts.length === 1 && pathParts[0] === 'bookshelf') {
         setRoute('bookshelf');
@@ -1399,55 +1431,11 @@ export default function App() {
         deferredPrompt={deferredPrompt}
       />
 
-      {/* Premium Floating 'Install to Desktop' Widget */}
-      <AnimatePresence>
-        {!isStandalone && showFloatBanner && (
-          <motion.div
-            initial={{ opacity: 0, scale: 0.8, y: 50 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.8, y: 50 }}
-            transition={{ type: 'spring', damping: 15, stiffness: 120 }}
-            className="fixed bottom-6 right-6 z-40 max-w-sm bg-zinc-950/95 hover:bg-zinc-900 border border-indigo-500/30 text-white rounded-2xl p-4 shadow-[0_12px_40px_rgba(79,70,229,0.25)] backdrop-blur-md flex items-center justify-between gap-3.5"
-          >
-            <div 
-              onClick={() => setShowDownloadModal(true)}
-              className="flex items-center gap-3 cursor-pointer select-none flex-1 group"
-            >
-              <div className="p-2 bg-indigo-500/10 rounded-xl text-indigo-400 group-hover:scale-110 transition-transform">
-                <Smartphone className="h-5 w-5 animate-pulse" />
-              </div>
-              <div className="text-left">
-                <h4 className="text-[11px] font-extrabold text-zinc-100 flex items-center gap-1">
-                  <span>安装绿色桌面端 (PWA)</span>
-                  <span className="text-[8px] bg-emerald-500/15 text-emerald-400 px-1.5 py-0.5 rounded-full font-extrabold">安全无毒</span>
-                </h4>
-                <p className="text-[9px] text-zinc-400 font-medium mt-0.5 leading-snug">
-                  一键添加到手机主屏幕，全屏流畅运行 ＆ 100% 免除系统拦截误报
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <button
-                onClick={() => setShowDownloadModal(true)}
-                className="px-2.5 py-1.5 bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-750 text-white text-[10px] font-bold rounded-lg cursor-pointer transition-colors whitespace-nowrap"
-              >
-                立即安装
-              </button>
-              <button
-                onClick={() => {
-                  safeLocalStorage.setItem('secret_pwa_dismissed', 'true');
-                  setShowFloatBanner(false);
-                }}
-                className="p-1.5 hover:bg-zinc-800 text-zinc-500 hover:text-zinc-300 rounded-lg cursor-pointer transition-colors"
-                title="不再提示"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {/* Global Boss Key Overlay (一键防窥模式) */}
+      <BossKeyOverlay
+        isOpen={isBossMode}
+        onClose={() => setIsBossMode(false)}
+      />
     </div>
   );
 }

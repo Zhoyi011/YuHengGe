@@ -1,13 +1,14 @@
 import React, { useState, useEffect } from 'react';
-import { collection, query, where, orderBy, onSnapshot, doc, getDoc, setDoc, addDoc, updateDoc, deleteDoc, arrayUnion, increment } from 'firebase/firestore';
+import { collection, query, where, orderBy, limit, onSnapshot, doc, getDoc, setDoc, addDoc, updateDoc, deleteDoc, arrayUnion, increment } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { Post, AppUser, Announcement, StoryBounty, CPVoteTheme, UserStreak, BountyClaim } from '../types';
-import { Search, PenTool, LayoutGrid, List, Heart, Calendar, User as UserIcon, BookOpen, AlertCircle, Eye, Bookmark, Tag, SlidersHorizontal, Check, X, Megaphone, Sparkles, Star, Flame, Trophy, TrendingUp, Plus, ChevronRight, HelpCircle, Send, Award, Gift, Clock } from 'lucide-react';
+import { Search, PenTool, LayoutGrid, List, Heart, Calendar, User as UserIcon, BookOpen, AlertCircle, Eye, Bookmark, Tag, SlidersHorizontal, Check, X, Megaphone, Sparkles, Star, Flame, Trophy, TrendingUp, Plus, ChevronRight, HelpCircle, Send, Award, Gift, Clock, Ban, ShieldCheck } from 'lucide-react';
 import { searchMatches } from '../utils/chineseConverter';
 import ImageWrapper from './ImageWrapper';
 import { motion } from 'motion/react';
 import AuthorDirectory from './AuthorDirectory';
 import { evaluateUserAchievements } from '../utils/readingTime';
+import { performDailyCheckIn, getLocalDateString } from '../utils/checkInHelper';
 import BooklistsSection from './BooklistsSection';
 
 interface HomeProps {
@@ -17,15 +18,7 @@ interface HomeProps {
   onSelectAuthor?: (authorId: string) => void;
 }
 
-const TAG_CATEGORIES: Record<string, string[]> = {
-  '内容主题': ['纯爱', '虐恋', '病娇', '黑化', '救赎', '先婚后爱', '破镜重圆', '暗恋成真', '替身文学', '强制爱', '养成系', '双向奔赴', '恨海情天', '宿命感'],
-  '关系设定': ['师生', '师徒（年上）', '师徒（年下）', '上司下属', '青梅竹马', '天降', '骨科（亲）', '骨科（伪）', '宿敌', '主仆', '老板员工', '教授学生', '继亲', '叔侄', '义兄弟/义姐妹'],
-  '场景风格': ['架空', '现代', '古代', '民国', '星际', '末世', '西幻', '东方玄幻', 'ABO', '哨兵向导', '穿越', '重生', '系统', '无限流', '娱乐圈', '电竞', '校园', '职场', '黑道', '悬疑'],
-  '特殊属性': ['微肉', '中肉', '重肉', '纯肉', '前戏为主', '后入', '骑乘', '口交', '足交', '乳交', 'SM', '捆绑', '强制', '催眠', '触手', '兽人', '人外', '产乳', '怀孕', '双性', '扶她', '女攻男受', '男攻女受', '互攻'],
-  '结局倾向': ['甜', '微虐', '大虐', '先虐后甜', '先甜后虐', '开放式结局', 'HE', 'BE', '意难平']
-};
-
-const AVAILABLE_TAGS = Object.values(TAG_CATEGORIES).flat();
+import { TAG_CATEGORIES, AVAILABLE_TAGS } from '../utils/tagConstants';
 
 type SortOption = 'latest' | 'non-r18' | 'r18' | 'following' | 'hottest' | 'likes' | 'collects';
 
@@ -33,11 +26,23 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
   const [posts, setPosts] = useState<Post[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [feedLimit, setFeedLimit] = useState(15);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [indexErrorLink, setIndexErrorLink] = useState<string | null>(null);
 
+  // 400ms search input debounce to eliminate unnecessary calculation/queries
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(search);
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [search]);
+
   // Advanced features state
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const [blacklistTags, setBlacklistTags] = useState<string[]>([]);
+  const [tagModalMode, setTagModalMode] = useState<'include' | 'exclude'>('include');
   const [showTagModal, setShowTagModal] = useState(false);
   const [tagSearchQuery, setTagSearchQuery] = useState('');
   const [activeTagTab, setActiveTagTab] = useState<string>('全部');
@@ -89,17 +94,19 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
 
     const postsRef = collection(db, 'posts');
     
-    // Proper indexed query
+    // Proper indexed query with limit(15)
     const qProper = query(
       postsRef,
       where('status', '==', 'published'),
-      orderBy('createdAt', 'desc')
+      orderBy('createdAt', 'desc'),
+      limit(feedLimit)
     );
 
-    // Unsorted fallback query
+    // Unsorted fallback query with limit(15)
     const qFallback = query(
       postsRef,
-      where('status', '==', 'published')
+      where('status', '==', 'published'),
+      limit(feedLimit)
     );
 
     let unsubscribe: () => void = () => {};
@@ -132,8 +139,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
           );
           startListener(true);
         } else {
-          console.error("Firestore loading posts failed:", error);
-          handleFirestoreError(error, OperationType.LIST, 'posts');
+          console.warn("Firestore loading posts failed:", error);
           setLoading(false);
         }
       });
@@ -145,7 +151,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
       clearTimeout(safetyTimer);
       if (unsubscribe) unsubscribe();
     };
-  }, []);
+  }, [feedLimit]);
 
   // Listen to authors followed by current user
   useEffect(() => {
@@ -203,9 +209,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
 
   // ==========================================
   // COMMUNITY HUB & INTERACTIVE ENGINE LOGIC
-  // ==========================================
-
-  // 1. Listen to User Streak
+  // ========================================  // 1. Listen to User Streak
   useEffect(() => {
     if (!user) {
       setStreakInfo(null);
@@ -234,71 +238,16 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
   // Streak Check-In action
   const handleCheckIn = async () => {
     if (!user) {
-      alert("请先登录再参与每日打卡。");
+      alert("请先登录再参与每日阅读打卡。");
       return;
     }
     setCheckingIn(true);
     try {
-      const todayStr = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
-      const streakDocRef = doc(db, 'user_streaks', user.firebaseUid);
-      
-      let nextStreak = 1;
-      let history: string[] = [];
-      let badges: string[] = [];
-
-      const currentSnap = await getDoc(streakDocRef);
-      if (currentSnap.exists()) {
-        const data = currentSnap.data() as UserStreak;
-        history = data.history || [];
-        badges = data.badges || [];
-        
-        if (history.includes(todayStr)) {
-          alert("您今天已经打过卡啦！明天再来吧~ 💖");
-          setCheckingIn(false);
-          return;
-        }
-
-        const yesterday = new Date();
-        yesterday.setDate(yesterday.getDate() - 1);
-        const yesterdayStr = yesterday.toISOString().slice(0, 10);
-
-        if (data.lastCheckedIn === yesterdayStr) {
-          nextStreak = (data.streakCount || 0) + 1;
-        } else if (data.lastCheckedIn === todayStr) {
-          nextStreak = data.streakCount || 1;
-        } else {
-          nextStreak = 1;
-        }
-      }
-
-      history.push(todayStr);
-      
-      // Award badges based on streak count
-      if (nextStreak >= 1 && !badges.includes('初级书虫')) {
-        badges.push('初级书虫');
-      }
-      if (nextStreak >= 3 && !badges.includes('同人真爱粉')) {
-        badges.push('同人真爱粉');
-      }
-      if (nextStreak >= 7 && !badges.includes('狂热书圣')) {
-        badges.push('狂热书圣');
-      }
-
-      await setDoc(streakDocRef, {
-        id: user.firebaseUid,
-        userId: user.firebaseUid,
-        username: user.username,
-        streakCount: nextStreak,
-        lastCheckedIn: todayStr,
-        history,
-        badges,
-        updatedAt: new Date().toISOString()
-      });
-
-      alert(`打卡成功！已连续打卡 ${nextStreak} 天！🎉 \n荣获称号：${badges[badges.length - 1] || '无'}`);
-    } catch (error) {
+      const res = await performDailyCheckIn(user);
+      alert(res.message);
+    } catch (error: any) {
       console.error("Check-in failed:", error);
-      alert("打卡失败，请重试。");
+      alert("打卡失败: " + (error?.message || "网络异常，请重试"));
     } finally {
       setCheckingIn(false);
     }
@@ -319,9 +268,9 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
           description: '本月主题：宿命对立与爱恨纠葛。谁才是你心中最意难平的同人CP？快为你心爱的CP投上宝贵的一票，前两名将获得全站特别推荐位！',
           isActive: true,
           candidates: [
-            { id: 'cand_1', name: '【魔尊 × 仙尊】 苍溟 & 叶清歌', description: '高冷仙尊为苍生断念，偏执魔尊囚爱百年：“若毁这诸天能换你回头，吾愿万劫不复。”', votes: 124, voters: [] },
-            { id: 'cand_2', name: '【双向卧底】 萧凛 & 陆言安', description: '身处深渊，心向微光。他们在刀刃上跳舞，在黑夜中紧拥：“下辈子，我们干干净净地相爱。”', votes: 98, voters: [] },
-            { id: 'cand_3', name: '【病娇年下】 顾小野 & 傅廷深', description: '“傅先生，既然不能做你唯一的玫瑰，那就做刺入你骨血的荆棘吧。”', votes: 145, voters: [] }
+            { id: 'cand_1', title: '【魔尊 × 仙尊】 苍溟 & 叶清歌', name: '【魔尊 × 仙尊】 苍溟 & 叶清歌', subTitle: '高冷仙尊为苍生断念，偏执魔尊囚爱百年：“若毁这诸天能换你回头，吾愿万劫不复。”', description: '高冷仙尊为苍生断念，偏执魔尊囚爱百年：“若毁这诸天能换你回头，吾愿万劫不复。”', votes: 124, votesCount: 124, voters: [] },
+            { id: 'cand_2', title: '【双向卧底】 萧凛 & 陆言安', name: '【双向卧底】 萧凛 & 陆言安', subTitle: '身处深渊，心向微光。他们在刀刃上跳舞，在黑夜中紧拥：“下辈子，我们干干净净地相爱。”', description: '身处深渊，心向微光。他们在刀刃上跳舞，在黑夜中紧拥：“下辈子，我们干干净净地相爱。”', votes: 98, votesCount: 98, voters: [] },
+            { id: 'cand_3', title: '【病娇年下】 顾小野 & 傅廷深', name: '【病娇年下】 顾小野 & 傅廷深', subTitle: '“傅先生，既然不能做你唯一的玫瑰，那就做刺入你骨血的荆棘吧。”', description: '“傅先生，既然不能做你唯一的玫瑰，那就做刺入你骨血的荆棘吧。”', votes: 145, votesCount: 145, voters: [] }
           ],
           createdAt: new Date().toISOString()
         };
@@ -345,20 +294,28 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
     }
     if (!cpPoll) return;
 
-    const hasVoted = cpPoll.candidates.some(cand => cand.voters && cand.voters.includes(user.firebaseUid));
-    if (hasVoted) {
-      alert("您本月已经投过票啦！每个主题限投一票。💖");
-      return;
-    }
-
-    setVotingId(candidateId);
+    // Check if user already voted in cp_voter_logs
     try {
+      const userLogId = `${cpPoll.id}_${user.firebaseUid}`;
+      const voterLogRef = doc(db, 'cp_voter_logs', userLogId);
+      const existingLogSnap = await getDoc(voterLogRef);
+
+      const hasVotedInDoc = cpPoll.candidates.some(cand => cand.voters && cand.voters.includes(user.firebaseUid));
+      if (existingLogSnap.exists() || hasVotedInDoc) {
+        alert("您本月已经投过票啦！每个主题限投一票。💖");
+        return;
+      }
+
+      setVotingId(candidateId);
+
       const updatedCandidates = cpPoll.candidates.map(cand => {
         if (cand.id === candidateId) {
+          const currentVotes = typeof cand.votesCount === 'number' ? cand.votesCount : (cand.votes || 0);
           return {
             ...cand,
-            votes: (cand.votes || 0) + 1,
-            voters: [...(cand.voters || []), user.firebaseUid]
+            votes: currentVotes + 1,
+            votesCount: currentVotes + 1,
+            voters: Array.from(new Set([...(cand.voters || []), user.firebaseUid]))
           };
         }
         return cand;
@@ -369,10 +326,19 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
         candidates: updatedCandidates
       });
 
-      alert("投票成功！感谢您的积极参与！🎉");
-    } catch (err) {
+      // Write voter log record
+      await setDoc(voterLogRef, {
+        candidateId,
+        pollId: cpPoll.id,
+        userId: user.firebaseUid,
+        username: user.username,
+        votedAt: new Date().toISOString()
+      });
+
+      alert("投票成功！感谢您为您喜爱的同人CP助力！🎉");
+    } catch (err: any) {
       console.error("Voting failed:", err);
-      alert("投票失败，请重试。");
+      alert("投票失败: " + (err?.message || "网络异常，请重试"));
     } finally {
       setVotingId(null);
     }
@@ -659,12 +625,25 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
         if (!matchAll) return false;
       }
 
-      // 4. Input search query
+      // 4. Blacklist / Avoidance Tags (Strict exclusion: any post containing blacklisted tag is excluded)
+      if (blacklistTags.length > 0) {
+        const hasBlacklistedTag = post.tags && post.tags.some((t) => blacklistTags.includes(t));
+        if (hasBlacklistedTag) return false;
+      }
+
+      // 5. Input search query & 6-digit shortId direct lookup (using debounced search)
+      const trimmedSearch = debouncedSearch.trim();
+      const isShortIdMatch = post.shortId && (
+        post.shortId === trimmedSearch || 
+        `#${post.shortId}` === trimmedSearch
+      );
+
       return (
-        searchMatches(search, post.title) ||
-        searchMatches(search, post.authorName) ||
-        searchMatches(search, post.content) ||
-        (post.tags && post.tags.some(t => searchMatches(search, t)))
+        isShortIdMatch ||
+        searchMatches(debouncedSearch, post.title) ||
+        searchMatches(debouncedSearch, post.authorName) ||
+        searchMatches(debouncedSearch, post.content) ||
+        (post.tags && post.tags.some(t => searchMatches(debouncedSearch, t)))
       );
     })
     .sort((a, b) => {
@@ -905,59 +884,110 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
 
       {homeTab === 'posts' && (
         <>
-          {/* Category Tags selection bar */}
+          {/* Category Tags & Blacklist selection bar */}
           <div className="mb-8 bg-white p-5 rounded-2xl border border-gray-100 shadow-2xs space-y-3.5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Tag className="h-4 w-4 text-indigo-500" />
-                <span className="text-xs font-bold text-gray-900 font-display">多维标签筛选</span>
+                <span className="text-xs font-bold text-gray-900 font-display">题材筛选与避雷过滤</span>
               </div>
-              {selectedTags.length > 0 && (
+              {(selectedTags.length > 0 || blacklistTags.length > 0) && (
                 <button
-                  onClick={() => setSelectedTags([])}
+                  onClick={() => {
+                    setSelectedTags([]);
+                    setBlacklistTags([]);
+                  }}
                   className="text-[10px] font-bold text-indigo-600 hover:text-indigo-500 hover:underline cursor-pointer"
                 >
-                  清除全部已选 ({selectedTags.length})
+                  重置全部 ({selectedTags.length + blacklistTags.length})
                 </button>
               )}
             </div>
 
-            {selectedTags.length > 0 ? (
-              <div className="flex flex-wrap gap-1.5 p-3 bg-gray-50/50 rounded-xl border border-gray-100">
-                {selectedTags.map((tag) => (
-                  <span
-                    key={tag}
-                    className="inline-flex items-center gap-1 pl-2.5 pr-1.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 text-xs font-bold border border-indigo-100/60 animate-in fade-in zoom-in-95 duration-100"
-                  >
-                    {tag}
-                    <button
-                      type="button"
-                      onClick={() => setSelectedTags(prev => prev.filter(t => t !== tag))}
-                      className="p-0.5 hover:bg-indigo-100 text-indigo-500 hover:text-indigo-800 rounded-md transition-colors cursor-pointer"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </span>
-                ))}
+            {/* Selected Include & Exclude tags preview */}
+            {(selectedTags.length > 0 || blacklistTags.length > 0) ? (
+              <div className="space-y-2 p-3 bg-gray-50/50 rounded-xl border border-gray-100">
+                {selectedTags.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] font-bold text-indigo-600 mr-1 flex items-center gap-1">
+                      <Check className="h-3 w-3" /> 包含题材:
+                    </span>
+                    {selectedTags.map((tag) => (
+                      <span
+                        key={tag}
+                        className="inline-flex items-center gap-1 pl-2.5 pr-1.5 py-0.5 rounded-lg bg-indigo-50 text-indigo-700 text-xs font-bold border border-indigo-100/60"
+                      >
+                        {tag}
+                        <button
+                          type="button"
+                          onClick={() => setSelectedTags(prev => prev.filter(t => t !== tag))}
+                          className="p-0.5 hover:bg-indigo-100 text-indigo-500 hover:text-indigo-800 rounded-md transition-colors cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {blacklistTags.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-gray-150/60">
+                    <span className="text-[10px] font-bold text-rose-600 mr-1 flex items-center gap-1">
+                      <Ban className="h-3 w-3" /> 避雷屏蔽:
+                    </span>
+                    {blacklistTags.map((tag) => (
+                      <span
+                        key={tag}
+                        className="inline-flex items-center gap-1 pl-2.5 pr-1.5 py-0.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-bold border border-rose-100/60"
+                      >
+                        🚫 {tag}
+                        <button
+                          type="button"
+                          onClick={() => setBlacklistTags(prev => prev.filter(t => t !== tag))}
+                          className="p-0.5 hover:bg-rose-100 text-rose-500 hover:text-rose-800 rounded-md transition-colors cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
             ) : (
-              <div className="text-center py-4 bg-gray-50/50 border border-dashed border-gray-250 rounded-xl">
-                <span className="text-[11px] text-gray-400 font-medium">💡 当前未应用任何标签筛选，点击下方按钮开始多维过滤</span>
+              <div className="text-center py-3 bg-gray-50/50 border border-dashed border-gray-250 rounded-xl">
+                <span className="text-[11px] text-gray-400 font-medium">💡 点击下方按钮选择包含的喜好题材，或添加避雷黑名单标签（如 BE, 乱伦等）</span>
               </div>
             )}
 
-            <button
-              type="button"
-              onClick={() => {
-                setTagSearchQuery('');
-                setActiveTagTab('全部');
-                setShowTagModal(true);
-              }}
-              className="w-full flex items-center justify-center gap-1.5 py-2.5 px-4 bg-indigo-50 hover:bg-indigo-100 text-indigo-600 hover:text-indigo-700 rounded-xl text-xs font-bold transition-all border border-indigo-100/55 cursor-pointer shadow-3xs"
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-              选择多维筛选标签 ({selectedTags.length > 0 ? `已选 ${selectedTags.length} 个` : '点击选择题材设定'})
-            </button>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setTagModalMode('include');
+                  setTagSearchQuery('');
+                  setActiveTagTab('全部');
+                  setShowTagModal(true);
+                }}
+                className="flex items-center justify-center gap-1.5 py-2.5 px-4 bg-indigo-50 hover:bg-indigo-100 text-indigo-600 hover:text-indigo-700 rounded-xl text-xs font-bold transition-all border border-indigo-100/55 cursor-pointer shadow-3xs"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <span>选择喜好题材 ({selectedTags.length > 0 ? `已选 ${selectedTags.length} 个` : '添加'})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setTagModalMode('exclude');
+                  setTagSearchQuery('');
+                  setActiveTagTab('全部');
+                  setShowTagModal(true);
+                }}
+                className="flex items-center justify-center gap-1.5 py-2.5 px-4 bg-rose-50 hover:bg-rose-100 text-rose-600 hover:text-rose-700 rounded-xl text-xs font-bold transition-all border border-rose-100/55 cursor-pointer shadow-3xs"
+              >
+                <Ban className="h-3.5 w-3.5 text-rose-500" />
+                <span>设置避雷标签 ({blacklistTags.length > 0 ? `已屏蔽 ${blacklistTags.length} 个` : '如 BE/虐文'})</span>
+              </button>
+            </div>
           </div>
 
           {/* Search and sort toolbar */}
@@ -968,7 +998,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
               </span>
               <input
                 type="text"
-                placeholder="搜索博文标题、正文、作者、标签..."
+                placeholder="输入 6 位短码 (如 123456) 直达、搜索标题、作者、正文..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 className="allow-paste w-full bg-gray-50/50 border border-gray-200 rounded-xl py-2 pl-9 pr-3 text-xs text-gray-850 placeholder-gray-400 focus:outline-none focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500 transition-all"
@@ -1175,6 +1205,20 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
               })}
             </div>
           )}
+
+          {/* Progressive Load More Button to strictly manage network consumption */}
+          {posts.length >= feedLimit && (
+            <div className="mt-8 flex justify-center pb-4">
+              <button
+                type="button"
+                onClick={() => setFeedLimit(prev => prev + 15)}
+                className="px-6 py-2.5 bg-white border border-gray-200 hover:border-indigo-300 hover:bg-indigo-50/40 text-gray-700 hover:text-indigo-600 rounded-xl text-xs font-bold transition-all shadow-2xs flex items-center gap-2 cursor-pointer"
+              >
+                <span>加载更多博文 (+15)</span>
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </div>
+          )}
         </>
       )}
 
@@ -1270,99 +1314,111 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
             )}
 
             {/* 1. 每日阅读打卡 / 7-Day Streak challenge */}
-            <div className="bg-white rounded-2xl border border-gray-100 p-6 shadow-2xs space-y-4">
-              <div className="flex items-center justify-between gap-4">
-                <div className="flex items-center gap-2">
-                  <div className="p-1.5 bg-rose-50 text-rose-600 rounded-xl">
-                    <Flame className="h-5 w-5 animate-pulse text-rose-500" />
-                  </div>
-                  <div>
-                    <h3 className="text-sm font-bold text-gray-900 font-display">连续阅读打卡挑战</h3>
-                    <p className="text-[10px] text-gray-400">每天阅读任意博文即在此打卡，连续打卡可获得尊贵虚拟成就称号勋章！</p>
-                  </div>
-                </div>
-                
-                <button
-                  onClick={handleCheckIn}
-                  disabled={checkingIn}
-                  className={`px-5 py-2 rounded-xl text-xs font-black tracking-wide shadow-sm hover:shadow transition-all shrink-0 cursor-pointer ${
-                    streakInfo?.history?.includes(new Date().toISOString().slice(0, 10))
-                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 cursor-not-allowed'
-                      : 'bg-gradient-to-r from-rose-500 to-amber-500 text-white hover:opacity-90'
-                  }`}
-                >
-                  {checkingIn ? (
-                    <div className="flex items-center gap-1.5">
-                      <Loader2 className="h-3 w-3 border-white shrink-0" />
-                      记录中...
-                    </div>
-                  ) : streakInfo?.history?.includes(new Date().toISOString().slice(0, 10)) ? (
-                    '✨ 今日已完成打卡'
-                  ) : (
-                    '🚀 立即今日打卡'
-                  )}
-                </button>
-              </div>
+            {(() => {
+              const todayStr = getLocalDateString(0);
+              const isTodayCheckedIn = Boolean(
+                streakInfo?.lastCheckedIn === todayStr ||
+                user?.lastCheckInDate === todayStr ||
+                streakInfo?.history?.includes(todayStr)
+              );
+              const currentStreak = streakInfo?.streakCount ?? user?.streakDays ?? 0;
+              const allBadges = Array.from(new Set([...(streakInfo?.badges || []), ...(user?.badges || [])]));
 
-              {/* 7 Days Progress bubbles */}
-              <div className="grid grid-cols-7 gap-2.5 py-2.5">
-                {[...Array(7)].map((_, i) => {
-                  const dayNum = i + 1;
-                  const currentStreak = streakInfo?.streakCount || 0;
-                  const isCompleted = currentStreak >= dayNum;
-                  
-                  return (
-                    <div
-                      key={i}
-                      className={`flex flex-col items-center justify-center p-2.5 rounded-xl border transition-all ${
-                        isCompleted
-                          ? 'bg-rose-50/50 border-rose-200 text-rose-600 shadow-3xs'
-                          : 'bg-gray-50 border-gray-200/65 text-gray-400'
+              return (
+                <div className="bg-white rounded-2xl border border-gray-100 p-6 shadow-2xs space-y-4">
+                  <div className="flex items-center justify-between gap-4">
+                    <div className="flex items-center gap-2">
+                      <div className="p-1.5 bg-rose-50 text-rose-600 rounded-xl">
+                        <Flame className="h-5 w-5 animate-pulse text-rose-500" />
+                      </div>
+                      <div>
+                        <h3 className="text-sm font-bold text-gray-900 font-display">连续阅读打卡挑战</h3>
+                        <p className="text-[10px] text-gray-400">每天阅读任意博文即在此打卡，连续打卡可获得尊贵虚拟成就称号勋章！</p>
+                      </div>
+                    </div>
+                    
+                    <button
+                      onClick={handleCheckIn}
+                      disabled={checkingIn || isTodayCheckedIn}
+                      className={`px-5 py-2 rounded-xl text-xs font-black tracking-wide shadow-sm hover:shadow transition-all shrink-0 cursor-pointer ${
+                        isTodayCheckedIn
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 cursor-not-allowed'
+                          : 'bg-gradient-to-r from-rose-500 to-amber-500 text-white hover:opacity-90'
                       }`}
                     >
-                      <span className="text-[9px] font-sans font-bold uppercase">DAY {dayNum}</span>
-                      <div className="h-6 w-6 rounded-full flex items-center justify-center mt-1 bg-white border border-gray-150">
-                        {isCompleted ? (
-                          <Check className="h-3.5 w-3.5 text-rose-500 font-black" />
+                      {checkingIn ? (
+                        <div className="flex items-center gap-1.5">
+                          <Loader2 className="h-3 w-3 border-white shrink-0" />
+                          记录中...
+                        </div>
+                      ) : isTodayCheckedIn ? (
+                        '✨ 今日已完成打卡'
+                      ) : (
+                        '🚀 立即今日打卡'
+                      )}
+                    </button>
+                  </div>
+
+                  {/* 7 Days Progress bubbles */}
+                  <div className="grid grid-cols-7 gap-2.5 py-2.5">
+                    {[...Array(7)].map((_, i) => {
+                      const dayNum = i + 1;
+                      const isCompleted = currentStreak >= dayNum;
+                      
+                      return (
+                        <div
+                          key={i}
+                          className={`flex flex-col items-center justify-center p-2.5 rounded-xl border transition-all ${
+                            isCompleted
+                              ? 'bg-rose-50/50 border-rose-200 text-rose-600 shadow-3xs'
+                              : 'bg-gray-50 border-gray-200/65 text-gray-400'
+                          }`}
+                        >
+                          <span className="text-[9px] font-sans font-bold uppercase">DAY {dayNum}</span>
+                          <div className="h-6 w-6 rounded-full flex items-center justify-center mt-1 bg-white border border-gray-150">
+                            {isCompleted ? (
+                              <Check className="h-3.5 w-3.5 text-rose-500 font-black" />
+                            ) : (
+                              <Clock className="h-3.5 w-3.5 text-gray-300" />
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Badges section */}
+                  <div className="bg-gray-50/60 rounded-xl p-4 border border-gray-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                    <div className="space-y-1">
+                      <span className="text-[10px] font-bold text-gray-400 uppercase font-sans tracking-wider block">我的打卡数据 & 实绩</span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xl font-black text-rose-600 font-mono">{currentStreak}</span>
+                        <span className="text-xs text-gray-600 font-medium">天连续打卡里程碑</span>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="text-[10px] font-bold text-gray-400 uppercase font-sans tracking-wider block">已获得荣誉成就勋章</span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {allBadges.length > 0 ? (
+                          allBadges.map(badge => (
+                            <span
+                              key={badge}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-black bg-rose-100 text-rose-800 border border-rose-200 shadow-3xs animate-fade-in"
+                            >
+                              <Award className="h-3.5 w-3.5 text-rose-600" />
+                              {badge}
+                            </span>
+                          ))
                         ) : (
-                          <Clock className="h-3.5 w-3.5 text-gray-300" />
+                          <span className="text-[10px] text-gray-400 italic">暂无勋章，连续打卡1天、3天、7天将获得荣誉！</span>
                         )}
                       </div>
                     </div>
-                  );
-                })}
-              </div>
-
-              {/* Badges section */}
-              <div className="bg-gray-50/60 rounded-xl p-4 border border-gray-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-                <div className="space-y-1">
-                  <span className="text-[10px] font-bold text-gray-400 uppercase font-sans tracking-wider block">我的打卡数据 & 实绩</span>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xl font-black text-rose-600 font-mono">{streakInfo?.streakCount || 0}</span>
-                    <span className="text-xs text-gray-600 font-medium">天连续打卡里程碑</span>
                   </div>
                 </div>
-
-                <div className="space-y-1.5">
-                  <span className="text-[10px] font-bold text-gray-400 uppercase font-sans tracking-wider block">已获得荣誉成就勋章</span>
-                  <div className="flex flex-wrap gap-1.5">
-                    {streakInfo?.badges && streakInfo.badges.length > 0 ? (
-                      streakInfo.badges.map(badge => (
-                        <span
-                          key={badge}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-black bg-rose-100 text-rose-800 border border-rose-200 shadow-3xs animate-fade-in"
-                        >
-                          <Award className="h-3.5 w-3.5 text-rose-600" />
-                          {badge}
-                        </span>
-                      ))
-                    ) : (
-                      <span className="text-[10px] text-gray-400 italic">暂无勋章，连续打卡1天、3天、7天将获得荣誉！</span>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </div>
+              );
+            })()}
 
             {/* 2. CP 投票 / Pick 榜 (Monthly CP Theme) */}
             <div className="bg-white rounded-2xl border border-gray-100 p-6 shadow-2xs space-y-4">
@@ -1385,24 +1441,30 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
 
                   <div className="space-y-3.5">
                     {cpPoll.candidates.map((cand) => {
-                      const totalVotes = cpPoll.candidates.reduce((sum, c) => sum + (c.votes || 0), 0) || 1;
-                      const percentage = Math.round(((cand.votes || 0) / totalVotes) * 100);
+                      const candVotes = typeof cand.votesCount === 'number' ? cand.votesCount : (cand.votes || 0);
+                      const totalVotes = cpPoll.candidates.reduce((sum, c) => {
+                        const v = typeof c.votesCount === 'number' ? c.votesCount : (c.votes || 0);
+                        return sum + v;
+                      }, 0) || 1;
+                      const percentage = Math.round((candVotes / totalVotes) * 100);
                       const hasVotedThisPoll = cpPoll.candidates.some(c => c.voters && c.voters.includes(user?.firebaseUid || ''));
                       const userVotedThisCand = cand.voters && cand.voters.includes(user?.firebaseUid || '');
+                      const candName = cand.title || cand.name || 'CP 组合';
+                      const candDesc = cand.subTitle || cand.quote || cand.description || '';
 
                       return (
                         <div key={cand.id} className="bg-gray-50/50 p-4 rounded-xl border border-gray-150/70 space-y-3 relative overflow-hidden group">
                           <div className="flex justify-between items-start gap-4">
                             <div className="space-y-0.5 text-left min-w-0">
                               <h5 className="text-xs font-extrabold text-gray-900 font-display flex items-center gap-1.5">
-                                {cand.name}
+                                {candName}
                                 {userVotedThisCand && (
                                   <span className="text-[8px] bg-indigo-100 text-indigo-850 px-1.5 py-0.5 rounded-md font-bold shrink-0">
                                     ★ 我的选择
                                   </span>
                                 )}
                               </h5>
-                              <p className="text-[10px] text-gray-500 leading-normal line-clamp-2">{cand.description}</p>
+                              {candDesc && <p className="text-[10px] text-gray-500 leading-normal line-clamp-2">{candDesc}</p>}
                             </div>
 
                             <button
@@ -1430,7 +1492,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                           <div className="space-y-1 pt-1 shrink-0">
                             <div className="flex justify-between items-center text-[10px] text-gray-400 font-semibold font-mono">
                               <span>支持率 {percentage}%</span>
-                              <span>{cand.votes || 0} 票</span>
+                              <span>{candVotes} 票</span>
                             </div>
                             <div className="h-2 w-full bg-gray-100 rounded-full overflow-hidden">
                               <div
@@ -1892,23 +1954,48 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
         <AuthorDirectory currentUser={user} onSelectAuthor={onSelectAuthor || (() => {})} />
       )}
 
-      {/* Premium Tag Selector Modal */}
+      {/* Premium Tag Selector & Blacklist Modal */}
       {showTagModal && (
         <div className="fixed inset-0 bg-zinc-950/40 backdrop-blur-xs flex items-center justify-center p-4 z-50">
           <div className="bg-white rounded-3xl max-w-2xl w-full border border-gray-100 shadow-2xl flex flex-col h-[85vh] max-h-[680px] overflow-hidden animate-in fade-in zoom-in-95 duration-150 text-left">
             
             {/* Header */}
             <div className="p-6 border-b border-gray-100 flex items-start justify-between shrink-0">
-              <div>
+              <div className="space-y-2">
                 <div className="flex items-center gap-2">
-                  <span className="p-1.5 bg-indigo-50 text-indigo-600 rounded-xl">
-                    <Tag className="h-5 w-5" />
+                  <span className={`p-1.5 rounded-xl ${tagModalMode === 'include' ? 'bg-indigo-50 text-indigo-600' : 'bg-rose-50 text-rose-600'}`}>
+                    {tagModalMode === 'include' ? <Tag className="h-5 w-5" /> : <Ban className="h-5 w-5" />}
                   </span>
-                  <h3 className="text-base font-bold text-gray-900 font-display">选择筛选标签分类</h3>
+                  <h3 className="text-base font-bold text-gray-900 font-display">
+                    {tagModalMode === 'include' ? '选择题材标签过滤 (包含)' : '设置避雷黑名单标签 (严格剔除)'}
+                  </h3>
                 </div>
-                <p className="text-xs text-gray-400 mt-1">
-                  选择多个标签进行交集过滤（例如同时选择「甜」+「现代」将仅显示同时具有这两个标签的文章）。
-                </p>
+                
+                {/* Mode Switcher Tabs */}
+                <div className="flex gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setTagModalMode('include')}
+                    className={`px-3 py-1 text-xs font-bold rounded-lg transition-all cursor-pointer ${
+                      tagModalMode === 'include'
+                        ? 'bg-indigo-600 text-white shadow-2xs'
+                        : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                    }`}
+                  >
+                    ✨ 喜好题材 ({selectedTags.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTagModalMode('exclude')}
+                    className={`px-3 py-1 text-xs font-bold rounded-lg transition-all cursor-pointer ${
+                      tagModalMode === 'exclude'
+                        ? 'bg-rose-600 text-white shadow-2xs'
+                        : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                    }`}
+                  >
+                    🚫 避雷黑名单 ({blacklistTags.length})
+                  </button>
+                </div>
               </div>
               <button
                 type="button"
@@ -1926,7 +2013,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                 <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400" />
                 <input
                   type="text"
-                  placeholder="搜索标签（例如：师徒、古代、甜...）"
+                  placeholder="搜索标签（例如：BE、师徒、古代、骨科、甜...）"
                   value={tagSearchQuery}
                   onChange={(e) => setTagSearchQuery(e.target.value)}
                   className="block w-full rounded-2xl border border-gray-200 pl-10 pr-4 py-2.5 text-xs text-gray-800 bg-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-indigo-100/50 focus:border-indigo-300 transition-all font-medium"
@@ -1952,7 +2039,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                       onClick={() => setActiveTagTab(category)}
                       className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all shrink-0 cursor-pointer ${
                         activeTagTab === category
-                          ? 'bg-indigo-600 text-white shadow-3xs'
+                          ? tagModalMode === 'include' ? 'bg-indigo-600 text-white shadow-3xs' : 'bg-rose-600 text-white shadow-3xs'
                           : 'bg-white border border-gray-200 text-gray-550 hover:bg-gray-100'
                       }`}
                     >
@@ -1975,32 +2062,47 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                   </span>
                   <div className="flex flex-wrap gap-2">
                     {AVAILABLE_TAGS.filter(tag => tag.includes(tagSearchQuery)).map((tag) => {
-                      const isSelected = selectedTags.includes(tag);
+                      const isIncluded = selectedTags.includes(tag);
+                      const isBlacklisted = blacklistTags.includes(tag);
+                      const isActiveInCurrentMode = tagModalMode === 'include' ? isIncluded : isBlacklisted;
+
                       return (
                         <button
                           key={tag}
                           type="button"
                           onClick={() => {
-                            setSelectedTags(prev => 
-                              prev.includes(tag) ? prev.filter(t => t !== tag) : [...prev, tag]
-                            );
+                            if (tagModalMode === 'include') {
+                              setSelectedTags(prev => 
+                                prev.includes(tag) ? prev.filter(t => t !== tag) : [...prev, tag]
+                              );
+                              // Remove from blacklist if added to include
+                              setBlacklistTags(prev => prev.filter(t => t !== tag));
+                            } else {
+                              setBlacklistTags(prev => 
+                                prev.includes(tag) ? prev.filter(t => t !== tag) : [...prev, tag]
+                              );
+                              // Remove from include if added to blacklist
+                              setSelectedTags(prev => prev.filter(t => t !== tag));
+                            }
                           }}
                           className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all border flex items-center gap-1.5 cursor-pointer ${
-                            isSelected
-                              ? 'bg-indigo-600 border-indigo-700 text-white shadow-xs'
-                              : 'bg-white border-gray-200 text-gray-650 hover:bg-gray-50'
+                            isActiveInCurrentMode
+                              ? tagModalMode === 'include'
+                                ? 'bg-indigo-600 border-indigo-700 text-white shadow-xs'
+                                : 'bg-rose-600 border-rose-700 text-white shadow-xs'
+                              : isIncluded
+                                ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
+                                : isBlacklisted
+                                  ? 'bg-rose-50 border-rose-200 text-rose-700 line-through'
+                                  : 'bg-white border-gray-200 text-gray-650 hover:bg-gray-50'
                           }`}
                         >
-                          {tag}
-                          {isSelected && <Check className="h-3.5 w-3.5 text-indigo-200" />}
+                          {isBlacklisted && <Ban className="h-3 w-3 text-rose-400" />}
+                          <span>{tag}</span>
+                          {isActiveInCurrentMode && <Check className="h-3.5 w-3.5 opacity-90" />}
                         </button>
                       );
                     })}
-                    {AVAILABLE_TAGS.filter(tag => tag.includes(tagSearchQuery)).length === 0 && (
-                      <p className="text-xs text-gray-450 italic py-4 w-full text-center">
-                        没有找到匹配「{tagSearchQuery}」的标签，换个词试试吧
-                      </p>
-                    )}
                   </div>
                 </div>
               ) : (
@@ -2009,29 +2111,47 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                   .filter(([categoryName]) => activeTagTab === '全部' || activeTagTab === categoryName)
                   .map(([categoryName, tags]) => (
                     <div key={categoryName} className="space-y-2.5">
-                      <span className="inline-flex items-center text-[10px] font-bold text-indigo-500 font-sans tracking-wide bg-indigo-50/70 px-2 py-0.5 rounded">
+                      <span className="inline-flex items-center text-[10px] font-bold text-gray-500 font-sans tracking-wide bg-gray-100 px-2 py-0.5 rounded">
                         {categoryName}
                       </span>
                       <div className="flex flex-wrap gap-2">
                         {tags.map((tag) => {
-                          const isSelected = selectedTags.includes(tag);
+                          const isIncluded = selectedTags.includes(tag);
+                          const isBlacklisted = blacklistTags.includes(tag);
+                          const isActiveInCurrentMode = tagModalMode === 'include' ? isIncluded : isBlacklisted;
+
                           return (
                             <button
                               key={tag}
                               type="button"
                               onClick={() => {
-                                setSelectedTags(prev => 
-                                  prev.includes(tag) ? prev.filter(t => t !== tag) : [...prev, tag]
-                                );
+                                if (tagModalMode === 'include') {
+                                  setSelectedTags(prev => 
+                                    prev.includes(tag) ? prev.filter(t => t !== tag) : [...prev, tag]
+                                  );
+                                  setBlacklistTags(prev => prev.filter(t => t !== tag));
+                                } else {
+                                  setBlacklistTags(prev => 
+                                    prev.includes(tag) ? prev.filter(t => t !== tag) : [...prev, tag]
+                                  );
+                                  setSelectedTags(prev => prev.filter(t => t !== tag));
+                                }
                               }}
                               className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all border flex items-center gap-1.5 cursor-pointer ${
-                                isSelected
-                                  ? 'bg-indigo-600 border-indigo-700 text-white shadow-xs'
-                                  : 'bg-white border-gray-200 text-gray-650 hover:bg-gray-50'
+                                isActiveInCurrentMode
+                                  ? tagModalMode === 'include'
+                                    ? 'bg-indigo-600 border-indigo-700 text-white shadow-xs'
+                                    : 'bg-rose-600 border-rose-700 text-white shadow-xs'
+                                  : isIncluded
+                                    ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
+                                    : isBlacklisted
+                                      ? 'bg-rose-50 border-rose-200 text-rose-700 line-through'
+                                      : 'bg-white border-gray-200 text-gray-650 hover:bg-gray-50'
                               }`}
                             >
-                              {tag}
-                              {isSelected && <Check className="h-3.5 w-3.5 text-indigo-200" />}
+                              {isBlacklisted && <Ban className="h-3 w-3 text-rose-400" />}
+                              <span>{tag}</span>
+                              {isActiveInCurrentMode && <Check className="h-3.5 w-3.5 opacity-90" />}
                             </button>
                           );
                         })}
@@ -2044,22 +2164,10 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
             {/* Footer */}
             <div className="p-6 border-t border-gray-100 bg-gray-50/50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 shrink-0">
               <div className="space-y-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="text-xs text-gray-500 font-semibold">当前已选过滤标签:</span>
-                  <span className="text-xs font-bold text-indigo-600">
-                    {selectedTags.length} 个标签
-                  </span>
-                </div>
-                {/* Micro-preview of selected items in footer */}
-                <div className="flex flex-wrap gap-1 max-w-md">
-                  {selectedTags.map(tag => (
-                    <span key={tag} className="inline-flex items-center text-[9px] font-bold bg-indigo-50 text-indigo-600 px-1.5 py-0.5 rounded-md border border-indigo-100/50">
-                      {tag}
-                    </span>
-                  ))}
-                  {selectedTags.length === 0 && (
-                    <span className="text-[10px] text-gray-400 italic">全部文章（未设置标签过滤）</span>
-                  )}
+                <div className="flex items-center gap-2 text-xs font-semibold text-gray-600">
+                  <span>喜好包含: <strong className="text-indigo-600 font-bold">{selectedTags.length}</strong> 个</span>
+                  <span className="text-gray-300">|</span>
+                  <span>避雷屏蔽: <strong className="text-rose-600 font-bold">{blacklistTags.length}</strong> 个</span>
                 </div>
               </div>
 
@@ -2067,18 +2175,24 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                 <button
                   type="button"
                   onClick={() => {
-                    setSelectedTags([]);
+                    if (tagModalMode === 'include') {
+                      setSelectedTags([]);
+                    } else {
+                      setBlacklistTags([]);
+                    }
                   }}
                   className="px-4 py-2 border border-gray-250 hover:bg-gray-100 text-gray-650 hover:text-gray-800 rounded-xl text-xs font-semibold transition-all cursor-pointer"
                 >
-                  清空筛选
+                  清空当前模式
                 </button>
                 <button
                   type="button"
                   onClick={() => setShowTagModal(false)}
-                  className="px-5 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer bg-indigo-600 text-white hover:bg-indigo-700 shadow-sm"
+                  className={`px-5 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer text-white shadow-sm ${
+                    tagModalMode === 'include' ? 'bg-indigo-600 hover:bg-indigo-700' : 'bg-rose-600 hover:bg-rose-700'
+                  }`}
                 >
-                  确认并应用筛选 ({selectedTags.length}个)
+                  确认并应用
                 </button>
               </div>
             </div>

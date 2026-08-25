@@ -39,6 +39,7 @@ export default function Onboarding({ user, onComplete }: OnboardingProps) {
   // Profile Form States initialized with existing firebase SSO details if available
   const [username, setUsername] = useState(user.username || '');
   const [birthday, setBirthday] = useState(user.birthday || '');
+  const [filterR18, setFilterR18] = useState<boolean>(user.filterR18 !== false); // default true (filter enabled)
   const [avatar, setAvatar] = useState(user.avatar || '');
   const [hasUploadedAvatar, setHasUploadedAvatar] = useState(() => {
     if (user.avatar && !user.avatar.includes('unsplash.com/photo-1534528741775-53994a69daeb')) {
@@ -82,6 +83,7 @@ export default function Onboarding({ user, onComplete }: OnboardingProps) {
         username: username.trim(),
         birthday: birthday || '',
         avatar: avatar,
+        filterR18: filterR18,
         onboarded: true, // Mark user as fully onboarded
       };
 
@@ -287,6 +289,36 @@ export default function Onboarding({ user, onComplete }: OnboardingProps) {
                   onChange={(e) => setBirthday(e.target.value)}
                   className="block w-full rounded-xl border border-gray-200 py-2.5 px-3.5 text-xs text-gray-800 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-indigo-100 focus:border-indigo-500 transition-all font-sans font-medium"
                 />
+              </div>
+
+              {/* R-18 Content Filter Toggle Preference Question */}
+              <div className="p-4 bg-gray-50/60 rounded-2xl border border-gray-200/70 space-y-2">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm">🔞</span>
+                    <div>
+                      <h4 className="text-xs font-bold text-gray-900 font-display">是否开启 R-18 内容过滤开关？</h4>
+                      <p className="text-[11px] text-gray-500 font-sans mt-0.5">
+                        {filterR18 
+                          ? '已开启过滤（默认）：首页将自动隐藏成人向与敏感 R-18 题材博文。' 
+                          : '已关闭过滤：您将在首页正常浏览包含 R-18 分级的全部同人作品。'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setFilterR18(!filterR18)}
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      filterR18 ? 'bg-indigo-600' : 'bg-gray-300'
+                    }`}
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
+                        filterR18 ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
               </div>
 
               {/* Avatar Preset List Selector */}

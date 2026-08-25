@@ -118,8 +118,7 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
       setUsersList(loadedUsers);
       setLoadingUsers(false);
     }, (error) => {
-      console.error("Failed to load users:", error);
-      handleFirestoreError(error, OperationType.LIST, 'users');
+      console.warn("Failed to load users in admin panel:", error);
       setLoadingUsers(false);
     });
 
@@ -142,8 +141,7 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
       setPostsList(loadedPosts);
       setLoadingPosts(false);
     }, (error) => {
-      console.error("Failed to load posts inside admin panel:", error);
-      handleFirestoreError(error, OperationType.LIST, 'posts');
+      console.warn("Failed to load posts inside admin panel:", error);
       setLoadingPosts(false);
     });
 

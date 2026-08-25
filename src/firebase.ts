@@ -1,6 +1,12 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
-import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
+import {
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  doc,
+  getDocFromServer
+} from 'firebase/firestore';
 import firebaseConfigDefault from '../firebase-applet-config.json';
 
 // Support custom configuration via VITE_ environment variables with fallback to user's custom project keys
@@ -19,7 +25,14 @@ const customConfig = {
 
 const app = initializeApp(customConfig);
 const dbId = customConfig.firestoreDatabaseId && customConfig.firestoreDatabaseId !== "(default)" ? customConfig.firestoreDatabaseId : undefined;
-export const db = dbId ? getFirestore(app, dbId) : getFirestore(app);
+
+// Initialize Firestore with IndexedDB Multi-Tab Persistent Local Cache for offline speed and cloud read minimization
+export const db = initializeFirestore(app, {
+  localCache: persistentLocalCache({
+    tabManager: persistentMultipleTabManager()
+  })
+}, dbId);
+
 export const auth = getAuth(app);
 
 // Connectivity testing requirement from Firebase Integration Skill:

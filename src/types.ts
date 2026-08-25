@@ -13,8 +13,25 @@ export interface AppUser {
   updatePlan?: string; // Author update plan / schedule
   lastPunchIn?: string; // ISO timestamp of last punch-in
   punchInStreak?: number; // Punch-in streak days
+  lastCheckInDate?: string; // YYYY-MM-DD format for consecutive check-ins
+  streakDays?: number; // Consecutive check-in streak count
+  badges?: string[]; // Unlocked badge IDs/names
   ageConfirmed?: boolean; // R18 reading age confirmation
   isMuted?: boolean; // Mute state
+}
+
+export interface Series {
+  id: string;
+  authorId: string;
+  authorName?: string;
+  title: string;
+  description?: string;
+  coverImage?: string;
+  status: 'ongoing' | 'completed' | 'hiatus'; // 连载中 | 已完结 | 已停更
+  hasR18Content?: boolean; // 是否包含 R-18 博文
+  postsCount: number;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface WritingSubscription {
@@ -216,10 +233,25 @@ export interface StoryBounty {
 
 export interface CPCandidate {
   id: string;
-  name: string;
-  description: string;
-  votes: number;
-  voters: string[];
+  title: string;
+  subTitle?: string;
+  quote?: string;
+  name?: string;
+  description?: string;
+  votesCount?: number;
+  votes?: number;
+  tags?: string[];
+  voters?: string[];
+  createdAt?: string;
+}
+
+export interface CPVoterLog {
+  id?: string;
+  candidateId: string;
+  userId: string;
+  username?: string;
+  pollId?: string;
+  votedAt: string;
 }
 
 export interface CPVoteTheme {

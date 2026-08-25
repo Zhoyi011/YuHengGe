@@ -7,7 +7,7 @@ import SeriesDirectory from './SeriesDirectory';
 import ShareCardModal from './ShareCardModal';
 import { incrementReadingTime, calculateReaderLevel } from '../utils/readingTime';
 import { ArrowLeft, Heart, Calendar, User, Trash2, Edit, Loader2, Sparkles, AlertTriangle, CheckCircle, X, Copy, UserPlus, UserCheck, MessageSquare, Bookmark as BookmarkIcon, Check, AlertCircle, ChevronDown, Download, Star, BookOpen, Wifi, WifiOff, Smartphone, Cloud, Play, Pause, Square, Volume2, Headphones, Settings, ChevronRight, ChevronLeft, Award } from 'lucide-react';
-import ImageWrapper from './ImageWrapper';
+import ImageWrapper, { isSaveDataEnabled } from './ImageWrapper';
 import { safeLocalStorage } from '../utils/safeStorage';
 import { getDriveAccessToken, connectGoogleDrive, searchOrCreateFolder, backupPostToDrive } from '../utils/googleDrive';
 
@@ -246,6 +246,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     if (index < 0 || index >= ttsParagraphs.length) return;
     if (prefetchedAudioRef.current[index]) return;
     if (isWebSpeechMode) return; // No prefetch needed for local speech
+    if (isSaveDataEnabled()) return; // Conserve cellular data when Save-Data mode is active
 
     try {
       const res = await fetch('/api/tts/generate', {
@@ -588,6 +589,27 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     document.body.appendChild(element);
     element.click();
     document.body.removeChild(element);
+  };
+
+  const handleDownloadTxt = () => {
+    if (!post) return;
+    const headerInfo = `=====================================\n《${post.title}》\n作者：${post.authorName}\n发布时间：${new Date(post.createdAt).toLocaleString()}\n6位专属短码：${post.shortId || '无'}\n=====================================\n\n`;
+    // Clean markdown notation for clean TXT reading
+    const cleanBody = post.content
+      .replace(/!\[.*?\]\(.*?\)/g, '[插图]')
+      .replace(/\[(.*?)\]\(.*?\)/g, '$1')
+      .replace(/[#*`_~]/g, '');
+
+    const fullTxtContent = headerInfo + cleanBody;
+    const element = document.createElement("a");
+    const file = new Blob([fullTxtContent], { type: 'text/plain;charset=utf-8' });
+    element.href = URL.createObjectURL(file);
+    element.download = `${post.title || 'post'}.txt`;
+    document.body.appendChild(element);
+    element.click();
+    document.body.removeChild(element);
+    setToastMessage({ type: 'success', text: '📄 已成功导出为纯文本 TXT 小说文件！' });
+    setTimeout(() => setToastMessage(null), 3000);
   };
 
   const handleBackupToDrive = async (forceAuthPopup = false) => {
@@ -1815,6 +1837,15 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
               >
                 <Smartphone className={`h-3.5 w-3.5 ${isOfflineSaved ? 'text-emerald-500' : 'text-gray-400'}`} />
                 <span className="inline">{isOfflineSaved ? '已存离线' : '离线保存'}</span>
+              </button>
+
+              <button
+                onClick={handleDownloadTxt}
+                className="inline-flex items-center justify-center gap-1.5 h-8 px-3 rounded-xl border border-gray-150 bg-white text-gray-600 hover:bg-indigo-50 hover:text-indigo-600 transition-all font-semibold text-xs shadow-3xs cursor-pointer shrink-0"
+                title="一键导出为 TXT 纯文本小说文件"
+              >
+                <Download className="h-3.5 w-3.5 text-indigo-500" />
+                <span className="inline">导出TXT</span>
               </button>
 
               <button

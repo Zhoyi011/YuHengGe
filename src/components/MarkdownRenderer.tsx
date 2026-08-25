@@ -8,11 +8,11 @@ interface MarkdownRendererProps {
 
 export default function MarkdownRenderer({ content }: MarkdownRendererProps) {
   return (
-    <div className="markdown-body prose max-w-none text-gray-800 leading-relaxed">
+    <div className="markdown-body prose max-w-none text-gray-800 leading-relaxed break-words [overflow-wrap:anywhere] min-w-0 w-full">
       <ReactMarkdown
         components={{
           img: ({ node, ...props }) => (
-            <span className="block my-6 text-center">
+            <span className="block my-6 text-center max-w-full overflow-hidden">
               <ImageWrapper
                 src={props.src || ''}
                 alt={props.alt || ''}
@@ -21,12 +21,48 @@ export default function MarkdownRenderer({ content }: MarkdownRendererProps) {
                 style={{ imageRendering: 'auto' }}
               />
               {props.alt && (
-                <span className="block text-[11px] text-gray-400 mt-2 font-medium">
+                <span className="block text-[11px] text-gray-400 mt-2 font-medium break-words">
                   {props.alt}
                 </span>
               )}
             </span>
           ),
+          p: ({ node, children, ...props }) => (
+            <p className="my-4 leading-relaxed break-words [overflow-wrap:anywhere]" {...props}>
+              {children}
+            </p>
+          ),
+          pre: ({ node, children, ...props }) => (
+            <pre className="overflow-x-auto max-w-full rounded-xl bg-zinc-900 text-zinc-100 p-4 my-4 text-xs font-mono border border-zinc-800" {...props}>
+              {children}
+            </pre>
+          ),
+          code: ({ node, inline, className, children, ...props }: any) => {
+            if (inline) {
+              return (
+                <code className="bg-gray-100 text-indigo-700 px-1.5 py-0.5 rounded-md font-mono text-xs break-all font-semibold" {...props}>
+                  {children}
+                </code>
+              );
+            }
+            return (
+              <code className="font-mono text-xs break-all" {...props}>
+                {children}
+              </code>
+            );
+          },
+          table: ({ node, children, ...props }) => (
+            <div className="w-full overflow-x-auto my-6 rounded-xl border border-gray-200 shadow-3xs">
+              <table className="min-w-full divide-y divide-gray-200 text-left text-xs" {...props}>
+                {children}
+              </table>
+            </div>
+          ),
+          a: ({ node, children, ...props }) => (
+            <a className="text-indigo-600 hover:text-indigo-700 underline font-medium break-all" target="_blank" rel="noopener noreferrer" {...props}>
+              {children}
+            </a>
+          )
         }}
       >
         {content}

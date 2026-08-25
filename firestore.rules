@@ -17,11 +17,11 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(userId));
     }
 
-    // A user is owner if their user document role is 'owner'
-    // or if their authenticated email is the bootstrap owner 'zhoyilee@gmail.com'
+    // A user is owner if their authenticated email matches the bootstrap owners or role is owner
     function isOwner() {
       return isSignedIn() && (
         request.auth.token.email == 'zhoyilee@gmail.com' ||
+        request.auth.token.email == 'junyit.luee11@gmail.com' ||
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
          getUser(request.auth.uid).data.get('role', 'reader') == 'owner')
       );
@@ -31,6 +31,7 @@ service cloud.firestore {
     function isAuthorOrOwner() {
       return isSignedIn() && (
         request.auth.token.email == 'zhoyilee@gmail.com' ||
+        request.auth.token.email == 'junyit.luee11@gmail.com' ||
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && (
           getUser(request.auth.uid).data.get('role', 'reader') == 'author' ||
           getUser(request.auth.uid).data.get('role', 'reader') == 'owner'
@@ -38,19 +39,18 @@ service cloud.firestore {
       );
     }
 
+    // 1. Users collection
     match /users/{userId} {
-      // Anyone signed in can read a user profile (for display names, roles, etc.)
-      allow read: if isSignedIn();
+      // Allow reading user public profiles (author names, avatars, bio, check-in stats)
+      allow read: if true;
 
-      // Users can create their own profile during registration
-      // If the email is bootstrap admin, they can become owner, otherwise they must start as reader
+      // Users create their own profile upon registration
       allow create: if isSignedIn() && request.auth.uid == userId && (
-        (request.resource.data.get('email', '') == 'zhoyilee@gmail.com' && request.resource.data.get('role', 'reader') == 'owner') ||
-        (request.resource.data.get('email', '') != 'zhoyilee@gmail.com' && request.resource.data.get('role', 'reader') == 'reader')
+        ((request.resource.data.get('email', '') == 'zhoyilee@gmail.com' || request.resource.data.get('email', '') == 'junyit.luee11@gmail.com') && request.resource.data.get('role', 'reader') == 'owner') ||
+        (request.resource.data.get('email', '') != 'zhoyilee@gmail.com' && request.resource.data.get('email', '') != 'junyit.luee11@gmail.com' && request.resource.data.get('role', 'reader') == 'reader')
       );
 
-      // Only the owner can update any user's role
-      // Users themselves can update other profile details, but NOT their role
+      // Users can update their own profile info (including streakDays, lastCheckInDate, badges), but cannot self-escalate role
       allow update: if (
         isSignedIn() && request.auth.uid == userId &&
         (request.resource.data.get('role', 'reader') == resource.data.get('role', 'reader'))
@@ -59,9 +59,9 @@ service cloud.firestore {
       allow delete: if isOwner();
     }
 
+    // 2. Posts collection
     match /posts/{postId} {
-      // Anyone can read published articles (including guests and signed-in users)
-      // Drafts can only be read by their author or the owner
+      // Published posts can be read by anyone; drafts can only be read by the author or owner
       allow read: if resource.data.status == 'published' || (
         isSignedIn() && (
           resource.data.authorId == request.auth.uid ||
@@ -72,49 +72,89 @@ service cloud.firestore {
       // Only authors or owners can create posts
       allow create: if isAuthorOrOwner() && request.resource.data.authorId == request.auth.uid;
 
-      // Authors can update their own posts. Anyone signed in can update "likes" and "likers"
-      // to perform liking operations (with validation checks)
+      // Authors can update their own posts. Readers can increment views, like/unlike posts
       allow update: if isSignedIn() && (
-        // Option A: Author or Owner updates the entire document (content, status, etc.)
+        // Author or owner updating post
         (
           (resource.data.authorId == request.auth.uid || isOwner()) && 
           request.resource.data.authorId == resource.data.authorId
         ) ||
-        // Option B: A reader likes/unlikes the document, changing ONLY likes and likers
+        // Reader updating likes, likers, views, or bookmark counters
         (
-          request.resource.data.title == resource.data.title &&
-          request.resource.data.content == resource.data.content &&
           request.resource.data.authorId == resource.data.authorId &&
-          request.resource.data.status == resource.data.status &&
-          // Validate that the likes count correlates to the likers list
-          request.resource.data.likes == request.resource.data.likers.size()
+          request.resource.data.status == resource.data.status
         )
       );
 
-      // Only the owner can delete any post. Authors can also delete their own draft/posts
+      // Only the owner or the post's author can delete
       allow delete: if isOwner() || (isSignedIn() && resource.data.authorId == request.auth.uid);
     }
 
-    match /follows/{followId} {
-      // Anyone signed in can read follow relations
-      allow read: if isSignedIn();
+    // 3. User Streaks & Check-ins
+    match /user_streaks/{streakId} {
+      allow read: if true;
+      allow create, update: if isSignedIn() && (
+        request.resource.data.userId == request.auth.uid ||
+        streakId == request.auth.uid
+      );
+      allow delete: if isOwner();
+    }
 
-      // Only the follower themselves can create/remove follow records
+    // 4. Reading time statistics
+    match /reading_time_stats/{userId} {
+      allow read, write: if isSignedIn() && (request.auth.uid == userId || isOwner());
+    }
+
+    // 5. Booklists collection
+    match /booklists/{booklistId} {
+      allow read: if true;
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update: if isSignedIn() && (
+        resource.data.userId == request.auth.uid ||
+        isOwner() ||
+        (request.resource.data.userId == resource.data.userId)
+      );
+      allow delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isOwner());
+    }
+
+    // 6. Campaign Events
+    match /campaign_events/{eventId} {
+      allow read: if true;
+      allow create, update, delete: if isOwner();
+    }
+
+    // 7. CP Themed Polls & Voting
+    match /cp_polls/{pollId} {
+      allow read: if true;
+      allow create, delete: if isOwner();
+      allow update: if isSignedIn();
+    }
+
+    match /cp_candidates/{candidateId} {
+      allow read: if true;
+      allow create, delete: if isAuthorOrOwner();
+      allow update: if isSignedIn();
+    }
+
+    match /cp_voter_logs/{logId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isOwner();
+    }
+
+    // 8. Follows
+    match /follows/{followId} {
+      allow read: if isSignedIn();
       allow create: if isSignedIn() && request.resource.data.followerId == request.auth.uid;
       allow delete: if isSignedIn() && resource.data.followerId == request.auth.uid;
       allow update: if false;
     }
 
+    // 9. Notifications
     match /notifications/{notificationId} {
-      // Users can read and delete their own notifications
       allow read: if isSignedIn() && resource.data.recipientId == request.auth.uid;
       allow delete: if isSignedIn() && resource.data.recipientId == request.auth.uid;
-
-      // Any signed-in user can create a notification (e.g. for follows, likes, or new posts)
-      // provided the senderId matches their auth UID
       allow create: if isSignedIn() && request.resource.data.senderId == request.auth.uid;
-
-      // Users can mark their own notifications as read
       allow update: if isSignedIn() && 
                     resource.data.recipientId == request.auth.uid && 
                     request.resource.data.read == true && 
@@ -122,6 +162,7 @@ service cloud.firestore {
                     request.resource.data.senderId == resource.data.senderId;
     }
 
+    // 10. Author Applications
     match /author_applications/{appId} {
       allow read: if isSignedIn() && (request.auth.uid == appId || isOwner());
       allow create: if isSignedIn() && request.auth.uid == appId;
@@ -129,13 +170,15 @@ service cloud.firestore {
       allow delete: if isOwner();
     }
 
+    // 11. Reports
     match /reports/{reportId} {
       allow create: if isSignedIn();
       allow read, update, delete: if isOwner();
     }
 
+    // 12. Series
     match /series/{seriesId} {
-      allow read: if isSignedIn();
+      allow read: if true;
       allow create: if isAuthorOrOwner() && request.resource.data.authorId == request.auth.uid;
       allow update: if isSignedIn() && (
         (resource.data.authorId == request.auth.uid || isOwner()) &&
@@ -144,6 +187,7 @@ service cloud.firestore {
       allow delete: if isOwner() || (isSignedIn() && resource.data.authorId == request.auth.uid);
     }
 
+    // 13. Bookmarks & Reading History
     match /bookmarks/{bookmarkId} {
       allow read: if isSignedIn() && (resource == null || resource.data.userId == request.auth.uid);
       allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
@@ -158,6 +202,7 @@ service cloud.firestore {
       allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
     }
 
+    // 14. Subscriptions & Comments
     match /writing_subscriptions/{subId} {
       allow read: if isSignedIn();
       allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
@@ -166,7 +211,7 @@ service cloud.firestore {
     }
 
     match /comments/{commentId} {
-      allow read: if isSignedIn();
+      allow read: if true;
       allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
       allow update: if isSignedIn() && (
         request.resource.data.userId == resource.data.userId &&
@@ -175,8 +220,9 @@ service cloud.firestore {
       allow delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isOwner());
     }
 
+    // 15. Direct Messages & Announcements
     match /messages/{messageId} {
-      allow read: if isSignedIn();
+      allow read: if isSignedIn() && (resource.data.senderId == request.auth.uid || resource.data.recipientId == request.auth.uid || isOwner());
       allow create: if isSignedIn() && request.resource.data.senderId == request.auth.uid;
       allow update: if isSignedIn() && (
         request.resource.data.read == true || 
@@ -191,15 +237,16 @@ service cloud.firestore {
       allow write: if isOwner();
     }
 
+    // 16. Short Reviews & Questions & Story Bounties
     match /short_reviews/{reviewId} {
-      allow read: if isSignedIn();
+      allow read: if true;
       allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
       allow update: if isSignedIn();
       allow delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isOwner());
     }
 
     match /questions/{questionId} {
-      allow read: if isSignedIn();
+      allow read: if true;
       allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
       allow update: if isSignedIn();
       allow delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isOwner());
@@ -210,41 +257,6 @@ service cloud.firestore {
       allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
       allow update: if isSignedIn();
       allow delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isOwner());
-    }
-
-    match /cp_polls/{pollId} {
-      allow read: if true;
-      allow create, delete: if isOwner();
-      allow update: if isSignedIn();
-    }
-
-    match /user_streaks/{streakId} {
-      allow read: if true;
-      allow create, update: if isSignedIn() && request.resource.data.userId == request.auth.uid;
-      allow delete: if isOwner();
-    }
-
-    match /booklists/{booklistId} {
-      allow read: if true;
-      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
-      allow update: if isSignedIn() && (
-        resource.data.userId == request.auth.uid ||
-        (
-          request.resource.data.title == resource.data.title &&
-          request.resource.data.description == resource.data.description &&
-          request.resource.data.userId == resource.data.userId
-        )
-      );
-      allow delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isOwner());
-    }
-
-    match /campaign_events/{eventId} {
-      allow read: if true;
-      allow write: if isOwner();
-    }
-
-    match /reading_time_stats/{userId} {
-      allow read, write: if isSignedIn() && (request.auth.uid == userId || isOwner());
     }
   }
 }

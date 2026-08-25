@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { collection, query, where, getDocs, onSnapshot, doc, getDoc, setDoc, deleteDoc, addDoc } from 'firebase/firestore';
+import { collection, query, where, getDocs, onSnapshot, doc, getDoc, setDoc, deleteDoc, updateDoc, addDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { AppUser, Post, Follow } from '../types';
-import { ArrowLeft, User, Calendar, BookOpen, Clock, Shield, Heart, Eye, MessageSquare, Loader2, Bookmark, CheckCircle2, X, Sparkles } from 'lucide-react';
+import { AppUser, Post, Follow, Series } from '../types';
+import { ArrowLeft, User, Calendar, BookOpen, Clock, Shield, Heart, Eye, MessageSquare, Loader2, Bookmark, CheckCircle2, X, Sparkles, Trash2, Layers, AlertTriangle, ShieldAlert, Check, ChevronRight, Filter, AlertCircle } from 'lucide-react';
 import ImageWrapper from './ImageWrapper';
 
 interface AuthorProfileProps {
@@ -17,11 +17,13 @@ interface AuthorProfileProps {
 export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost, onStartChat, onBack }: AuthorProfileProps) {
   const [author, setAuthor] = useState<AppUser | null>(null);
   const [posts, setPosts] = useState<Post[]>([]);
+  const [seriesList, setSeriesList] = useState<Series[]>([]);
   const [loading, setLoading] = useState(true);
   const [followersCount, setFollowersCount] = useState(0);
   const [followingCount, setFollowingCount] = useState(0);
   const [isFollowing, setIsFollowing] = useState(false);
   const [followingLoading, setFollowingLoading] = useState(false);
+  const [activeTab, setActiveTab] = useState<'posts' | 'series'>('posts');
 
   // Modal states for followers & following lists
   const [showFollowersModal, setShowFollowersModal] = useState(false);
@@ -29,7 +31,24 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
   const [followersList, setFollowersList] = useState<Follow[]>([]);
   const [followingList, setFollowingList] = useState<Follow[]>([]);
   const [profilesMap, setProfilesMap] = useState<Record<string, { username: string; avatar: string }>>({});
-  const [modalLoading, setModalLoading] = useState(false);
+  
+  // Series Detail & Delete Modal states
+  const [viewingSeries, setViewingSeries] = useState<Series | null>(null);
+  const [deleteSeriesTarget, setDeleteSeriesTarget] = useState<Series | null>(null);
+  const [deleteOption, setDeleteOption] = useState<'unbind' | 'destroy' | 'manage'>('unbind');
+  const [isDeletingSeries, setIsDeletingSeries] = useState(false);
+  const [selectedChaptersToRemove, setSelectedChaptersToRemove] = useState<string[]>([]);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  const isOwnerOrAuthor = Boolean(user && (user.firebaseUid === authorId || user.role === 'owner' || user.email === 'zhoyilee@gmail.com'));
+
+  // Toast trigger helper
+  const showToast = (msg: string) => {
+    setToastMessage(msg);
+    setTimeout(() => {
+      setToastMessage((prev) => (prev === msg ? null : prev));
+    }, 4000);
+  };
 
   // 1. Fetch Author Profile info
   useEffect(() => {
@@ -69,16 +88,33 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
       loaded.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
       setPosts(loaded);
     }, (error) => {
-      console.error("Failed to load author posts:", error);
-      handleFirestoreError(error, OperationType.LIST, 'posts');
+      console.warn("Failed to load author posts:", error);
     });
 
     return () => unsubscribe();
   }, [authorId]);
 
-  // 3. Listen to follow numbers and status
+  // 3. Fetch Author's series collection
   useEffect(() => {
-    // Listen to followers count
+    const seriesRef = collection(db, 'series');
+    const q = query(seriesRef, where('authorId', '==', authorId));
+
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const loaded = snapshot.docs.map((d) => ({
+        id: d.id,
+        ...d.data(),
+      })) as Series[];
+      loaded.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+      setSeriesList(loaded);
+    }, (error) => {
+      console.warn("Failed to load author series list:", error);
+    });
+
+    return () => unsubscribe();
+  }, [authorId]);
+
+  // 4. Listen to follow numbers and status
+  useEffect(() => {
     const followersQuery = query(collection(db, 'follows'), where('followingId', '==', authorId));
     const unsubFollowers = onSnapshot(followersQuery, (snapshot) => {
       setFollowersCount(snapshot.size);
@@ -86,7 +122,6 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
       setFollowersList(list);
     }, (err) => console.error("Failed to fetch followers list:", err));
 
-    // Listen to following count
     const followingQuery = query(collection(db, 'follows'), where('followerId', '==', authorId));
     const unsubFollowing = onSnapshot(followingQuery, (snapshot) => {
       setFollowingCount(snapshot.size);
@@ -471,78 +506,631 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
         );
       })()}
 
-      {/* Publications feed */}
-      <div className="space-y-4">
-        <h3 className="font-display font-bold text-gray-900 text-lg flex items-center gap-2">
-          <BookOpen className="h-5 w-5 text-indigo-600" />
-          作者公开发表的作品 ({posts.length})
-        </h3>
+      {/* Publications / Series Tabs */}
+      <div className="space-y-6">
+        <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+          <div className="flex items-center gap-4">
+            <button
+              onClick={() => setActiveTab('posts')}
+              className={`font-display font-bold text-base flex items-center gap-2 pb-2 -mb-3 transition-colors cursor-pointer border-b-2 ${
+                activeTab === 'posts'
+                  ? 'border-indigo-600 text-gray-900'
+                  : 'border-transparent text-gray-400 hover:text-gray-600'
+              }`}
+            >
+              <BookOpen className="h-4 w-4" />
+              <span>所有作品 ({posts.length})</span>
+            </button>
 
-        {posts.length === 0 ? (
-          <div className="text-center py-16 bg-white rounded-3xl border border-gray-100 shadow-sm">
-            <BookOpen className="h-8 w-8 text-gray-300 mx-auto mb-2" />
-            <p className="text-gray-400 text-xs">该作者暂未公开发表任何博文作品。</p>
+            <button
+              onClick={() => setActiveTab('series')}
+              className={`font-display font-bold text-base flex items-center gap-2 pb-2 -mb-3 transition-colors cursor-pointer border-b-2 ${
+                activeTab === 'series'
+                  ? 'border-indigo-600 text-indigo-600'
+                  : 'border-transparent text-gray-400 hover:text-gray-600'
+              }`}
+            >
+              <Layers className="h-4 w-4" />
+              <span>连载专栏合集 ({seriesList.length})</span>
+            </button>
           </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            {posts.map((post) => {
-              const textContent = post.content || '';
-              const cleanSummary = textContent
-                .replace(/[#*`_~]/g, '') // Remove Markdown syntax characters
-                .slice(0, 100) + (textContent.length > 100 ? '...' : '');
 
-              return (
-                <div
-                  key={post.id}
-                  onClick={() => onSelectPost(post.id)}
-                  className="group bg-white rounded-2xl border border-gray-100 p-5 sm:p-6 shadow-3xs hover:shadow-2xs hover:border-gray-200 transition-all duration-300 flex flex-col justify-between cursor-pointer"
-                >
-                  <div className="space-y-3.5">
-                    <div className="aspect-video rounded-xl overflow-hidden border border-gray-100 bg-gray-50 relative shrink-0">
-                      <ImageWrapper
-                        src={post.coverImage || post.images?.[0] || 'https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=400&q=80'}
-                        alt={post.title}
-                        width={400}
-                        isR18={post.isR18}
-                        className="w-full h-full object-cover transition-transform group-hover:scale-102"
-                        placeholderClassName="w-full h-full"
-                      />
-                      {post.isR18 && (
-                        <span className="absolute top-2 left-2 bg-rose-600 text-white text-[9px] font-extrabold px-1.5 py-0.5 rounded shadow-2xs">
-                          R18
+          {isOwnerOrAuthor && activeTab === 'series' && (
+            <button
+              onClick={() => onNavigate('write')}
+              className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-600 rounded-xl text-xs font-bold transition-all cursor-pointer shadow-3xs"
+            >
+              + 创作新连载系列
+            </button>
+          )}
+        </div>
+
+        {/* TAB 1: ALL POSTS FEED */}
+        {activeTab === 'posts' && (
+          posts.length === 0 ? (
+            <div className="text-center py-16 bg-white rounded-3xl border border-gray-100 shadow-sm">
+              <BookOpen className="h-8 w-8 text-gray-300 mx-auto mb-2" />
+              <p className="text-gray-400 text-xs">该作者暂未公开发表任何博文作品。</p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              {posts.map((post) => {
+                const textContent = post.content || '';
+                const cleanSummary = textContent
+                  .replace(/[#*`_~]/g, '') // Remove Markdown syntax characters
+                  .slice(0, 100) + (textContent.length > 100 ? '...' : '');
+
+                return (
+                  <div
+                    key={post.id}
+                    onClick={() => onSelectPost(post.id)}
+                    className="group bg-white rounded-2xl border border-gray-100 p-5 sm:p-6 shadow-3xs hover:shadow-2xs hover:border-gray-200 transition-all duration-300 flex flex-col justify-between cursor-pointer"
+                  >
+                    <div className="space-y-3.5">
+                      <div className="aspect-video rounded-xl overflow-hidden border border-gray-100 bg-gray-50 relative shrink-0">
+                        <ImageWrapper
+                          src={post.coverImage || post.images?.[0] || 'https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=400&q=80'}
+                          alt={post.title}
+                          width={400}
+                          isR18={post.isR18}
+                          className="w-full h-full object-cover transition-transform group-hover:scale-102"
+                          placeholderClassName="w-full h-full"
+                        />
+                        {post.isR18 && (
+                          <span className="absolute top-2 left-2 bg-rose-600 text-white text-[9px] font-extrabold px-1.5 py-0.5 rounded shadow-2xs">
+                            R18
+                          </span>
+                        )}
+                        {post.seriesTitle && (
+                          <span className="absolute bottom-2 left-2 bg-black/70 backdrop-blur-xs text-white text-[9px] font-bold px-2 py-0.5 rounded-md flex items-center gap-1">
+                            <Layers className="h-2.5 w-2.5 text-indigo-400" />
+                            《{post.seriesTitle}》第 {post.seriesOrder || 1} 篇
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="space-y-1">
+                        <h4 className="font-bold text-gray-950 line-clamp-1 group-hover:text-indigo-600 transition-colors text-sm font-display">
+                          {post.title}
+                        </h4>
+                        <p className="text-[11px] text-gray-400 line-clamp-2 leading-relaxed">
+                          {cleanSummary}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="mt-4 pt-3 border-t border-gray-50 flex items-center justify-between text-[10px] text-gray-400 font-semibold">
+                      <span>{new Date(post.createdAt).toLocaleDateString()}</span>
+                      <div className="flex items-center gap-2">
+                        <span className="flex items-center gap-0.5">
+                          <Eye className="h-3 w-3" />
+                          {post.views || 0}
                         </span>
+                        <span className="flex items-center gap-0.5 text-rose-500">
+                          <Heart className="h-3 w-3 fill-rose-500 text-rose-500" />
+                          {post.likes || 0}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )
+        )}
+
+        {/* TAB 2: SERIES COLLECTIONS */}
+        {activeTab === 'series' && (
+          seriesList.length === 0 ? (
+            <div className="text-center py-16 bg-white rounded-3xl border border-gray-100 shadow-sm space-y-3">
+              <Layers className="h-10 w-10 text-gray-300 mx-auto" />
+              <div className="space-y-1">
+                <p className="text-gray-800 font-bold text-sm">该作者暂未创建连载系列</p>
+                <p className="text-gray-400 text-xs">连载合集支持章节上下翻页、全书目录聚合与沉浸式长篇阅读体验。</p>
+              </div>
+              {isOwnerOrAuthor && (
+                <button
+                  onClick={() => onNavigate('write')}
+                  className="mt-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl transition-all shadow-3xs cursor-pointer"
+                >
+                  去写一篇并创建系列
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              {seriesList.map((series) => {
+                const chapters = posts
+                  .filter((p) => p.seriesId === series.id)
+                  .sort((a, b) => (Number(a.seriesOrder) || 1) - (Number(b.seriesOrder) || 1));
+                
+                const hasR18 = Boolean(series.hasR18Content || chapters.some((p) => p.isR18));
+                const isFilteredR18 = user?.filterR18 && hasR18;
+
+                const statusBadge = series.status === 'completed' ? (
+                  <span className="bg-emerald-50 text-emerald-700 font-bold text-[10px] px-2 py-0.5 rounded-md border border-emerald-200/60">
+                    已完结
+                  </span>
+                ) : series.status === 'hiatus' ? (
+                  <span className="bg-amber-50 text-amber-700 font-bold text-[10px] px-2 py-0.5 rounded-md border border-amber-200/60">
+                    已停更
+                  </span>
+                ) : (
+                  <span className="bg-indigo-50 text-indigo-700 font-bold text-[10px] px-2 py-0.5 rounded-md border border-indigo-200/60">
+                    连载中
+                  </span>
+                );
+
+                return (
+                  <div
+                    key={series.id}
+                    className={`bg-white rounded-3xl border border-gray-100 p-5 sm:p-6 shadow-3xs hover:shadow-2xs transition-all duration-300 flex flex-col justify-between relative group ${
+                      isFilteredR18 ? 'opacity-60 grayscale hover:grayscale-0 hover:opacity-95' : ''
+                    }`}
+                  >
+                    <div className="space-y-3.5">
+                      {/* Top status & badges */}
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-1.5">
+                          {statusBadge}
+                          {hasR18 && (
+                            <span className="bg-rose-500 text-white font-extrabold text-[9px] px-1.5 py-0.5 rounded shadow-2xs">
+                              R-18
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[11px] text-gray-400 font-mono font-semibold">
+                          共 {chapters.length || series.postsCount || 0} 章节
+                        </span>
+                      </div>
+
+                      {/* Title & Description */}
+                      <div className="space-y-1.5">
+                        <h4
+                          onClick={() => {
+                            if (isFilteredR18) {
+                              showToast("🛡️ 已开启 R-18 过滤保护，部分敏感章节已自动为您隐藏");
+                            }
+                            setViewingSeries(series);
+                          }}
+                          className="font-display font-extrabold text-base text-gray-900 group-hover:text-indigo-600 transition-colors cursor-pointer flex items-center gap-1"
+                        >
+                          <span>《{series.title}》</span>
+                        </h4>
+                        <p className="text-xs text-gray-500 line-clamp-2 leading-relaxed">
+                          {series.description || '作者未填写该系列详细简介。'}
+                        </p>
+                      </div>
+
+                      {/* Preview Chapter Pills */}
+                      {chapters.length > 0 && (
+                        <div className="pt-2 border-t border-gray-50 space-y-1.5">
+                          <span className="text-[10px] text-gray-400 font-bold uppercase tracking-wider block">章节预览</span>
+                          <div className="space-y-1">
+                            {chapters.slice(0, 3).map((ch) => {
+                              const isChapterSensitive = ch.isR18 && user?.filterR18;
+                              return (
+                                <div
+                                  key={ch.id}
+                                  onClick={() => {
+                                    if (isChapterSensitive) {
+                                      showToast("🛡️ 该章节包含 R-18 敏感内容，当前过滤保护已生效");
+                                      return;
+                                    }
+                                    onSelectPost(ch.id);
+                                  }}
+                                  className="flex items-center justify-between text-[11px] p-1.5 rounded-lg hover:bg-indigo-50/50 text-gray-700 hover:text-indigo-600 transition-colors cursor-pointer group/item"
+                                >
+                                  <span className="font-medium truncate max-w-[200px] flex items-center gap-1">
+                                    <span className="font-mono text-gray-400 text-[10px]">#{ch.seriesOrder || 1}</span>
+                                    {isChapterSensitive ? (
+                                      <span className="text-gray-400 italic flex items-center gap-1">
+                                        <ShieldAlert className="h-3 w-3 text-rose-500" />
+                                        [限制级章节 · 保护遮罩中]
+                                      </span>
+                                    ) : (
+                                      <span>{ch.title}</span>
+                                    )}
+                                  </span>
+                                  <ChevronRight className="h-3 w-3 text-gray-300 group-hover/item:text-indigo-500" />
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
                       )}
                     </div>
 
-                    <div className="space-y-1">
-                      <h4 className="font-bold text-gray-950 line-clamp-1 group-hover:text-indigo-600 transition-colors text-sm font-display">
-                        {post.title}
+                    {/* Bottom Action Buttons */}
+                    <div className="mt-5 pt-3 border-t border-gray-50 flex items-center justify-between gap-2">
+                      <button
+                        onClick={() => {
+                          if (isFilteredR18) {
+                            showToast("🛡️ 已开启 R-18 过滤保护，部分敏感章节已自动为您隐藏");
+                          }
+                          setViewingSeries(series);
+                        }}
+                        className="flex-1 py-1.5 px-3 bg-indigo-50 hover:bg-indigo-100 text-indigo-600 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1"
+                      >
+                        <BookOpen className="h-3.5 w-3.5" />
+                        <span>查阅完整连载目录</span>
+                      </button>
+
+                      {isOwnerOrAuthor && (
+                        <button
+                          onClick={() => {
+                            setDeleteSeriesTarget(series);
+                            setDeleteOption('unbind');
+                            setSelectedChaptersToRemove([]);
+                          }}
+                          className="p-1.5 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1 shrink-0"
+                          title="解散或删除此系列"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )
+        )}
+      </div>
+
+      {/* Series Detail Directory Modal */}
+      {viewingSeries && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="fixed inset-0 bg-gray-900/40 backdrop-blur-xs" onClick={() => setViewingSeries(null)} />
+          <div className="bg-white rounded-3xl border border-gray-100 shadow-2xl max-w-xl w-full max-h-[85vh] overflow-hidden flex flex-col z-10 animate-fade-in relative text-left">
+            {/* Header */}
+            <div className="p-5 border-b border-gray-100 flex items-start justify-between gap-3 bg-gray-50/50">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <h3 className="font-display font-extrabold text-gray-900 text-base">
+                    《{viewingSeries.title}》
+                  </h3>
+                  {viewingSeries.status === 'completed' && (
+                    <span className="bg-emerald-50 text-emerald-700 font-bold text-[9px] px-2 py-0.5 rounded-md border border-emerald-200/60">
+                      已完结
+                    </span>
+                  )}
+                  {viewingSeries.status === 'hiatus' && (
+                    <span className="bg-amber-50 text-amber-700 font-bold text-[9px] px-2 py-0.5 rounded-md border border-amber-200/60">
+                      已停更
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-gray-500 leading-relaxed">
+                  {viewingSeries.description || '作者未填写该系列详细简介。'}
+                </p>
+              </div>
+              <button
+                onClick={() => setViewingSeries(null)}
+                className="p-1 text-gray-400 hover:text-gray-600 rounded-lg hover:bg-gray-100 transition-colors cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Chapters list */}
+            <div className="p-5 overflow-y-auto divide-y divide-gray-50 flex-1 space-y-2">
+              {(() => {
+                const chapters = posts
+                  .filter((p) => p.seriesId === viewingSeries.id)
+                  .sort((a, b) => (Number(a.seriesOrder) || 1) - (Number(b.seriesOrder) || 1));
+
+                if (chapters.length === 0) {
+                  return (
+                    <div className="text-center py-12 text-gray-400 text-xs">
+                      本系列暂未收录公开发表的博文章节。
+                    </div>
+                  );
+                }
+
+                return chapters.map((ch) => {
+                  const isSensitive = ch.isR18 && user?.filterR18;
+
+                  return (
+                    <div
+                      key={ch.id}
+                      onClick={() => {
+                        if (isSensitive) {
+                          showToast("🛡️ 该章节包含 R-18 敏感内容，当前过滤保护已生效。如需查阅可在个人设置中关闭过滤。");
+                          return;
+                        }
+                        setViewingSeries(null);
+                        onSelectPost(ch.id);
+                      }}
+                      className={`py-3 px-3 rounded-2xl flex items-center justify-between gap-3 transition-all cursor-pointer ${
+                        isSensitive
+                          ? 'bg-rose-50/40 hover:bg-rose-50 border border-rose-100/50'
+                          : 'hover:bg-indigo-50/60 border border-transparent'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3">
+                        <span className="w-8 h-8 rounded-xl bg-gray-100 text-gray-700 font-mono font-bold text-xs flex items-center justify-center shrink-0">
+                          {ch.seriesOrder || 1}
+                        </span>
+                        <div>
+                          <h5 className="font-bold text-xs text-gray-900 flex items-center gap-1.5">
+                            {isSensitive ? (
+                              <span className="text-rose-700 italic flex items-center gap-1">
+                                <ShieldAlert className="h-3.5 w-3.5 text-rose-500 shrink-0" />
+                                [限制级章节 · 已开启保护遮罩]
+                              </span>
+                            ) : (
+                              <span>{ch.title}</span>
+                            )}
+                            {ch.isR18 && !isSensitive && (
+                              <span className="bg-rose-500 text-white font-extrabold text-[8px] px-1 py-0.2 rounded">
+                                R-18
+                              </span>
+                            )}
+                          </h5>
+                          <span className="text-[10px] text-gray-400 font-mono">
+                            发表于: {new Date(ch.createdAt).toLocaleDateString()}
+                          </span>
+                        </div>
+                      </div>
+                      <ChevronRight className="h-4 w-4 text-gray-400" />
+                    </div>
+                  );
+                });
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete / Unbind Series Modal */}
+      {deleteSeriesTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="fixed inset-0 bg-gray-900/40 backdrop-blur-xs" onClick={() => !isDeletingSeries && setDeleteSeriesTarget(null)} />
+          <div className="bg-white rounded-3xl border border-gray-100 shadow-2xl max-w-lg w-full overflow-hidden flex flex-col z-10 animate-fade-in relative text-left">
+            <div className="p-5 border-b border-gray-100 flex items-center justify-between bg-rose-50/40">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-5 w-5 text-rose-600" />
+                <h3 className="font-display font-bold text-gray-900 text-sm">
+                  删除或解散系列合集：《{deleteSeriesTarget.title}》
+                </h3>
+              </div>
+              <button
+                disabled={isDeletingSeries}
+                onClick={() => setDeleteSeriesTarget(null)}
+                className="p-1 text-gray-400 hover:text-gray-600 rounded-lg hover:bg-gray-100 transition-colors cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4">
+              <p className="text-xs text-gray-600 leading-relaxed">
+                请选择您希望如何处置该系列专栏及旗下包含的所有博文作品：
+              </p>
+
+              <div className="space-y-2.5">
+                {/* Option 1: Unbind / Keep Posts */}
+                <label
+                  onClick={() => setDeleteOption('unbind')}
+                  className={`block p-3.5 rounded-2xl border transition-all cursor-pointer ${
+                    deleteOption === 'unbind'
+                      ? 'border-indigo-600 bg-indigo-50/40 ring-2 ring-indigo-200'
+                      : 'border-gray-200 hover:bg-gray-50'
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5">
+                    <input
+                      type="radio"
+                      name="deleteOption"
+                      checked={deleteOption === 'unbind'}
+                      onChange={() => setDeleteOption('unbind')}
+                      className="mt-0.5 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <div>
+                      <h4 className="font-bold text-xs text-gray-900 flex items-center gap-1.5">
+                        <span>解散合集，保留所有博文为独立单篇</span>
+                        <span className="text-[10px] bg-emerald-100 text-emerald-700 font-extrabold px-1.5 py-0.2 rounded">推荐</span>
                       </h4>
-                      <p className="text-[11px] text-gray-400 line-clamp-2 leading-relaxed">
-                        {cleanSummary}
+                      <p className="text-[11px] text-gray-500 mt-0.5 leading-normal">
+                        仅销毁本合集专栏，旗下所有章节文章完整保留，并转为常规独立单篇作品，读者评论、赞赏与阅读量不受任何影响。
                       </p>
                     </div>
                   </div>
+                </label>
 
-                  <div className="mt-4 pt-3 border-t border-gray-50 flex items-center justify-between text-[10px] text-gray-400 font-semibold">
-                    <span>{new Date(post.createdAt).toLocaleDateString()}</span>
-                    <div className="flex items-center gap-2">
-                      <span className="flex items-center gap-0.5">
-                        <Eye className="h-3 w-3" />
-                        {post.views || 0}
-                      </span>
-                      <span className="flex items-center gap-0.5 text-rose-500">
-                        <Heart className="h-3 w-3 fill-rose-500 text-rose-500" />
-                        {post.likes || 0}
-                      </span>
+                {/* Option 2: Destroy everything */}
+                <label
+                  onClick={() => setDeleteOption('destroy')}
+                  className={`block p-3.5 rounded-2xl border transition-all cursor-pointer ${
+                    deleteOption === 'destroy'
+                      ? 'border-rose-600 bg-rose-50/40 ring-2 ring-rose-200'
+                      : 'border-gray-200 hover:bg-gray-50'
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5">
+                    <input
+                      type="radio"
+                      name="deleteOption"
+                      checked={deleteOption === 'destroy'}
+                      onChange={() => setDeleteOption('destroy')}
+                      className="mt-0.5 text-rose-600 focus:ring-rose-500"
+                    />
+                    <div>
+                      <h4 className="font-bold text-xs text-rose-700 flex items-center gap-1.5">
+                        <span>彻底销毁系列及旗下全部博文</span>
+                        <span className="text-[10px] bg-rose-100 text-rose-700 font-extrabold px-1.5 py-0.2 rounded">高风险</span>
+                      </h4>
+                      <p className="text-[11px] text-gray-500 mt-0.5 leading-normal">
+                        永久删除该合集专栏以及隶属于该合集的全部章节文章，此操作不可逆！
+                      </p>
                     </div>
                   </div>
+                </label>
+
+                {/* Option 3: Manage / Remove specific chapters */}
+                <label
+                  onClick={() => setDeleteOption('manage')}
+                  className={`block p-3.5 rounded-2xl border transition-all cursor-pointer ${
+                    deleteOption === 'manage'
+                      ? 'border-indigo-600 bg-indigo-50/40 ring-2 ring-indigo-200'
+                      : 'border-gray-200 hover:bg-gray-50'
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5">
+                    <input
+                      type="radio"
+                      name="deleteOption"
+                      checked={deleteOption === 'manage'}
+                      onChange={() => setDeleteOption('manage')}
+                      className="mt-0.5 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <div>
+                      <h4 className="font-bold text-xs text-gray-900">
+                        管理与批量移出特定章节
+                      </h4>
+                      <p className="text-[11px] text-gray-500 mt-0.5 leading-normal">
+                        保留此合集专栏，仅勾选移出特定章节博文使其成为独立单篇作品。
+                      </p>
+                    </div>
+                  </div>
+                </label>
+              </div>
+
+              {/* If option is 'manage', show chapter selector */}
+              {deleteOption === 'manage' && (
+                <div className="p-3 bg-gray-50 rounded-2xl border border-gray-200 space-y-2 max-h-48 overflow-y-auto">
+                  <span className="text-[10px] font-bold text-gray-600 uppercase tracking-wider block">请勾选需要移出的章节：</span>
+                  {posts
+                    .filter((p) => p.seriesId === deleteSeriesTarget.id)
+                    .map((ch) => {
+                      const isChecked = selectedChaptersToRemove.includes(ch.id);
+                      return (
+                        <label
+                          key={ch.id}
+                          className="flex items-center gap-2 p-1.5 rounded-lg hover:bg-white text-xs text-gray-800 cursor-pointer font-medium"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setSelectedChaptersToRemove((prev) => [...prev, ch.id]);
+                              } else {
+                                setSelectedChaptersToRemove((prev) => prev.filter((id) => id !== ch.id));
+                              }
+                            }}
+                            className="rounded text-indigo-600 focus:ring-indigo-500"
+                          />
+                          <span>第 {ch.seriesOrder || 1} 篇: 《{ch.title}》</span>
+                        </label>
+                      );
+                    })}
                 </div>
-              );
-            })}
+              )}
+
+              {/* Action buttons */}
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={isDeletingSeries}
+                  onClick={() => setDeleteSeriesTarget(null)}
+                  className="px-4 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={isDeletingSeries}
+                  onClick={async () => {
+                    if (!deleteSeriesTarget || !user) return;
+                    setIsDeletingSeries(true);
+                    try {
+                      const seriesId = deleteSeriesTarget.id;
+                      const postsQuery = query(collection(db, 'posts'), where('seriesId', '==', seriesId));
+                      const snap = await getDocs(postsQuery);
+
+                      if (deleteOption === 'unbind') {
+                        const updatePromises = snap.docs.map((docSnap) =>
+                          updateDoc(doc(db, 'posts', docSnap.id), {
+                            seriesId: null,
+                            seriesTitle: null,
+                            seriesOrder: null,
+                          })
+                        );
+                        await Promise.all(updatePromises);
+                        await deleteDoc(doc(db, 'series', seriesId));
+                        showToast("✅ 合集已解散，旗下所有博文已安全转为独立单篇保存！");
+                      } else if (deleteOption === 'destroy') {
+                        const deletePromises = snap.docs.map((docSnap) =>
+                          deleteDoc(doc(db, 'posts', docSnap.id))
+                        );
+                        await Promise.all(deletePromises);
+                        await deleteDoc(doc(db, 'series', seriesId));
+                        showToast("🗑️ 已彻底销毁该合集及旗下全部关联博文！");
+                      } else if (deleteOption === 'manage') {
+                        if (selectedChaptersToRemove.length === 0) {
+                          alert("请至少勾选一篇需要移出系列的博文章节");
+                          setIsDeletingSeries(false);
+                          return;
+                        }
+                        const updatePromises = selectedChaptersToRemove.map((postId) =>
+                          updateDoc(doc(db, 'posts', postId), {
+                            seriesId: null,
+                            seriesTitle: null,
+                            seriesOrder: null,
+                          })
+                        );
+                        await Promise.all(updatePromises);
+
+                        const remainingPosts = snap.docs
+                          .filter((d) => !selectedChaptersToRemove.includes(d.id))
+                          .map((d) => d.data());
+
+                        await updateDoc(doc(db, 'series', seriesId), {
+                          postsCount: remainingPosts.length,
+                          hasR18Content: remainingPosts.some((p) => p.isR18 === true),
+                          updatedAt: new Date().toISOString(),
+                        });
+                        showToast(`✅ 已成功将 ${selectedChaptersToRemove.length} 篇博文移出合集！`);
+                      }
+
+                      setDeleteSeriesTarget(null);
+                    } catch (err: any) {
+                      console.error("Failed to delete series:", err);
+                      alert("操作失败：" + (err.message || String(err)));
+                    } finally {
+                      setIsDeletingSeries(false);
+                    }
+                  }}
+                  className={`px-4 py-2 rounded-xl text-xs font-bold text-white transition-all shadow-3xs cursor-pointer flex items-center gap-1 ${
+                    deleteOption === 'destroy'
+                      ? 'bg-rose-600 hover:bg-rose-700'
+                      : 'bg-indigo-600 hover:bg-indigo-700'
+                  }`}
+                >
+                  {isDeletingSeries ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>正在处理中...</span>
+                    </>
+                  ) : (
+                    <span>确认执行操作</span>
+                  )}
+                </button>
+              </div>
+            </div>
           </div>
-        )}
-      </div>
+        </div>
+      )}
+
+      {/* Global Bottom Toast */}
+      {toastMessage && (
+        <div className="fixed bottom-6 right-6 z-50 bg-gray-900/90 backdrop-blur-md text-white text-xs font-bold px-4 py-2.5 rounded-2xl shadow-xl border border-white/10 flex items-center gap-2 animate-in fade-in slide-in-from-bottom-4 duration-200">
+          <AlertCircle className="h-4 w-4 text-indigo-400 shrink-0" />
+          <span>{toastMessage}</span>
+        </div>
+      )}
 
       {/* Followers Modal */}
       {showFollowersModal && (
@@ -566,7 +1154,7 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                 followersList.map((f) => {
                   const liveProfile = profilesMap[f.followerId] || {
                     username: f.followerName,
-                    avatar: f.followerAvatar
+                    avatar: f.followerAvatar,
                   };
                   return (
                     <div key={f.id} className="py-3 flex items-center justify-between gap-3">
@@ -581,43 +1169,17 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                           <span className="text-[9px] text-gray-400 font-mono">关注于：{new Date(f.createdAt).toLocaleDateString()}</span>
                         </div>
                       </div>
-                    <button
-                      onClick={() => {
-                        setShowFollowersModal(false);
-                        // Redirect to the follower's profile
-                        onSelectPost(''); // Clear selected post id
-                        onNavigate('author-profile');
-                        // Wait, we need to pass the follower ID up!
-                        // Let's make sure this is handled nicely
-                        window.location.hash = `#author-${f.followerId}`; // Or another way
-                        // Let's use custom triggering! Since we are in the same component, we can just switch the authorId in parent state!
-                        // In AuthorProfileProps we have onBack. We can trigger navigating to another author profile if needed.
-                        // Let's pass the selection up by having a navigation action.
-                        // To allow deep browsing, let's trigger a route or re-render!
-                        // Let's handle this in App.tsx.
-                        const detailBtn = document.getElementById(`nav-profile-${f.followerId}`);
-                        if (detailBtn) {
-                          detailBtn.click();
-                        }
-                      }}
-                      id={`nav-profile-trigger-${f.followerId}`}
-                      className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-600 rounded-lg text-[10px] font-bold transition-all cursor-pointer"
-                    >
-                      查看
-                    </button>
-                    {/* Hidden trigger helper to pass back up to App */}
-                    <button
-                      id={`nav-profile-${f.followerId}`}
-                      onClick={() => {
-                        setShowFollowersModal(false);
-                        // Trigger parent state update
-                        // We will add this handler nicely
-                        const customEvent = new CustomEvent('navigate-to-author', { detail: f.followerId });
-                        window.dispatchEvent(customEvent);
-                      }}
-                      className="hidden"
-                    />
-                  </div>
+                      <button
+                        onClick={() => {
+                          setShowFollowersModal(false);
+                          const customEvent = new CustomEvent('navigate-to-author', { detail: f.followerId });
+                          window.dispatchEvent(customEvent);
+                        }}
+                        className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-600 rounded-lg text-[10px] font-bold transition-all cursor-pointer"
+                      >
+                        查看
+                      </button>
+                    </div>
                   );
                 })
               )}
@@ -648,7 +1210,7 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                 followingList.map((f) => {
                   const liveProfile = profilesMap[f.followingId] || {
                     username: f.followingName,
-                    avatar: f.followingAvatar
+                    avatar: f.followingAvatar,
                   };
                   return (
                     <div key={f.id} className="py-3 flex items-center justify-between gap-3">

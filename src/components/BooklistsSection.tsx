@@ -44,9 +44,8 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
       setBooklists(loaded);
       setLoading(false);
     }, (err) => {
-      console.error("Failed to load booklists:", err);
+      console.warn("Failed to load booklists from Firestore:", err);
       setLoading(false);
-      handleFirestoreError(err, OperationType.GET, 'booklists');
     });
 
     return () => unsubscribe();
@@ -64,8 +63,7 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
         const posts = snap.docs.map(d => ({ id: d.id, ...d.data() })) as Post[];
         setAvailablePosts(posts);
       } catch (err) {
-        console.warn("Failed to load available posts:", err);
-        handleFirestoreError(err, OperationType.GET, 'posts');
+        console.warn("Failed to load available posts for booklist creation:", err);
       }
     };
 
@@ -128,8 +126,7 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
       setIsCreating(false);
     } catch (err: any) {
       console.error("Failed to create booklist:", err);
-      alert("创建书单失败: " + err.message);
-      handleFirestoreError(err, OperationType.CREATE, 'booklists');
+      alert("创建书单失败: " + (err?.message || "网络异常或权限配置生效中，请稍后重试"));
     }
   };
 
@@ -155,9 +152,9 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
           likers: arrayRemove(user.firebaseUid)
         });
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error("Failed to like booklist:", err);
-      handleFirestoreError(err, OperationType.UPDATE, `booklists/${booklistId}`);
+      alert("操作失败: " + (err?.message || "网络异常，请重试"));
     }
   };
 

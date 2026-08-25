@@ -1,10 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { collection, query, where, getDocs, onSnapshot, setDoc, doc, addDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { AppUser, Post, Follow, AuthorApplication } from '../types';
-import { User, Calendar, BookOpen, Clock, Edit2, Shield, Heart, HeartOff, PenTool, Users, X, Loader2, Sparkles, Cloud, CheckCircle, AlertCircle, Smartphone, Bell, Settings, BarChart3 } from 'lucide-react';
+import { AppUser, Post, Follow, AuthorApplication, UserStreak } from '../types';
+import { User, Calendar, BookOpen, Clock, Edit2, Shield, Heart, HeartOff, PenTool, Users, X, Loader2, Sparkles, Cloud, CheckCircle, AlertCircle, Smartphone, Bell, Settings, BarChart3, Flame, Award, Check } from 'lucide-react';
 import ImageWrapper from './ImageWrapper';
 import AuthorReportSection from './AuthorReportSection';
+import { performDailyCheckIn, getLocalDateString } from '../utils/checkInHelper';
 import { getDriveAccessToken, connectGoogleDrive, searchOrCreateFolder, backupPostToDrive } from '../utils/googleDrive';
 
 interface ProfileProps {
@@ -47,6 +48,41 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
   useEffect(() => {
     setDriveToken(getDriveAccessToken());
   }, []);
+
+  // Streak and check-in state
+  const [streakInfo, setStreakInfo] = useState<UserStreak | null>(null);
+  const [isCheckingIn, setIsCheckingIn] = useState(false);
+
+  useEffect(() => {
+    if (!user) {
+      setStreakInfo(null);
+      return;
+    }
+    const streakDocRef = doc(db, 'user_streaks', user.firebaseUid);
+    const unsub = onSnapshot(streakDocRef, (snap) => {
+      if (snap.exists()) {
+        setStreakInfo(snap.data() as UserStreak);
+      } else {
+        setStreakInfo(null);
+      }
+    }, (err) => {
+      console.warn("Failed to listen to user streak in Profile:", err);
+    });
+    return () => unsub();
+  }, [user]);
+
+  const handleCheckIn = async () => {
+    if (!user) return;
+    setIsCheckingIn(true);
+    try {
+      const res = await performDailyCheckIn(user);
+      alert(res.message);
+    } catch (err: any) {
+      alert("打卡失败: " + (err?.message || "网络异常"));
+    } finally {
+      setIsCheckingIn(false);
+    }
+  };
 
   // Author application states
   const [application, setApplication] = useState<AuthorApplication | null>(null);
@@ -145,8 +181,7 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
       setMyPosts(loaded);
       setLoading(false);
     }, (error) => {
-      console.error("Failed to load user posts:", error);
-      handleFirestoreError(error, OperationType.LIST, 'posts');
+      console.warn("Failed to load user posts:", error);
       setLoading(false);
     });
 
@@ -620,6 +655,122 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
                 <span>查看月度创作者数据周报 & 读者画像 📊</span>
               </button>
             )}
+          </div>
+        );
+      })()}
+
+      {/* 连续阅读打卡与成就荣誉勋章展示 */}
+      {(() => {
+        const todayStr = getLocalDateString(0);
+        const isTodayCheckedIn = Boolean(
+          streakInfo?.lastCheckedIn === todayStr ||
+          user?.lastCheckInDate === todayStr ||
+          streakInfo?.history?.includes(todayStr)
+        );
+        const currentStreak = streakInfo?.streakCount ?? user?.streakDays ?? 0;
+        const allBadges = Array.from(new Set([...(streakInfo?.badges || []), ...(user?.badges || [])]));
+
+        return (
+          <div className="bg-white rounded-3xl border border-gray-100 p-6 sm:p-8 shadow-xs space-y-5 text-left">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div className="p-2.5 bg-rose-50 text-rose-600 rounded-2xl">
+                  <Flame className="h-6 w-6 animate-pulse text-rose-500" />
+                </div>
+                <div>
+                  <h3 className="font-display font-bold text-gray-900 text-base sm:text-lg">
+                    连续阅读打卡与成就实绩 🔥
+                  </h3>
+                  <p className="text-xs text-gray-500">
+                    每日打卡累计阅读时长与天数，解锁全站专属荣誉称号
+                  </p>
+                </div>
+              </div>
+
+              <button
+                onClick={handleCheckIn}
+                disabled={isCheckingIn || isTodayCheckedIn}
+                className={`px-5 py-2.5 rounded-xl text-xs font-black tracking-wide shadow-sm hover:shadow transition-all shrink-0 cursor-pointer ${
+                  isTodayCheckedIn
+                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 cursor-not-allowed'
+                    : 'bg-gradient-to-r from-rose-500 to-amber-500 text-white hover:opacity-90'
+                }`}
+              >
+                {isCheckingIn ? (
+                  <div className="flex items-center gap-1.5">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    打卡中...
+                  </div>
+                ) : isTodayCheckedIn ? (
+                  '✨ 今日已完成打卡'
+                ) : (
+                  '🚀 立即今日打卡'
+                )}
+              </button>
+            </div>
+
+            {/* 7-day progress indicator */}
+            <div className="grid grid-cols-7 gap-2 sm:gap-3 py-2">
+              {[...Array(7)].map((_, i) => {
+                const dayNum = i + 1;
+                const isCompleted = currentStreak >= dayNum;
+                return (
+                  <div
+                    key={i}
+                    className={`flex flex-col items-center justify-center p-3 rounded-2xl border transition-all ${
+                      isCompleted
+                        ? 'bg-rose-50/60 border-rose-200 text-rose-600 shadow-3xs'
+                        : 'bg-gray-50/70 border-gray-150 text-gray-400'
+                    }`}
+                  >
+                    <span className="text-[10px] font-sans font-bold uppercase">DAY {dayNum}</span>
+                    <div className="h-7 w-7 rounded-full flex items-center justify-center mt-1.5 bg-white border border-gray-150">
+                      {isCompleted ? (
+                        <Check className="h-4 w-4 text-rose-500 font-black" />
+                      ) : (
+                        <Clock className="h-3.5 w-3.5 text-gray-300" />
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Badges showcase */}
+            <div className="bg-gray-50/70 rounded-2xl p-4 border border-gray-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <span className="text-[10px] font-bold text-gray-400 uppercase font-sans tracking-wider block">
+                  连续打卡记录
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-2xl font-black text-rose-600 font-mono">{currentStreak}</span>
+                  <span className="text-xs text-gray-600 font-medium">天连续打卡里程碑</span>
+                </div>
+              </div>
+
+              <div className="space-y-1.5 flex-1 max-w-md">
+                <span className="text-[10px] font-bold text-gray-400 uppercase font-sans tracking-wider block">
+                  已佩戴荣誉成就勋章 ({allBadges.length})
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {allBadges.length > 0 ? (
+                    allBadges.map(badge => (
+                      <span
+                        key={badge}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-black bg-rose-100/90 text-rose-800 border border-rose-200 shadow-3xs"
+                      >
+                        <Award className="h-3.5 w-3.5 text-rose-600" />
+                        {badge}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="text-xs text-gray-400 italic">
+                      暂无勋章，每日坚持阅读并打卡即可解锁！
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
           </div>
         );
       })()}

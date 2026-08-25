@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { X, Download, Copy, Check, Sparkles, Image as ImageIcon, Type, HelpCircle } from 'lucide-react';
+import { X, Download, Copy, Check, Sparkles, Image as ImageIcon, Type, HelpCircle, ShieldAlert, Key } from 'lucide-react';
 
 interface ShareCardModalProps {
   isOpen: boolean;
@@ -11,6 +11,9 @@ interface ShareCardModalProps {
     authorName: string;
     createdAt: string;
     shortId?: string;
+    isR18?: boolean;
+    coverImage?: string;
+    images?: string[];
   };
 }
 
@@ -154,6 +157,21 @@ export default function ShareCardModal({ isOpen, onClose, post }: ShareCardModal
     ctx.font = 'bold 10px "JetBrains Mono", monospace';
     ctx.fillText('EXCLUSIVE PREMIUM COLUMN', 96, 76);
 
+    // Draw ShortId Pill on Top Right of Card
+    if (post.shortId) {
+      const shortIdText = `#${post.shortId}`;
+      ctx.font = 'bold 11px "JetBrains Mono", monospace';
+      const badgeW = ctx.measureText(shortIdText).width + 16;
+      ctx.fillStyle = isDark ? 'rgba(255, 255, 255, 0.08)' : '#e2e8f0';
+      drawRoundedRect(ctx, 555 - badgeW, 58, badgeW, 24, 6);
+      ctx.fill();
+
+      ctx.fillStyle = accentColor;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(shortIdText, 555 - badgeW / 2, 70);
+    }
+
     // --- Decorative Divider ---
     ctx.strokeStyle = isDark ? 'rgba(255, 255, 255, 0.1)' : '#e2e8f0';
     ctx.lineWidth = 1.5;
@@ -162,12 +180,33 @@ export default function ShareCardModal({ isOpen, onClose, post }: ShareCardModal
     ctx.lineTo(555, 115);
     ctx.stroke();
 
+    // --- R-18 Warning Banner if applicable ---
+    let titleY = 150;
+    if (post.isR18) {
+      ctx.fillStyle = 'rgba(225, 29, 72, 0.15)'; // Rose-500 tint
+      drawRoundedRect(ctx, 45, 130, 510, 32, 8);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(225, 29, 72, 0.4)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.fillStyle = '#f43f5e';
+      ctx.font = 'bold 11px "Inter", "PingFang SC", system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('🔞 R-18 内容保护模式：已屏蔽图片与敏感插画，仅导出文字金句', 60, 146);
+
+      titleY = 185;
+    }
+
     // --- Article Title Section ---
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
     ctx.fillStyle = isDark ? '#ffffff' : '#111827';
     ctx.font = 'bold 28px "Inter", "PingFang SC", system-ui, sans-serif';
     
     // Draw wrapped article title
-    const titleY = 160;
     const titleMaxW = 510;
     const titleLineHeight = 38;
     const nextYAfterTitle = wrapText(ctx, post.title, 45, titleY, titleMaxW, titleLineHeight);
@@ -186,8 +225,7 @@ export default function ShareCardModal({ isOpen, onClose, post }: ShareCardModal
     ctx.fillText(formattedDate, 45, nextYAfterTitle + 32);
 
     // --- Quote Section ---
-    const quoteBoxY = nextYAfterTitle + 80;
-    const quoteBoxH = 260; // Approximate quote box height budget
+    const quoteBoxY = nextYAfterTitle + 70;
     
     // Draw premium quote double quotes accent
     ctx.fillStyle = selectedTheme === 'obsidian' 
@@ -230,7 +268,7 @@ export default function ShareCardModal({ isOpen, onClose, post }: ShareCardModal
     ctx.font = '9px "JetBrains Mono", monospace';
     
     // Draw link label
-    ctx.fillText('扫码或长按复制网址阅读完整博文：', 45, footerY + 22);
+    ctx.fillText(`短码直达 [${post.shortId || '6位短码'}] 或扫码阅读完整博文：`, 45, footerY + 22);
     ctx.fillStyle = accentColor;
     ctx.font = 'bold 10px "JetBrains Mono", monospace';
     ctx.fillText(shareUrl.substring(0, 58) + (shareUrl.length > 58 ? '...' : ''), 45, footerY + 38);
@@ -407,7 +445,7 @@ export default function ShareCardModal({ isOpen, onClose, post }: ShareCardModal
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.95, y: 15 }}
             transition={{ type: 'spring', damping: 20, stiffness: 250 }}
-            className="bg-zinc-900 border border-zinc-800 text-zinc-100 rounded-3xl w-full max-w-4xl p-6 shadow-2xl relative z-10 flex flex-col md:flex-row gap-6 max-h-[90vh] overflow-y-auto md:overflow-visible"
+            className="bg-zinc-900 border border-zinc-800 text-zinc-100 rounded-3xl w-full max-w-4xl p-4 sm:p-6 shadow-2xl relative z-10 flex flex-col md:flex-row gap-6 max-w-[calc(100vw-2rem)] max-h-[85dvh] overflow-y-auto"
           >
             {/* Close Button */}
             <button
@@ -460,6 +498,29 @@ export default function ShareCardModal({ isOpen, onClose, post }: ShareCardModal
                   <p className="text-[11px] text-zinc-500 mt-1 leading-relaxed">
                     将此篇精彩博文渲染为高颜值的社交分享图片，带上文章标题、金句以及阅读专属链接。
                   </p>
+                </div>
+
+                {/* 6-Digit ShortId & R18 Protection Info */}
+                <div className="bg-zinc-950/60 p-3 rounded-xl border border-zinc-800 space-y-2 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-zinc-400 flex items-center gap-1.5">
+                      <Key className="h-3.5 w-3.5 text-indigo-400" />
+                      <span>专属 6 位数字短码</span>
+                    </span>
+                    <span className="font-mono font-bold text-indigo-400 bg-indigo-950/80 px-2 py-0.5 rounded border border-indigo-800/60">
+                      {post.shortId ? `#${post.shortId}` : '系统生成中'}
+                    </span>
+                  </div>
+                  {post.isR18 ? (
+                    <div className="flex items-center gap-1.5 text-[11px] text-rose-400 bg-rose-950/40 p-2 rounded-lg border border-rose-900/40 font-medium">
+                      <ShieldAlert className="h-4 w-4 shrink-0" />
+                      <span>R-18 安全防护：图片已自动隐藏，仅以优雅金句卡片呈现。</span>
+                    </div>
+                  ) : (
+                    <p className="text-[10px] text-zinc-500">
+                      读者可在主页搜索栏直接输入 6 位短码直达此文。
+                    </p>
+                  )}
                 </div>
 
                 {/* Theme Selector */}

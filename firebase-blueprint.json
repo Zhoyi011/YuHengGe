@@ -22,6 +22,18 @@
           "type": "string",
           "description": "User birthday"
         },
+        "lastCheckInDate": {
+          "type": "string",
+          "description": "Date of last punch in YYYY-MM-DD"
+        },
+        "streakDays": {
+          "type": "integer",
+          "description": "Consecutive check-in days count"
+        },
+        "badges": {
+          "type": "array",
+          "description": "List of unlocked achievement badges"
+        },
         "avatar": {
           "type": "string",
           "description": "Cloudinary image URL or standard avatar"
@@ -313,6 +325,49 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "username", "streakCount", "lastCheckedIn", "history", "badges", "updatedAt"]
+    },
+    "Booklist": {
+      "title": "User Booklist",
+      "description": "User curated recommendation list of articles and novels",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "username": { "type": "string" },
+        "avatar": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "posts": { "type": "array" },
+        "likes": { "type": "integer" },
+        "likers": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "username", "title", "description", "posts", "createdAt"]
+    },
+    "CPCandidate": {
+      "title": "CP Candidate",
+      "description": "Fandom pairing CP candidate for polls",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "subTitle": { "type": "string" },
+        "quote": { "type": "string" },
+        "votesCount": { "type": "integer" },
+        "tags": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "votesCount"]
+    },
+    "CPVoterLog": {
+      "title": "CP Voter Log",
+      "description": "User voting activity records for CP picks",
+      "type": "object",
+      "properties": {
+        "candidateId": { "type": "string" },
+        "userId": { "type": "string" },
+        "username": { "type": "string" },
+        "votedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["candidateId", "userId", "votedAt"]
     }
   },
   "firestore": {
@@ -376,9 +431,21 @@
       "schema": "CPVoteTheme",
       "description": "CP pairing themed vote themes"
     },
+    "cp_candidates/{candidateId}": {
+      "schema": "CPCandidate",
+      "description": "CP pairing candidate entries"
+    },
+    "cp_voter_logs/{logId}": {
+      "schema": "CPVoterLog",
+      "description": "CP voting transaction log records"
+    },
     "user_streaks/{streakId}": {
       "schema": "UserStreak",
       "description": "User reading streaks"
+    },
+    "booklists/{booklistId}": {
+      "schema": "Booklist",
+      "description": "User curated booklists"
     }
   }
 }

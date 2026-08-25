@@ -1,10 +1,43 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { doc, getDoc, updateDoc, deleteDoc, setDoc, addDoc, collection, getDocs, query, where } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { AppUser, Post } from '../types';
-import { ArrowLeft, Save, Play, Loader2, Image as ImageIcon, Crop, RotateCcw, Edit3, Eye, ShieldAlert, CheckCircle, Tag, Calendar, Search, Check, X, Plus, BookOpen, Award } from 'lucide-react';
+import { AppUser, Post, Series } from '../types';
+import { ArrowLeft, Save, Play, Loader2, Image as ImageIcon, Crop, RotateCcw, Edit3, Eye, ShieldAlert, CheckCircle, Tag, Calendar, Search, Check, X, Plus, BookOpen, Award, Sparkles, Wand2, Hash, AlertCircle, Layers } from 'lucide-react';
 import ImageUploader from './ImageUploader';
 import ImageCropper from './ImageCropper';
+
+// Chinese number parsing helper for chapter detection
+function chineseToNumber(str: string): number {
+  const digits: Record<string, number> = {
+    '零': 0, '一': 1, '二': 2, '三': 3, '四': 4,
+    '五': 5, '六': 6, '七': 7, '八': 8, '九': 9, '十': 10
+  };
+  if (!str) return 1;
+  if (str.length === 1 && digits[str] !== undefined) return digits[str];
+  if (str.length === 2) {
+    if (str.startsWith('十')) return 10 + (digits[str[1]] || 0);
+    if (str.endsWith('十')) return (digits[str[0]] || 1) * 10;
+  }
+  if (str.length === 3 && str[1] === '十') {
+    return (digits[str[0]] || 1) * 10 + (digits[str[2]] || 0);
+  }
+  const num = parseInt(str, 10);
+  return isNaN(num) ? 1 : num;
+}
+
+function parseChapterNumber(text: string): number | null {
+  if (!text) return null;
+  // Match patterns like "第3章", "第12话", "Part 2", "Chapter 5", "#4", "vol.2"
+  const arabicMatch = text.match(/(?:第\s*|part\s*|chapter\s*|vol(?:ume)?\.?\s*|#\s*)(\d+)/i);
+  if (arabicMatch && arabicMatch[1]) {
+    return parseInt(arabicMatch[1], 10);
+  }
+  const chineseMatch = text.match(/第\s*([一二三四五六七八九十百]+)\s*[章节篇回部话期]/);
+  if (chineseMatch && chineseMatch[1]) {
+    return chineseToNumber(chineseMatch[1]);
+  }
+  return null;
+}
 
 // Safe localStorage implementation to handle Safari Private mode or sandbox environments
 const safeLocalStorage = {
@@ -33,15 +66,7 @@ interface WriteProps {
   onNavigate: (route: string) => void;
 }
 
-const TAG_CATEGORIES: Record<string, string[]> = {
-  '内容主题': ['纯爱', '虐恋', '病娇', '黑化', '救赎', '先婚后爱', '破镜重圆', '暗恋成真', '替身文学', '强制爱', '养成系', '双向奔赴', '恨海情天', '宿命感'],
-  '关系设定': ['师生', '师徒（年上）', '师徒（年下）', '上司下属', '青梅竹马', '天降', '骨科（亲）', '骨科（伪）', '宿敌', '主仆', '老板员工', '教授学生', '继亲', '叔侄', '义兄弟/义姐妹'],
-  '场景风格': ['架空', '现代', '古代', '民国', '星际', '末世', '西幻', '东方玄幻', 'ABO', '哨兵向导', '穿越', '重生', '系统', '无限流', '娱乐圈', '电竞', '校园', '职场', '黑道', '悬疑'],
-  '特殊属性': ['微肉', '中肉', '重肉', '纯肉', '前戏为主', '后入', '骑乘', '口交', '足交', '乳交', 'SM', '捆绑', '强制', '催眠', '触手', '兽人', '人外', '产乳', '怀孕', '双性', '扶她', '女攻男受', '男攻女受', '互攻'],
-  '结局倾向': ['甜', '微虐', '大虐', '先虐后甜', '先甜后虐', '开放式结局', 'HE', 'BE', '意难平']
-};
-
-const AVAILABLE_TAGS = Object.values(TAG_CATEGORIES).flat();
+import { TAG_CATEGORIES, AVAILABLE_TAGS } from '../utils/tagConstants';
 
 export default function Write({ user, draftId, onNavigate }: WriteProps) {
   const isOwner = user && (user.role === 'owner' || user.email === 'zhoyilee@gmail.com');
@@ -74,7 +99,33 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
   const [isCreatingNewSeries, setIsCreatingNewSeries] = useState(false);
   const [newSeriesTitle, setNewSeriesTitle] = useState('');
   const [newSeriesDesc, setNewSeriesDesc] = useState('');
+  const [newSeriesStatus, setNewSeriesStatus] = useState<'ongoing' | 'completed' | 'hiatus'>('ongoing');
   const [creatingSeriesLoading, setCreatingSeriesLoading] = useState(false);
+
+  // Smart series recognition & order recommendation states
+  const [suggestedSeries, setSuggestedSeries] = useState<{ series: any; order: number } | null>(null);
+  const [dismissedSuggestion, setDismissedSuggestion] = useState(false);
+  const [occupiedOrdersMap, setOccupiedOrdersMap] = useState<Record<number, string>>({});
+
+  // Sync series metadata to keep postsCount and hasR18Content up to date
+  const syncSeriesMetadata = async (targetSeriesId: string) => {
+    if (!targetSeriesId || !user) return;
+    try {
+      const q = query(collection(db, 'posts'), where('seriesId', '==', targetSeriesId));
+      const snap = await getDocs(q);
+      const postsInSeries = snap.docs.map(d => d.data());
+      const count = postsInSeries.length;
+      const hasR18 = postsInSeries.some(p => p.isR18 === true);
+      const seriesRef = doc(db, 'series', targetSeriesId);
+      await updateDoc(seriesRef, {
+        postsCount: count,
+        hasR18Content: hasR18,
+        updatedAt: new Date().toISOString()
+      });
+    } catch (err) {
+      console.warn("Failed to sync series metadata:", err);
+    }
+  };
 
   // Fetch author series
   useEffect(() => {
@@ -91,6 +142,74 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
     };
     loadAuthorSeries();
   }, [user]);
+
+  // Load existing posts in selected series to calculate occupied/vacant sequence slots
+  useEffect(() => {
+    if (!seriesId || !user) {
+      setOccupiedOrdersMap({});
+      return;
+    }
+    const loadSeriesChapters = async () => {
+      try {
+        const q = query(collection(db, 'posts'), where('seriesId', '==', seriesId));
+        const snap = await getDocs(q);
+        const ordersMap: Record<number, string> = {};
+        snap.docs.forEach((d) => {
+          if (d.id !== currentPostIdRef.current) {
+            const data = d.data();
+            const orderNum = Number(data.seriesOrder) || 1;
+            ordersMap[orderNum] = data.title || `第 ${orderNum} 篇`;
+          }
+        });
+        setOccupiedOrdersMap(ordersMap);
+
+        // If not editing an existing draft or if seriesOrder is unset/default 1 and taken, auto-fill lowest available gap
+        if (!draftId) {
+          let candidate = 1;
+          while (ordersMap[candidate]) {
+            candidate++;
+          }
+          setSeriesOrder(candidate);
+        }
+      } catch (err) {
+        console.error("Failed to load series chapters:", err);
+      }
+    };
+    loadSeriesChapters();
+  }, [seriesId, user, draftId]);
+
+  // Real-time smart series detection from title or content
+  useEffect(() => {
+    if (seriesId || dismissedSuggestion || !authorSeries.length || (!title && !content)) {
+      setSuggestedSeries(null);
+      return;
+    }
+
+    const fullText = `${title}\n${content.slice(0, 300)}`;
+    let matched: any = null;
+    let detectedOrder: number | null = null;
+
+    for (const s of authorSeries) {
+      if (!s.title) continue;
+      // Check if text mentions 《SeriesTitle》 or exact SeriesTitle
+      const hasSeriesInTitle = title.includes(`《${s.title}》`) || title.includes(s.title);
+      const hasSeriesInBody = content.slice(0, 300).includes(`《${s.title}》`) || content.slice(0, 300).includes(s.title);
+      
+      if (hasSeriesInTitle || hasSeriesInBody) {
+        matched = s;
+        // Parse chapter number
+        detectedOrder = parseChapterNumber(title) || parseChapterNumber(content.slice(0, 300));
+        break;
+      }
+    }
+
+    if (matched) {
+      const finalOrder = detectedOrder || (Number(matched.postsCount || 0) + 1) || 1;
+      setSuggestedSeries({ series: matched, order: finalOrder });
+    } else {
+      setSuggestedSeries(null);
+    }
+  }, [title, content, seriesId, authorSeries, dismissedSuggestion]);
 
   const currentPostIdRef = useRef<string>(draftId || doc(collection(db, 'posts')).id);
   const isCreatingProfileRef = useRef<boolean>(false);
@@ -299,8 +418,8 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
       alert("请输入文章内容");
       return;
     }
-    if (selectedTags.length < 3 || selectedTags.length > 5) {
-      alert(`每篇文章必须选择 3-5 个标签！您目前选择了 ${selectedTags.length} 个标签。`);
+    if (selectedTags.length < 3) {
+      alert(`每篇文章请至少选择 3 个分类标签（无上限）！您目前仅选择了 ${selectedTags.length} 个标签。`);
       return;
     }
 
@@ -356,6 +475,10 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
         await setDoc(postRef, payload);
         const cacheKey = draftId ? `pending_draft_${user.firebaseUid}_${draftId}` : `pending_draft_${user.firebaseUid}_new`;
         safeLocalStorage.removeItem(cacheKey);
+
+        if (seriesId) {
+          await syncSeriesMetadata(seriesId);
+        }
 
         // Notify followers of new published post (if published immediately)
         if (!isScheduled) {
@@ -632,7 +755,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
                 ))}
               </div>
             ) : (
-              <p className="text-gray-400 text-[11px] italic">点击下方按钮添加文章分类标签，最多 5 个</p>
+              <p className="text-gray-400 text-[11px] italic">点击下方按钮添加文章分类标签（请至少选择 3 个，无上限）</p>
             )}
 
             <button
@@ -723,16 +846,72 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
           </div>
 
           {/* Series / Serialization Setup Panel */}
-          <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-sm space-y-4">
-            <h3 className="text-xs font-bold text-gray-950 uppercase tracking-wider font-display flex items-center gap-1.5">
-              <BookOpen className="h-4 w-4 text-indigo-500" />
-              系列与连载设定
-            </h3>
+          <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-sm space-y-4 text-left">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-bold text-gray-950 uppercase tracking-wider font-display flex items-center gap-1.5">
+                <BookOpen className="h-4 w-4 text-indigo-500" />
+                <span>系列与连载合集设定</span>
+              </h3>
+              {seriesId && (
+                <span className="text-[10px] bg-indigo-50 text-indigo-600 font-bold px-2 py-0.5 rounded-md border border-indigo-100/50">
+                  已关联系列
+                </span>
+              )}
+            </div>
             <p className="text-[11px] text-gray-400 leading-normal">
-              可以将此文归属于您创建的特定小说系列中（如《星落》），以支持上一章/下一章导航和系列目录展示。
+              将此文归属于特定连载系列（如《星落》），以支持上一章/下一章智能导航和目录大厅聚合展示。
             </p>
 
-            <div className="space-y-3">
+            {/* Smart Series Suggestion Banner */}
+            {suggestedSeries && !seriesId && (
+              <div className="bg-gradient-to-r from-indigo-50 via-purple-50 to-pink-50 border border-indigo-200/80 rounded-2xl p-3.5 space-y-2 animate-in fade-in zoom-in-95 duration-200 shadow-3xs">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-2">
+                    <Sparkles className="h-4 w-4 text-indigo-600 shrink-0 mt-0.5 animate-pulse" />
+                    <div>
+                      <h5 className="text-xs font-bold text-indigo-950">
+                        ✨ 智能连载识别
+                      </h5>
+                      <p className="text-[11px] text-indigo-850 mt-0.5 leading-snug">
+                        检测到当前博文可能属于系列 <span className="font-bold font-display text-indigo-700">《{suggestedSeries.series.title}》</span>（推算序号：<span className="font-bold font-mono">第 {suggestedSeries.order} 篇</span>）
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setDismissedSuggestion(true)}
+                    className="text-gray-400 hover:text-gray-600 p-1 rounded-md cursor-pointer"
+                    title="忽略提示"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSeriesId(suggestedSeries.series.id);
+                      setSeriesTitle(suggestedSeries.series.title);
+                      setSeriesOrder(suggestedSeries.order);
+                      setSuggestedSeries(null);
+                    }}
+                    className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all shadow-3xs cursor-pointer flex items-center gap-1"
+                  >
+                    <Wand2 className="h-3 w-3" />
+                    <span>一键应用此系列</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDismissedSuggestion(true)}
+                    className="px-3 py-1.5 bg-white hover:bg-gray-50 text-gray-600 rounded-xl text-xs font-semibold border border-gray-200 cursor-pointer"
+                  >
+                    忽略
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-3.5">
               <div>
                 <label className="block text-[11px] font-bold text-gray-700 mb-1">选择隶属系列</label>
                 <select
@@ -749,26 +928,80 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
                   }}
                   className="block w-full rounded-xl border border-gray-200 p-2.5 text-xs text-gray-805 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-100 font-medium"
                 >
-                  <option value="">-- 不关联系列 (独立作品) --</option>
+                  <option value="">-- 不关联系列 (作为独立单篇作品) --</option>
                   {authorSeries.map((s) => (
-                    <option key={s.id} value={s.id}>《{s.title}》</option>
+                    <option key={s.id} value={s.id}>
+                      《{s.title}》{s.status === 'completed' ? ' [已完结]' : s.status === 'hiatus' ? ' [已停更]' : ''} ({s.postsCount || 0} 篇)
+                    </option>
                   ))}
                 </select>
               </div>
 
               {seriesId && (
-                <div>
-                  <label className="block text-[11px] font-bold text-gray-700 mb-1">章节排序序号 (如第 1 篇、第 2 篇)</label>
-                  <input
-                    type="number"
-                    min="1"
-                    value={seriesOrder}
-                    onChange={(e) => setSeriesOrder(Math.max(1, Number(e.target.value) || 1))}
-                    className="block w-full rounded-xl border border-gray-200 p-2.5 text-xs text-gray-850 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-100 font-medium font-mono"
-                  />
-                  <p className="text-[9px] text-gray-400 mt-1">
-                    系统将根据该数字从小到大排列连载文章并生成导航。
-                  </p>
+                <div className="space-y-3 bg-indigo-50/25 p-3.5 rounded-2xl border border-indigo-100/60">
+                  <div className="flex items-center justify-between">
+                    <label className="block text-[11px] font-bold text-gray-700">
+                      章节序号 (当前选定：第 {seriesOrder} 篇)
+                    </label>
+                    <span className="text-[10px] text-gray-400">支持点按快速选号</span>
+                  </div>
+
+                  {/* Visual Quick Sequence Buttons */}
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap gap-1.5">
+                      {Array.from({ length: Math.max(10, Math.max(0, ...Object.keys(occupiedOrdersMap).map(Number)) + 3) }, (_, i) => i + 1).map((num) => {
+                        const isSelected = seriesOrder === num;
+                        const occupiedTitle = occupiedOrdersMap[num];
+                        const isOccupied = Boolean(occupiedTitle);
+
+                        return (
+                          <button
+                            key={num}
+                            type="button"
+                            onClick={() => setSeriesOrder(num)}
+                            title={isOccupied ? `序号 ${num} 已被《${occupiedTitle}》占用` : `序号 ${num} 空闲推荐`}
+                            className={`min-w-[34px] h-8 px-2 rounded-xl text-xs font-mono font-bold transition-all cursor-pointer flex items-center justify-center relative ${
+                              isSelected
+                                ? 'bg-indigo-600 text-white shadow-sm ring-2 ring-indigo-300 scale-105 z-10'
+                                : isOccupied
+                                  ? 'bg-zinc-100 text-zinc-400 border border-zinc-200/80 hover:bg-zinc-200'
+                                  : 'bg-white text-zinc-700 border border-indigo-200/70 hover:bg-indigo-50 hover:text-indigo-600 shadow-3xs'
+                            }`}
+                          >
+                            <span>{num}</span>
+                            {isOccupied && !isSelected && (
+                              <span className="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-amber-500 ring-1 ring-white" />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    
+                    {/* Status hint of the currently selected order */}
+                    {occupiedOrdersMap[seriesOrder] ? (
+                      <p className="text-[10px] text-amber-700 font-medium flex items-center gap-1 bg-amber-50 px-2 py-1 rounded-lg border border-amber-200/60 mt-2">
+                        <AlertCircle className="h-3 w-3 shrink-0 text-amber-600" />
+                        <span>提醒：第 {seriesOrder} 篇已被《{occupiedOrdersMap[seriesOrder]}》占用，保存后两篇将保持同序号或排在同层。</span>
+                      </p>
+                    ) : (
+                      <p className="text-[10px] text-emerald-700 font-medium flex items-center gap-1 bg-emerald-50 px-2 py-1 rounded-lg border border-emerald-200/60 mt-2">
+                        <Check className="h-3 w-3 shrink-0 text-emerald-600" />
+                        <span>当前序号 {seriesOrder} 为推荐空闲序号，保存后将自动成为本系列第 {seriesOrder} 篇。</span>
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Manual sequence input */}
+                  <div className="flex items-center gap-2 pt-1 border-t border-indigo-100/40">
+                    <span className="text-[11px] text-gray-500 font-medium whitespace-nowrap">自定义序号：</span>
+                    <input
+                      type="number"
+                      min="1"
+                      value={seriesOrder}
+                      onChange={(e) => setSeriesOrder(Math.max(1, Number(e.target.value) || 1))}
+                      className="w-24 rounded-lg border border-gray-200 p-1.5 text-xs text-gray-850 bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 font-mono font-bold"
+                    />
+                  </div>
                 </div>
               )}
 
@@ -779,13 +1012,16 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
                   onClick={() => setIsCreatingNewSeries(true)}
                   className="w-full flex items-center justify-center gap-1.5 py-2 px-3 bg-gray-50 hover:bg-gray-100 text-gray-600 hover:text-gray-850 rounded-xl text-xs font-bold transition-all border border-gray-200/60 cursor-pointer shadow-3xs"
                 >
-                  <Plus className="h-3.5 w-3.5" />
-                  新建小说/文章系列
+                  <Plus className="h-3.5 w-3.5 text-indigo-600" />
+                  <span>新建小说/连载系列专栏</span>
                 </button>
               ) : (
-                <div className="bg-gray-50/50 p-4.5 rounded-xl border border-gray-200/60 space-y-3 animate-in fade-in zoom-in-95 duration-150">
+                <div className="bg-gray-50/70 p-4 rounded-2xl border border-gray-200/80 space-y-3 animate-in fade-in zoom-in-95 duration-150">
                   <h4 className="text-[11px] font-bold text-gray-800 flex items-center justify-between">
-                    <span>新建系列专栏</span>
+                    <span className="flex items-center gap-1">
+                      <BookOpen className="h-3.5 w-3.5 text-indigo-600" />
+                      <span>新建系列合集专栏</span>
+                    </span>
                     <button
                       type="button"
                       onClick={() => setIsCreatingNewSeries(false)}
@@ -794,20 +1030,32 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
                       取消
                     </button>
                   </h4>
-                  <div className="space-y-2">
+                  <div className="space-y-2.5">
                     <input
                       type="text"
-                      placeholder="系列名称 (如：星落)"
+                      placeholder="系列名称 (如：星落、魔尊与仙尊)"
                       value={newSeriesTitle}
                       onChange={(e) => setNewSeriesTitle(e.target.value)}
-                      className="block w-full rounded-lg border border-gray-200 p-2 text-xs text-gray-850 bg-white focus:outline-none"
+                      className="block w-full rounded-xl border border-gray-200 p-2.5 text-xs text-gray-850 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-100"
                     />
                     <textarea
-                      placeholder="系列简介，简要介绍这一连载故事..."
+                      placeholder="系列简介，简要介绍这一连载作品的背景、CP设定或主线剧情..."
                       value={newSeriesDesc}
                       onChange={(e) => setNewSeriesDesc(e.target.value)}
-                      className="block w-full rounded-lg border border-gray-200 p-2 text-xs text-gray-850 bg-white focus:outline-none h-16 resize-none"
+                      className="block w-full rounded-xl border border-gray-200 p-2.5 text-xs text-gray-850 bg-white focus:outline-none h-16 resize-none"
                     />
+                    <div>
+                      <label className="block text-[10px] font-bold text-gray-600 mb-1">连载状态</label>
+                      <select
+                        value={newSeriesStatus}
+                        onChange={(e) => setNewSeriesStatus(e.target.value as any)}
+                        className="block w-full rounded-xl border border-gray-200 p-2 text-xs text-gray-800 bg-white focus:outline-none"
+                      >
+                        <option value="ongoing">连载中 (Ongoing)</option>
+                        <option value="completed">已完结 (Completed)</option>
+                        <option value="hiatus">已停更 (Hiatus)</option>
+                      </select>
+                    </div>
                     <button
                       type="button"
                       disabled={creatingSeriesLoading}
@@ -819,13 +1067,18 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
                         setCreatingSeriesLoading(true);
                         try {
                           const newRef = doc(collection(db, 'series'));
+                          const now = new Date().toISOString();
                           await setDoc(newRef, {
                             id: newRef.id,
                             title: newSeriesTitle.trim(),
                             description: newSeriesDesc.trim(),
                             authorId: user.firebaseUid,
                             authorName: user.username,
-                            createdAt: new Date().toISOString()
+                            status: newSeriesStatus,
+                            postsCount: 1,
+                            hasR18Content: isR18,
+                            createdAt: now,
+                            updatedAt: now
                           });
                           
                           // Refresh series
@@ -841,6 +1094,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
                           // Clear state
                           setNewSeriesTitle('');
                           setNewSeriesDesc('');
+                          setNewSeriesStatus('ongoing');
                           setIsCreatingNewSeries(false);
                         } catch (err) {
                           console.error("Failed to create series:", err);
@@ -849,9 +1103,9 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
                           setCreatingSeriesLoading(false);
                         }
                       }}
-                      className="w-full py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-bold transition-all disabled:opacity-50 cursor-pointer shadow-3xs"
+                      className="w-full py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition-all disabled:opacity-50 cursor-pointer shadow-3xs"
                     >
-                      {creatingSeriesLoading ? "正在创建..." : "确认创建系列"}
+                      {creatingSeriesLoading ? "正在创建..." : "确认创建系列并关联"}
                     </button>
                   </div>
                 </div>
@@ -1048,7 +1302,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
                   <h3 className="text-base font-bold text-gray-900 font-display">选择文章标签分类</h3>
                 </div>
                 <p className="text-xs text-gray-400 mt-1">
-                  选择贴切的标签能够显著提升读者浏览与精准推荐效率。请从以下分类中选择 <span className="font-bold text-indigo-600">3-5 个标签</span>。
+                  选择贴切的标签能够显著提升读者浏览与精准推荐效率。请从以下分类中选择 <span className="font-bold text-indigo-600">至少 3 个标签（无上限）</span>。
                 </p>
               </div>
               <button
@@ -1180,9 +1434,9 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
                 <div className="flex items-center gap-1.5">
                   <span className="text-xs text-gray-500 font-semibold">当前已选择:</span>
                   <span className={`text-xs font-bold ${
-                    selectedTags.length >= 3 && selectedTags.length <= 5 ? 'text-emerald-600' : 'text-rose-500'
+                    selectedTags.length >= 3 ? 'text-emerald-600' : 'text-rose-500'
                   }`}>
-                    {selectedTags.length} 个标签 {selectedTags.length < 3 && '(最少 3 个)'} {selectedTags.length > 5 && '(最多 5 个)'}
+                    {selectedTags.length} 个标签 {selectedTags.length < 3 ? '(最少 3 个)' : '(已满足要求，无上限)'}
                   </span>
                 </div>
                 {/* Micro-preview of selected items in footer */}
@@ -1212,7 +1466,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
                   type="button"
                   onClick={() => setShowTagModal(false)}
                   className={`px-5 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                    selectedTags.length >= 3 && selectedTags.length <= 5
+                    selectedTags.length >= 3
                       ? 'bg-indigo-600 text-white hover:bg-indigo-700 shadow-sm'
                       : 'bg-indigo-600/50 text-white/95 hover:bg-indigo-600'
                   }`}
