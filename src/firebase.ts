@@ -12,6 +12,13 @@ import firebaseConfigDefault from '../firebase-applet-config.json';
 // Support custom configuration via VITE_ environment variables with fallback to user's custom project keys
 const env = (import.meta as any).env || {};
 const defaultConfig = firebaseConfigDefault as any;
+const rawDatabaseId = String(env.VITE_FIREBASE_DATABASE_ID || defaultConfig.firestoreDatabaseId || '').trim();
+const isInvalidFirestoreDbId =
+  !rawDatabaseId ||
+  rawDatabaseId === '(default)' ||
+  rawDatabaseId.includes('://') ||
+  rawDatabaseId.includes('/');
+
 const customConfig = {
   apiKey: env.VITE_FIREBASE_API_KEY || defaultConfig.apiKey || "AIzaSyDt-JP_yIy2amy_SJjpV7RawDf8yR9wLmw",
   authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || defaultConfig.authDomain || "secret-reading.firebaseapp.com",
@@ -20,11 +27,12 @@ const customConfig = {
   messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID || defaultConfig.messagingSenderId || "1071172219377",
   appId: env.VITE_FIREBASE_APP_ID || defaultConfig.appId || "1:1071172219377:web:7998d9fb76bbb9303f1450",
   measurementId: env.VITE_FIREBASE_MEASUREMENT_ID || defaultConfig.measurementId || "G-ZTVQP3G9YX",
-  firestoreDatabaseId: env.VITE_FIREBASE_DATABASE_ID || defaultConfig.firestoreDatabaseId || "(default)"
+  ...(rawDatabaseId.startsWith('http') ? { databaseURL: rawDatabaseId } : {}),
+  firestoreDatabaseId: isInvalidFirestoreDbId ? "(default)" : rawDatabaseId
 };
 
 const app = initializeApp(customConfig);
-const dbId = customConfig.firestoreDatabaseId && customConfig.firestoreDatabaseId !== "(default)" ? customConfig.firestoreDatabaseId : undefined;
+const dbId = isInvalidFirestoreDbId ? undefined : rawDatabaseId;
 
 // Initialize Firestore with IndexedDB Multi-Tab Persistent Local Cache for offline speed and cloud read minimization
 export const db = initializeFirestore(app, {
