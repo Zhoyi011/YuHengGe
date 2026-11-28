@@ -2,8 +2,8 @@ name: Multi-Platform Build & Release
 
 on:
   push:
-    tags:
-      - 'v*.*.*'
+    branches:
+      - '**'
   workflow_dispatch:
     inputs:
       version:
@@ -52,16 +52,17 @@ jobs:
         shell: bash
         run: |
           PKG_VER=$(node -p "require('./package.json').version")
-          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            VER="${GITHUB_REF_NAME#v}"
-            SHOULD_RELEASE="true"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            VER="${{ inputs.version }}"
-            VER="${VER#v}"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            if [[ -n "${{ inputs.version }}" ]]; then
+              VER="${{ inputs.version }}"
+              VER="${VER#v}"
+            else
+              VER="$PKG_VER"
+            fi
             SHOULD_RELEASE="${{ inputs.publish_release }}"
           else
             VER="$PKG_VER"
-            SHOULD_RELEASE="${{ inputs.publish_release }}"
+            SHOULD_RELEASE="true"
           fi
 
           CLEAN_VER=$(echo "$VER" | cut -d'-' -f1)
