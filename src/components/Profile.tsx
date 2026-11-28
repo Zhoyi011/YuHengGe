@@ -2,11 +2,13 @@ import React, { useState, useEffect } from 'react';
 import { collection, query, where, getDocs, onSnapshot, setDoc, doc, addDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { AppUser, Post, Follow, AuthorApplication, UserStreak } from '../types';
-import { User, Calendar, BookOpen, Clock, Edit2, Shield, Heart, HeartOff, PenTool, Users, X, Loader2, Sparkles, Cloud, CheckCircle, AlertCircle, Smartphone, Bell, Settings, BarChart3, Flame, Award, Check } from 'lucide-react';
+import { User, Calendar, BookOpen, Clock, Edit2, Shield, Heart, HeartOff, PenTool, Users, X, Loader2, Sparkles, Cloud, CheckCircle, AlertCircle, BarChart3, Flame, Award, Check } from 'lucide-react';
 import ImageWrapper from './ImageWrapper';
 import AuthorReportSection from './AuthorReportSection';
 import { performDailyCheckIn, getLocalDateString } from '../utils/checkInHelper';
 import { getDriveAccessToken, connectGoogleDrive, searchOrCreateFolder, backupPostToDrive } from '../utils/googleDrive';
+import { motion, AnimatePresence } from 'motion/react';
+import ConfirmModal from './ConfirmModal';
 
 interface ProfileProps {
   user: AppUser | null;
@@ -33,17 +35,7 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
   const [backingUpAll, setBackingUpAll] = useState(false);
   const [backupIndex, setBackupIndex] = useState(0);
   const [backupMessage, setBackupMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-
-  // Native Android & PWA Notification states
-  const [notifPermission, setNotifPermission] = useState<string>(() => {
-    if (typeof window !== 'undefined' && 'Notification' in window) {
-      return window.Notification.permission;
-    }
-    return 'unsupported';
-  });
-  const [testNotifDelay, setTestNotifDelay] = useState<string>('5000');
-  const [isTestingNotif, setIsTestingNotif] = useState(false);
-  const [testNotifCountdown, setTestNotifCountdown] = useState<number>(0);
+  const [showDisconnectConfirm, setShowDisconnectConfirm] = useState(false);
 
   useEffect(() => {
     setDriveToken(getDriveAccessToken());
@@ -207,18 +199,20 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
   };
 
   const handleDisconnectDrive = () => {
-    const confirmDisc = window.confirm("确定要断开 Google Drive 连接吗？下次备份时需要重新授权。");
-    if (confirmDisc) {
-      import('../utils/googleDrive').then((module) => {
-        module.setDriveAccessToken(null);
-        setDriveToken(null);
-        setBackupMessage({
-          type: 'success',
-          text: '已成功断开 Google Drive 连接。'
-        });
-        setTimeout(() => setBackupMessage(null), 3000);
+    setShowDisconnectConfirm(true);
+  };
+
+  const confirmDisconnectDrive = () => {
+    setShowDisconnectConfirm(false);
+    import('../utils/googleDrive').then((module) => {
+      module.setDriveAccessToken(null);
+      setDriveToken(null);
+      setBackupMessage({
+        type: 'success',
+        text: '已成功断开 Google Drive 连接。'
       });
-    }
+      setTimeout(() => setBackupMessage(null), 3000);
+    });
   };
 
   const handleBackupAll = async () => {
@@ -256,90 +250,6 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
       setBackingUpAll(false);
       setTimeout(() => setBackupMessage(null), 5000);
     }
-  };
-
-  const handleRequestNotifPermission = async () => {
-    if (typeof window === 'undefined' || !('Notification' in window)) {
-      setBackupMessage({
-        type: 'error',
-        text: '您的浏览器或设备环境暂不支持原生的 System Notification。'
-      });
-      setTimeout(() => setBackupMessage(null), 3000);
-      return;
-    }
-
-    try {
-      const permission = await window.Notification.requestPermission();
-      setNotifPermission(permission);
-      if (permission === 'granted') {
-        setBackupMessage({
-          type: 'success',
-          text: '🎉 原生通知通道授权成功！应用已可在手机系统状态栏发送消息。'
-        });
-      } else if (permission === 'denied') {
-        setBackupMessage({
-          type: 'error',
-          text: '系统通知权限已被禁用。请在安卓的「应用设置 -> 权限/通知管理」中手动开启。'
-        });
-      }
-      setTimeout(() => setBackupMessage(null), 3000);
-    } catch (err: any) {
-      console.error('Request permission failed:', err);
-    }
-  };
-
-  const handleTriggerTestNotification = () => {
-    if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
-      alert('未检测到运行中的 Service Worker，请在移动浏览器环境直接运行此 PWA 应用。');
-      return;
-    }
-
-    if (notifPermission !== 'granted') {
-      alert('请先点击下方的「激活系统通知权限」授予通知授权。');
-      return;
-    }
-
-    const delayMs = parseInt(testNotifDelay, 10);
-    setIsTestingNotif(true);
-
-    if (delayMs > 0) {
-      setTestNotifCountdown(delayMs / 1000);
-      const interval = setInterval(() => {
-        setTestNotifCountdown((prev) => {
-          if (prev <= 1) {
-            clearInterval(interval);
-            setIsTestingNotif(false);
-            return 0;
-          }
-          return prev - 1;
-        });
-      }, 1000);
-    } else {
-      setIsTestingNotif(false);
-    }
-
-    // Trigger message dispatch to Service Worker
-    navigator.serviceWorker.ready.then((reg) => {
-      if (reg.active) {
-        reg.active.postMessage({
-          type: 'TRIGGER_TEST_NOTIFICATION',
-          payload: {
-            title: '🔔 您的私密阅读专栏 • 系统消息',
-            body: delayMs > 0
-              ? `🚀 延时推送诊断成功！这证明即使您锁屏或退至后台，系统级通知也运作完美！`
-              : `🌟 即时通知测试成功！系统级通知通道已全线打通。`,
-            delay: delayMs,
-            url: '/'
-          }
-        });
-      } else {
-        alert('Service Worker 激活中，请稍后刷新重试。');
-        setIsTestingNotif(false);
-      }
-    }).catch((err) => {
-      console.error('Ready sw registration error:', err);
-      setIsTestingNotif(false);
-    });
   };
 
   useEffect(() => {
@@ -431,14 +341,24 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
 
   if (showReports) {
     return (
-      <div className="max-w-4xl mx-auto px-4 py-8 animate-fade-in text-left bg-white rounded-3xl border border-gray-150 p-6 sm:p-10 shadow-sm">
+      <motion.div
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.22 }}
+        className="max-w-4xl mx-auto px-3 sm:px-6 py-5 sm:py-8 text-left bg-white rounded-2xl sm:rounded-3xl border border-gray-150 p-4 sm:p-10 shadow-sm"
+      >
         <AuthorReportSection user={user} onBack={() => setShowReports(false)} />
-      </div>
+      </motion.div>
     );
   }
 
   return (
-    <div className="max-w-4xl mx-auto px-4 py-8 space-y-8 animate-fade-in text-left">
+    <motion.div
+      initial={{ opacity: 0, y: 12 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
+      className="max-w-4xl mx-auto px-3 sm:px-6 py-5 sm:py-8 space-y-6 sm:space-y-8 text-left"
+    >
       {/* User info card */}
       {(() => {
         const isOwner = user.role === 'owner' || user.email === 'zhoyilee@gmail.com';
@@ -710,7 +630,7 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
             </div>
 
             {/* 7-day progress indicator */}
-            <div className="grid grid-cols-7 gap-2 sm:gap-3 py-2">
+            <div className="grid grid-cols-4 sm:grid-cols-7 gap-2 sm:gap-3 py-2">
               {[...Array(7)].map((_, i) => {
                 const dayNum = i + 1;
                 const isCompleted = currentStreak >= dayNum;
@@ -951,152 +871,6 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
         </div>
       )}
 
-      {/* PWA 绿色客户端桌面安装与系统级通知中心 */}
-      <div className="bg-gradient-to-r from-zinc-50 via-white to-indigo-50/5 rounded-3xl border border-gray-150 p-6 space-y-6 shadow-3xs">
-        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
-          <div className="flex items-start gap-3">
-            <div className="p-3 bg-indigo-50/80 text-indigo-600 rounded-2xl shrink-0">
-              <Smartphone className="h-6 w-6" />
-            </div>
-            <div className="space-y-1">
-              <h3 className="font-display font-bold text-gray-900 text-base flex items-center gap-2">
-                <span>PWA 绿色桌面端极速安装与通知中心</span>
-                <span className="inline-flex items-center gap-1 bg-indigo-50 text-indigo-700 text-[10px] font-black px-2 py-0.5 rounded-full border border-indigo-100 animate-pulse">
-                  绿色纯净无毒
-                </span>
-              </h3>
-              <p className="text-xs text-gray-500 font-medium leading-relaxed max-w-2xl font-sans">
-                本应用已完全适配谷歌 ＆ 苹果 PWA (Progressive Web App) 标准，支持直接将本应用一键添加至您的手机主屏幕。添加后它将像普通 APP 一样独立全屏运行，并享有系统级通知权限。
-              </p>
-            </div>
-          </div>
-        </div>
-
-        {/* System permission display and activation buttons */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {/* Permission Card */}
-          <div className="p-4 bg-white rounded-2xl border border-gray-100 space-y-3.5 shadow-3xs">
-            <h4 className="text-xs font-bold text-gray-800 uppercase tracking-wider font-mono flex items-center gap-1.5">
-              <Settings className="h-3.5 w-3.5 text-indigo-500" />
-              <span>通知权限与通道状态</span>
-            </h4>
-            
-            <div className="flex items-center justify-between">
-              <span className="text-xs text-gray-500 font-semibold">Android 系统通道状态：</span>
-              {notifPermission === 'granted' ? (
-                <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 text-xs font-bold px-2.5 py-1 rounded-lg border border-emerald-100">
-                  🟢 运行中（已授权）
-                </span>
-              ) : notifPermission === 'denied' ? (
-                <span className="inline-flex items-center gap-1 bg-rose-50 text-rose-700 text-xs font-bold px-2.5 py-1 rounded-lg border border-rose-100">
-                  🔴 已禁用（拒绝接收）
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1 bg-amber-50 text-amber-700 text-xs font-bold px-2.5 py-1 rounded-lg border border-amber-100">
-                  🟡 待激活（默认）
-                </span>
-              )}
-            </div>
-
-            <p className="text-[11px] text-gray-400 font-medium leading-relaxed">
-              {notifPermission === 'granted' 
-                ? '恭喜，通知通道已完全打开！您可以在安卓设备的「应用通知管理」中看到本应用，并在此处精细化调整该通知通道是否静音、是否震动、是否置顶等。' 
-                : '如果已安装应用后仍然收不到通知，请长按您的桌面的“私密阅读”图标 -> 应用信息 -> 通知管理 -> 开启所有通知选项开关。'}
-            </p>
-
-            {notifPermission !== 'granted' && (
-              <button
-                type="button"
-                onClick={handleRequestNotifPermission}
-                className="w-full py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <Bell className="h-4 w-4" />
-                立即激活原生系统通知权限
-              </button>
-            )}
-          </div>
-
-          {/* Diagnostic Test Card */}
-          <div className="p-4 bg-white rounded-2xl border border-gray-100 space-y-3.5 shadow-3xs flex flex-col justify-between">
-            <div className="space-y-3">
-              <h4 className="text-xs font-bold text-gray-800 uppercase tracking-wider font-mono flex items-center gap-1.5">
-                <Bell className="h-3.5 w-3.5 text-indigo-500" />
-                <span>原生系统级通知诊断（测试）</span>
-              </h4>
-              
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs text-gray-500 font-semibold shrink-0">发送延时：</span>
-                <select
-                  value={testNotifDelay}
-                  onChange={(e) => setTestNotifDelay(e.target.value)}
-                  disabled={isTestingNotif}
-                  className="bg-gray-50 border border-gray-200 text-gray-800 font-bold py-1 px-2.5 rounded-lg text-xs outline-hidden focus:border-indigo-500"
-                >
-                  <option value="0">⚡️ 立即发送通知</option>
-                  <option value="5000">⏳ 延时 5 秒发送（推荐锁屏测试）</option>
-                </select>
-              </div>
-
-              <p className="text-[11px] text-gray-400 font-medium leading-relaxed">
-                {testNotifDelay === '5000' 
-                  ? '💡 点击测试按钮后，建议立即将您的安卓设备完全锁屏，或按下 Home 键返回桌面。5 秒后系统将直接在您手机顶部推送高优先级横幅通知，证明后台进程接通！' 
-                  : '💡 点击测试按钮后，应用会在系统通知栏立即推送一条消息，这不需要依赖复杂的第三方消息队列。'}
-              </p>
-            </div>
-
-            <button
-              type="button"
-              disabled={isTestingNotif || notifPermission !== 'granted'}
-              onClick={handleTriggerTestNotification}
-              className="w-full py-2 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 disabled:bg-gray-50 disabled:text-gray-400 border border-indigo-100/30 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              {isTestingNotif ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin text-indigo-600" />
-                  <span>{testNotifCountdown > 0 ? `将在 ${testNotifCountdown} 秒后发送...` : '正在推送...'}</span>
-                </>
-              ) : (
-                <>
-                  <Bell className="h-4 w-4" />
-                  <span>发送测试系统通知</span>
-                </>
-              )}
-            </button>
-          </div>
-        </div>
-
-        {/* Mobile Installation Guide */}
-        <div className="p-4.5 bg-indigo-50/20 border border-indigo-100/30 rounded-2xl space-y-3.5">
-          <h4 className="text-xs font-bold text-indigo-900 flex items-center gap-1.5">
-            <Smartphone className="h-4 w-4" />
-            <span>📲 「免下载 PWA 桌面独立版」极速安装与防误报说明（兼容 5.0 - 13.0+ 安卓 ＆ 苹果）</span>
-          </h4>
-          <div className="text-[11px] text-indigo-950 font-semibold bg-white/70 p-3 rounded-xl border border-indigo-100 space-y-1.5 leading-relaxed">
-            <p className="text-indigo-800">🔒 为什么推荐安装「PWA 桌面独立版」而不是打包普通 APK？</p>
-            <ul className="list-disc pl-4 space-y-1 text-gray-600 font-medium">
-              <li><strong className="text-indigo-700">100% 绿色安全，免遭误报：</strong> 现代安卓系统（特别是华为/小米/OPPO等）对未上架应用商店、无昂贵企业证书的个人自建 APK 进行极为严苛甚至武断的“风险软件/不安全软件”拦截和警告。PWA 运行于浏览器沙箱内，<strong className="text-emerald-600">绝对不会触发任何手机病毒或风险提示</strong>。</li>
-              <li><strong className="text-indigo-700">完美原生体验：</strong> 安装后会在手机桌面生成独立精美图标，以全屏沉浸、无浏览器网址栏的模式独立运行。它像普通 APK 一样拥有独立的任务切换窗口，支持离线加载与系统通知推送！</li>
-              <li><strong className="text-indigo-700">极致轻量，不占内存：</strong> 相比动辄几十MB的安装包，PWA 仅占用不到 1MB，且启动极速。</li>
-            </ul>
-          </div>
-          <ol className="text-[11px] text-gray-600 leading-relaxed font-semibold space-y-1.5 list-decimal pl-4.5">
-            <li>
-              使用您安卓手机上的系统自带浏览器或推荐的 <span className="text-indigo-600 font-bold">Chrome 浏览器</span> 打开本站（即当前的 Shared App URL）。
-            </li>
-            <li>
-              点击浏览器右上角或底部的菜单选项（如 Chrome 的 <span className="font-bold text-gray-800">「⋮」</span>），在弹出的菜单中选择 <span className="text-indigo-600 font-bold">「安装应用」</span>（部分浏览器可能显示为「添加到主屏幕」或「添加至桌面」）。
-            </li>
-            <li>
-              手机系统会自动为您在主屏幕上创建该应用的精美图标。此时，它已经转化为一个 <span className="text-indigo-650 font-bold">无需传统下载的、系统级独立的专栏应用</span>！
-            </li>
-            <li>
-              <span className="font-bold text-gray-950">关于通知与通道权限：</span>
-              首次启动或点击上方的“激活权限”按钮时，请允许通知授权。随后，您随时可以长按桌面应用图标选择 <span className="font-bold text-gray-800">「应用信息」-「通知管理」</span>，根据个人喜好开启或调整通知横幅、锁屏显示等选项。
-            </li>
-          </ol>
-        </div>
-      </div>
-
       {/* Articles summary list */}
       <div className="space-y-4">
         <div className="flex items-center justify-between">
@@ -1183,10 +957,22 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
       </div>
 
       {/* Followers Modal */}
+      <AnimatePresence>
       {showFollowersModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="fixed inset-0 bg-gray-900/40 backdrop-blur-xs" onClick={() => setShowFollowersModal(false)} />
-          <div className="bg-white rounded-3xl border border-gray-100 shadow-xl max-w-md w-full max-h-[480px] overflow-hidden flex flex-col z-10 animate-fade-in relative text-left">
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div className="fixed inset-0 bg-gray-900/45 backdrop-blur-xs" onClick={() => setShowFollowersModal(false)} />
+          <motion.div
+            initial={{ opacity: 0, y: 24, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 16, scale: 0.98 }}
+            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+            className="bg-white rounded-t-3xl sm:rounded-3xl border border-gray-100 shadow-xl max-w-md w-full max-h-[82dvh] sm:max-h-[480px] overflow-hidden flex flex-col z-10 relative text-left pb-safe"
+          >
             <div className="p-5 border-b border-gray-50 flex items-center justify-between">
               <h3 className="font-display font-bold text-gray-900 text-sm">粉丝列表 ({followersCount})</h3>
               <button
@@ -1235,15 +1021,28 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
                 })
               )}
             </div>
-          </div>
-        </div>
+          </motion.div>
+        </motion.div>
       )}
+      </AnimatePresence>
 
       {/* Following Modal */}
+      <AnimatePresence>
       {showFollowingModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="fixed inset-0 bg-gray-900/40 backdrop-blur-xs" onClick={() => setShowFollowingModal(false)} />
-          <div className="bg-white rounded-3xl border border-gray-100 shadow-xl max-w-md w-full max-h-[480px] overflow-hidden flex flex-col z-10 animate-fade-in relative text-left">
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div className="fixed inset-0 bg-gray-900/45 backdrop-blur-xs" onClick={() => setShowFollowingModal(false)} />
+          <motion.div
+            initial={{ opacity: 0, y: 24, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 16, scale: 0.98 }}
+            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+            className="bg-white rounded-t-3xl sm:rounded-3xl border border-gray-100 shadow-xl max-w-md w-full max-h-[82dvh] sm:max-h-[480px] overflow-hidden flex flex-col z-10 relative text-left pb-safe"
+          >
             <div className="p-5 border-b border-gray-50 flex items-center justify-between">
               <h3 className="font-display font-bold text-gray-900 text-sm">关注中的作者 ({followingCount})</h3>
               <button
@@ -1292,16 +1091,29 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
                 })
               )}
             </div>
-          </div>
-        </div>
+          </motion.div>
+        </motion.div>
       )}
+      </AnimatePresence>
 
       {/* Author Application Form Modal */}
+      <AnimatePresence>
       {showApplyModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="fixed inset-0 bg-gray-900/40 backdrop-blur-xs" onClick={() => setShowApplyModal(false)} />
-          <div className="bg-white rounded-3xl border border-gray-100 shadow-xl max-w-lg w-full overflow-hidden flex flex-col z-10 animate-fade-in text-left font-sans">
-            <div className="p-5 border-b border-gray-50 flex items-center justify-between bg-gradient-to-r from-indigo-50/25 to-purple-50/10">
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div className="fixed inset-0 bg-gray-900/45 backdrop-blur-xs" onClick={() => setShowApplyModal(false)} />
+          <motion.div
+            initial={{ opacity: 0, y: 24, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 16, scale: 0.98 }}
+            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+            className="bg-white rounded-t-3xl sm:rounded-3xl border border-gray-100 shadow-xl max-w-lg w-full max-h-[90dvh] overflow-hidden flex flex-col z-10 text-left font-sans pb-safe"
+          >
+            <div className="p-5 border-b border-gray-50 flex items-center justify-between bg-gradient-to-r from-indigo-50/25 to-purple-50/10 shrink-0">
               <div className="flex items-center gap-2">
                 <PenTool className="h-5 w-5 text-indigo-600 animate-pulse" />
                 <h3 className="font-display font-bold text-gray-900 text-sm">申请入驻签约作者</h3>
@@ -1314,7 +1126,7 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
               </button>
             </div>
 
-            <form onSubmit={handleApplySubmit} className="p-6 space-y-4 overflow-y-auto max-h-[520px]">
+            <form onSubmit={handleApplySubmit} className="p-5 sm:p-6 space-y-4 overflow-y-auto flex-1">
               <div className="space-y-1">
                 <label className="block text-xs font-bold text-gray-700">1. 申请理由 / 创作计划 <span className="text-rose-500">*</span></label>
                 <span className="text-[10px] text-gray-400 block pb-1">简要阐述您申请开通作者权限的动机和发文计划（如：同人方向、更新频次等）</span>
@@ -1358,9 +1170,20 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+          </motion.div>
+        </motion.div>
       )}
-    </div>
+      </AnimatePresence>
+
+      <ConfirmModal
+        open={showDisconnectConfirm}
+        title="断开 Google Drive 连接"
+        description="确定要断开当前 Google Drive 授权连接吗？已备份在云端的文件不会丢失，下次备份时需要重新授权。"
+        confirmText="确认断开"
+        variant="danger"
+        onConfirm={confirmDisconnectDrive}
+        onCancel={() => setShowDisconnectConfirm(false)}
+      />
+    </motion.div>
   );
 }

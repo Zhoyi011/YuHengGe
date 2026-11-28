@@ -22,6 +22,7 @@ service cloud.firestore {
       return isSignedIn() && (
         request.auth.token.email == 'zhoyilee@gmail.com' ||
         request.auth.token.email == 'junyit.luee11@gmail.com' ||
+        request.auth.token.email == 'omnige.noreply@gmail.com' ||
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
          getUser(request.auth.uid).data.get('role', 'reader') == 'owner')
       );
@@ -32,6 +33,7 @@ service cloud.firestore {
       return isSignedIn() && (
         request.auth.token.email == 'zhoyilee@gmail.com' ||
         request.auth.token.email == 'junyit.luee11@gmail.com' ||
+        request.auth.token.email == 'omnige.noreply@gmail.com' ||
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && (
           getUser(request.auth.uid).data.get('role', 'reader') == 'author' ||
           getUser(request.auth.uid).data.get('role', 'reader') == 'owner'
@@ -46,8 +48,8 @@ service cloud.firestore {
 
       // Users create their own profile upon registration
       allow create: if isSignedIn() && request.auth.uid == userId && (
-        ((request.resource.data.get('email', '') == 'zhoyilee@gmail.com' || request.resource.data.get('email', '') == 'junyit.luee11@gmail.com') && request.resource.data.get('role', 'reader') == 'owner') ||
-        (request.resource.data.get('email', '') != 'zhoyilee@gmail.com' && request.resource.data.get('email', '') != 'junyit.luee11@gmail.com' && request.resource.data.get('role', 'reader') == 'reader')
+        ((request.resource.data.get('email', '') == 'zhoyilee@gmail.com' || request.resource.data.get('email', '') == 'junyit.luee11@gmail.com' || request.resource.data.get('email', '') == 'omnige.noreply@gmail.com') && request.resource.data.get('role', 'reader') == 'owner') ||
+        (request.resource.data.get('email', '') != 'zhoyilee@gmail.com' && request.resource.data.get('email', '') != 'junyit.luee11@gmail.com' && request.resource.data.get('email', '') != 'omnige.noreply@gmail.com' && request.resource.data.get('role', 'reader') == 'reader')
       );
 
       // Users can update their own profile info (including streakDays, lastCheckInDate, badges), but cannot self-escalate role
@@ -100,8 +102,12 @@ service cloud.firestore {
       allow delete: if isOwner();
     }
 
-    // 4. Reading time statistics
+    // 4. Reading time statistics & night owl counts
     match /reading_time_stats/{userId} {
+      allow read, write: if isSignedIn() && (request.auth.uid == userId || isOwner());
+    }
+
+    match /user_night_owl_counts/{userId} {
       allow read, write: if isSignedIn() && (request.auth.uid == userId || isOwner());
     }
 
@@ -120,7 +126,11 @@ service cloud.firestore {
     // 6. Campaign Events
     match /campaign_events/{eventId} {
       allow read: if true;
-      allow create, update, delete: if isOwner();
+      allow create, delete: if isOwner();
+      allow update: if isOwner() || (
+        isSignedIn() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participants', 'participantCount'])
+      );
     }
 
     // 7. CP Themed Polls & Voting

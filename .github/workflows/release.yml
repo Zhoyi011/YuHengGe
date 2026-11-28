@@ -1,0 +1,402 @@
+name: Multi-Platform Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '发布版本号（如 1.0.1，留空则读取 package.json）'
+        required: false
+        default: ''
+      release_notes:
+        description: '本次更新说明（展示在更新弹窗与 GitHub Release 中）'
+        required: false
+        default: '全端版本自动构建与体验稳定性优化。'
+      mandatory:
+        description: '是否标记为强制更新（勾选后旧版将强制提示更新）'
+        type: boolean
+        required: false
+        default: false
+      publish_release:
+        description: '是否同步发布到 GitHub Release'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      release_notes: ${{ steps.meta.outputs.release_notes }}
+      mandatory: ${{ steps.meta.outputs.mandatory }}
+      should_release: ${{ steps.meta.outputs.should_release }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute version & release flags
+        id: meta
+        shell: bash
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+            SHOULD_RELEASE="true"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VER="${{ inputs.version }}"
+            VER="${VER#v}"
+            SHOULD_RELEASE="${{ inputs.publish_release }}"
+          else
+            VER="$PKG_VER"
+            SHOULD_RELEASE="${{ inputs.publish_release }}"
+          fi
+
+          CLEAN_VER=$(echo "$VER" | cut -d'-' -f1)
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$CLEAN_VER"
+          MAJOR=${MAJOR:-1}
+          MINOR=${MINOR:-0}
+          PATCH=${PATCH:-0}
+          VERSION_CODE=$((MAJOR * 10000 + MINOR * 100 + PATCH))
+
+          MANDATORY="${{ inputs.mandatory }}"
+          MANDATORY="${MANDATORY:-false}"
+
+          NOTES="${{ inputs.release_notes }}"
+          if [[ -z "$NOTES" ]]; then
+            NOTES="全平台自动构建发布（v${VER}）。"
+          fi
+
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=v${VER}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "mandatory=${MANDATORY}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+          {
+            echo "release_notes<<EOF_NOTES"
+            echo "$NOTES"
+            echo "EOF_NOTES"
+          } >> "$GITHUB_OUTPUT"
+
+  build-web-pwa:
+    name: Build Web & PWA
+    runs-on: ubuntu-latest
+    needs: prepare
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript check
+        run: npm run lint
+
+      - name: Build Web & PWA bundle
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag_name }}
+          RELEASE_NOTES: ${{ needs.prepare.outputs.release_notes }}
+          FORCE_UPDATE: ${{ needs.prepare.outputs.mandatory }}
+          VITE_GITHUB_REPO: ${{ github.repository }}
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+        run: |
+          if [ -z "$VITE_FIREBASE_API_KEY" ]; then
+            echo "::warning::VITE_FIREBASE_API_KEY secret is empty. Configure it in Repository Secrets before production release."
+          fi
+          if [ -z "$VITE_API_BASE_URL" ]; then
+            echo "::warning::VITE_API_BASE_URL secret is empty. Relative /api/* will be used."
+          fi
+          npm run build
+          test -f dist/sw.js
+          test -f dist/manifest.webmanifest
+          test -f dist/version.json
+
+      - name: Archive Web/PWA dist zip
+        shell: bash
+        run: |
+          mkdir -p release-web-out
+          (cd dist && zip -qr "../release-web-out/YuHengGe-${{ needs.prepare.outputs.version }}-web-pwa-dist.zip" .)
+
+      - name: Upload Web & PWA artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-pwa-bundle
+          path: |
+            dist/
+            release-web-out/*.zip
+          retention-days: 30
+
+  build-android:
+    name: Build Signed Android APK
+    runs-on: ubuntu-latest
+    needs: prepare
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Web assets and sync Capacitor Android
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag_name }}
+          RELEASE_NOTES: ${{ needs.prepare.outputs.release_notes }}
+          FORCE_UPDATE: ${{ needs.prepare.outputs.mandatory }}
+          VITE_GITHUB_REPO: ${{ github.repository }}
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+        run: |
+          if [ -z "$VITE_API_BASE_URL" ]; then
+            echo "::warning::VITE_API_BASE_URL secret is empty. Android APK AI/TTS requests require a deployed backend URL."
+          fi
+          npm run build:web
+          npx cap sync android
+
+      - name: Decode Keystore & prepare signing config
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Missing one or more required Android signing secrets: KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD"
+            exit 1
+          fi
+
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > android/release-keystore.jks
+          if [ ! -s android/release-keystore.jks ]; then
+            echo "::error::Decoded release-keystore.jks is empty"
+            exit 1
+          fi
+
+          cat > android/key.properties <<EOF
+          storeFile=release-keystore.jks
+          storePassword=${KEYSTORE_PASSWORD}
+          keyAlias=${KEY_ALIAS}
+          keyPassword=${KEY_PASSWORD}
+          EOF
+
+      - name: Build Release & Debug APKs
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+          ANDROID_VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+        run: |
+          chmod +x android/gradlew
+          cd android
+          ./gradlew assembleRelease assembleDebug --no-daemon
+
+      - name: Collect APK outputs
+        shell: bash
+        run: |
+          mkdir -p release-android-out
+          VER="${{ needs.prepare.outputs.version }}"
+          RELEASE_APK=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          DEBUG_APK=$(find android/app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+
+          if [ -z "$RELEASE_APK" ]; then
+            echo "::error::Signed release APK was not generated"
+            exit 1
+          fi
+
+          cp "$RELEASE_APK" "release-android-out/YuHengGe-${VER}-android-release.apk"
+          if [ -n "$DEBUG_APK" ]; then
+            cp "$DEBUG_APK" "release-android-out/YuHengGe-${VER}-android-debug.apk"
+          fi
+
+      - name: Cleanup temporary keystore & key.properties
+        if: always()
+        run: |
+          rm -f android/release-keystore.jks android/key.properties
+
+      - name: Upload Android APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: release-android-out/*.apk
+          retention-days: 30
+
+  build-windows:
+    name: Build Windows Desktop (.exe)
+    runs-on: windows-latest
+    needs: prepare
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Web & package Windows NSIS + Portable EXE
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag_name }}
+          RELEASE_NOTES: ${{ needs.prepare.outputs.release_notes }}
+          FORCE_UPDATE: ${{ needs.prepare.outputs.mandatory }}
+          VITE_GITHUB_REPO: ${{ github.repository }}
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          npm version "${APP_VERSION}" --no-git-tag-version --allow-same-version
+          npm run build:web
+          npx electron-builder --win --x64 --publish never
+
+      - name: Upload Windows EXE artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: release-artifacts/*.exe
+          retention-days: 30
+
+  build-linux:
+    name: Build Linux Desktop (AppImage & deb)
+    runs-on: ubuntu-latest
+    needs: prepare
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Web & package Linux AppImage + deb
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag_name }}
+          RELEASE_NOTES: ${{ needs.prepare.outputs.release_notes }}
+          FORCE_UPDATE: ${{ needs.prepare.outputs.mandatory }}
+          VITE_GITHUB_REPO: ${{ github.repository }}
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          npm version "${APP_VERSION}" --no-git-tag-version --allow-same-version
+          npm run build:web
+          npx electron-builder --linux --x64 --publish never
+
+      - name: Upload Linux desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: |
+            release-artifacts/*.AppImage
+            release-artifacts/*.deb
+          retention-days: 30
+
+  publish-release:
+    name: Generate version.json & Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [prepare, build-web-pwa, build-android, build-windows, build-linux]
+    if: ${{ needs.prepare.outputs.should_release == 'true' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded-artifacts
+
+      - name: Collect release assets & generate version.json
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag_name }}
+          RELEASE_NOTES: ${{ needs.prepare.outputs.release_notes }}
+          FORCE_UPDATE: ${{ needs.prepare.outputs.mandatory }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          mkdir -p release-assets
+          find downloaded-artifacts -type f \( -name "*.apk" -o -name "*.exe" -o -name "*.AppImage" -o -name "*.deb" -o -name "*.zip" \) -exec cp {} release-assets/ \;
+
+          node scripts/generate-version.mjs \
+            --scan-dir=release-assets \
+            --out=release-assets/version.json
+
+          echo "=== Release Assets ==="
+          ls -lh release-assets
+          echo "=== version.json ==="
+          cat release-assets/version.json
+
+      - name: Upload version.json backup artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: version-manifest
+          path: release-assets/version.json
+          retention-days: 30
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag_name }}
+          name: "欲衡阁 ${{ needs.prepare.outputs.tag_name }}"
+          body: |
+            ## 更新说明
+            ${{ needs.prepare.outputs.release_notes }}
+
+            ---
+            ### 跨平台安装说明
+            - **Android**：下载 `YuHengGe-${{ needs.prepare.outputs.version }}-android-release.apk` 直接安装（另附 `debug` 测试版）
+            - **Windows**：下载 `YuHengGe-${{ needs.prepare.outputs.version }}-win-x64-setup.exe`（安装包）或 `portable.exe`（免安装便携版）
+            - **Linux**：下载 `YuHengGe-${{ needs.prepare.outputs.version }}-linux-x86_64.AppImage`（赋权后直接运行）或 `.deb`（Debian/Ubuntu 安装包）
+            - **Web / PWA**：直接访问网页端即可自动热更新；`version.json` 已随本次 Release 同步发布
+          draft: false
+          prerelease: false
+          files: release-assets/*

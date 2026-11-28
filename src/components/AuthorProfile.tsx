@@ -4,6 +4,7 @@ import { db, handleFirestoreError, OperationType } from '../firebase';
 import { AppUser, Post, Follow, Series } from '../types';
 import { ArrowLeft, User, Calendar, BookOpen, Clock, Shield, Heart, Eye, MessageSquare, Loader2, Bookmark, CheckCircle2, X, Sparkles, Trash2, Layers, AlertTriangle, ShieldAlert, Check, ChevronRight, Filter, AlertCircle } from 'lucide-react';
 import ImageWrapper from './ImageWrapper';
+import { motion, AnimatePresence } from 'motion/react';
 
 interface AuthorProfileProps {
   authorId: string;
@@ -263,7 +264,12 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
   const totalReceivedLikes = posts.reduce((acc, p) => acc + (p.likes || 0), 0);
 
   return (
-    <div className="max-w-4xl mx-auto px-4 py-8 space-y-8 text-left animate-fade-in relative">
+    <motion.div
+      initial={{ opacity: 0, y: 12 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
+      className="max-w-4xl mx-auto px-3 sm:px-6 py-5 sm:py-8 space-y-6 sm:space-y-8 text-left relative"
+    >
       {/* Back button */}
       <div className="flex items-center gap-3">
         <button
@@ -779,10 +785,22 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
       </div>
 
       {/* Series Detail Directory Modal */}
+      <AnimatePresence>
       {viewingSeries && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="fixed inset-0 bg-gray-900/40 backdrop-blur-xs" onClick={() => setViewingSeries(null)} />
-          <div className="bg-white rounded-3xl border border-gray-100 shadow-2xl max-w-xl w-full max-h-[85vh] overflow-hidden flex flex-col z-10 animate-fade-in relative text-left">
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div className="fixed inset-0 bg-gray-900/45 backdrop-blur-xs" onClick={() => setViewingSeries(null)} />
+          <motion.div
+            initial={{ opacity: 0, y: 24, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 16, scale: 0.98 }}
+            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+            className="bg-white rounded-t-3xl sm:rounded-3xl border border-gray-100 shadow-2xl max-w-xl w-full max-h-[88dvh] sm:max-h-[85dvh] overflow-hidden flex flex-col z-10 relative text-left pb-safe"
+          >
             {/* Header */}
             <div className="p-5 border-b border-gray-100 flex items-start justify-between gap-3 bg-gray-50/50">
               <div className="space-y-1">
@@ -879,15 +897,28 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                 });
               })()}
             </div>
-          </div>
-        </div>
+          </motion.div>
+        </motion.div>
       )}
+      </AnimatePresence>
 
       {/* Delete / Unbind Series Modal */}
+      <AnimatePresence>
       {deleteSeriesTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="fixed inset-0 bg-gray-900/40 backdrop-blur-xs" onClick={() => !isDeletingSeries && setDeleteSeriesTarget(null)} />
-          <div className="bg-white rounded-3xl border border-gray-100 shadow-2xl max-w-lg w-full overflow-hidden flex flex-col z-10 animate-fade-in relative text-left">
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div className="fixed inset-0 bg-gray-900/45 backdrop-blur-xs" onClick={() => !isDeletingSeries && setDeleteSeriesTarget(null)} />
+          <motion.div
+            initial={{ opacity: 0, y: 24, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 16, scale: 0.98 }}
+            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+            className="bg-white rounded-t-3xl sm:rounded-3xl border border-gray-100 shadow-2xl max-w-lg w-full max-h-[90dvh] overflow-y-auto flex flex-col z-10 relative text-left pb-safe"
+          >
             <div className="p-5 border-b border-gray-100 flex items-center justify-between bg-rose-50/40">
               <div className="flex items-center gap-2">
                 <AlertTriangle className="h-5 w-5 text-rose-600" />
@@ -1120,23 +1151,43 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                 </button>
               </div>
             </div>
-          </div>
-        </div>
+          </motion.div>
+        </motion.div>
       )}
+      </AnimatePresence>
 
       {/* Global Bottom Toast */}
+      <AnimatePresence>
       {toastMessage && (
-        <div className="fixed bottom-6 right-6 z-50 bg-gray-900/90 backdrop-blur-md text-white text-xs font-bold px-4 py-2.5 rounded-2xl shadow-xl border border-white/10 flex items-center gap-2 animate-in fade-in slide-in-from-bottom-4 duration-200">
+        <motion.div
+          initial={{ opacity: 0, y: 16 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: 12 }}
+          className="fixed bottom-4 sm:bottom-6 right-4 sm:right-6 left-4 sm:left-auto z-50 bg-gray-900/90 backdrop-blur-md text-white text-xs font-bold px-4 py-2.5 rounded-2xl shadow-xl border border-white/10 flex items-center gap-2"
+        >
           <AlertCircle className="h-4 w-4 text-indigo-400 shrink-0" />
           <span>{toastMessage}</span>
-        </div>
+        </motion.div>
       )}
+      </AnimatePresence>
 
       {/* Followers Modal */}
+      <AnimatePresence>
       {showFollowersModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="fixed inset-0 bg-gray-900/40 backdrop-blur-xs" onClick={() => setShowFollowersModal(false)} />
-          <div className="bg-white rounded-3xl border border-gray-100 shadow-xl max-w-md w-full max-h-[480px] overflow-hidden flex flex-col z-10 animate-fade-in relative text-left">
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div className="fixed inset-0 bg-gray-900/45 backdrop-blur-xs" onClick={() => setShowFollowersModal(false)} />
+          <motion.div
+            initial={{ opacity: 0, y: 24, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 16, scale: 0.98 }}
+            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+            className="bg-white rounded-t-3xl sm:rounded-3xl border border-gray-100 shadow-xl max-w-md w-full max-h-[82dvh] sm:max-h-[480px] overflow-hidden flex flex-col z-10 relative text-left pb-safe"
+          >
             <div className="p-5 border-b border-gray-50 flex items-center justify-between">
               <h3 className="font-display font-bold text-gray-900 text-sm">粉丝列表 ({followersCount})</h3>
               <button
@@ -1184,15 +1235,28 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                 })
               )}
             </div>
-          </div>
-        </div>
+          </motion.div>
+        </motion.div>
       )}
+      </AnimatePresence>
 
       {/* Following Modal */}
+      <AnimatePresence>
       {showFollowingModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="fixed inset-0 bg-gray-900/40 backdrop-blur-xs" onClick={() => setShowFollowingModal(false)} />
-          <div className="bg-white rounded-3xl border border-gray-100 shadow-xl max-w-md w-full max-h-[480px] overflow-hidden flex flex-col z-10 animate-fade-in relative text-left">
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div className="fixed inset-0 bg-gray-900/45 backdrop-blur-xs" onClick={() => setShowFollowingModal(false)} />
+          <motion.div
+            initial={{ opacity: 0, y: 24, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 16, scale: 0.98 }}
+            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+            className="bg-white rounded-t-3xl sm:rounded-3xl border border-gray-100 shadow-xl max-w-md w-full max-h-[82dvh] sm:max-h-[480px] overflow-hidden flex flex-col z-10 relative text-left pb-safe"
+          >
             <div className="p-5 border-b border-gray-50 flex items-center justify-between">
               <h3 className="font-display font-bold text-gray-900 text-sm">关注中的作者列表 ({followingCount})</h3>
               <button
@@ -1240,9 +1304,10 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                 })
               )}
             </div>
-          </div>
-        </div>
+          </motion.div>
+        </motion.div>
       )}
-    </div>
+      </AnimatePresence>
+    </motion.div>
   );
 }

@@ -3,6 +3,7 @@ import { collection, query, where, getDocs, addDoc, onSnapshot, orderBy, doc, ge
 import { db } from '../firebase';
 import { AppUser } from '../types';
 import { ArrowLeft, Loader2, Send, MessageSquare, User as UserIcon, CheckCircle2, ShieldAlert, BellOff } from 'lucide-react';
+import { motion, AnimatePresence } from 'motion/react';
 
 interface MessagesProps {
   user: AppUser | null;
@@ -272,43 +273,50 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
   );
 
   return (
-    <div className="max-w-5xl mx-auto px-4 py-8 text-left animate-fade-in">
+    <div className="max-w-6xl mx-auto px-3 sm:px-6 py-5 sm:py-8 text-left">
       {/* Header */}
-      <div className="flex items-center justify-between mb-8">
-        <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-5 sm:mb-8">
+        <div className="flex items-center gap-3 min-w-0">
           <button
             onClick={() => onNavigate('home')}
-            className="p-2 rounded-lg bg-white border border-gray-100 text-gray-500 hover:text-gray-700 transition-colors shadow-sm cursor-pointer"
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center p-2 rounded-xl bg-white border border-gray-100 text-gray-500 hover:text-gray-700 transition-colors shadow-sm cursor-pointer shrink-0"
           >
             <ArrowLeft className="h-4 w-4" />
           </button>
-          <div>
-            <h1 className="text-2xl font-bold font-display text-gray-900 flex items-center gap-2">
-              <MessageSquare className="h-6 w-6 text-indigo-600" />
-              我的私人来信
+          <div className="min-w-0">
+            <h1 className="text-xl sm:text-2xl font-bold font-display text-gray-900 flex items-center gap-2">
+              <MessageSquare className="h-5 w-5 sm:h-6 sm:w-6 text-indigo-600 shrink-0" />
+              <span className="truncate">我的私人来信</span>
             </h1>
-            <p className="text-xs text-gray-500 mt-0.5">
+            <p className="text-xs text-gray-500 mt-0.5 line-clamp-2">
               与喜爱的博主或热心读者畅快倾谈，尊重交流，收获友谊。
             </p>
           </div>
         </div>
 
         {/* Start New Chat Button */}
-        <div className="relative animate-fade-in">
+        <div className="relative shrink-0">
           <button
             onClick={() => {
               setShowNewChatDropdown(!showNewChatDropdown);
               setNewChatSearch('');
             }}
-            className="px-4 py-2 bg-indigo-600 text-white hover:bg-indigo-500 rounded-xl text-xs font-semibold shadow-2xs hover:shadow transition-all cursor-pointer"
+            className="px-4 py-2.5 bg-indigo-600 text-white hover:bg-indigo-500 rounded-xl text-xs font-semibold shadow-2xs hover:shadow transition-all cursor-pointer whitespace-nowrap"
           >
             发起新私信 +
           </button>
 
+          <AnimatePresence>
           {showNewChatDropdown && (
             <>
               <div className="fixed inset-0 z-30" onClick={() => setShowNewChatDropdown(false)} />
-              <div className="absolute right-0 mt-2 w-72 bg-white rounded-2xl border border-gray-100 shadow-xl z-40 p-3 space-y-2.5 flex flex-col text-left">
+              <motion.div
+                initial={{ opacity: 0, y: 8, scale: 0.96 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 6, scale: 0.96 }}
+                transition={{ duration: 0.16 }}
+                className="absolute right-0 mt-2 w-[calc(100vw-2rem)] sm:w-72 max-w-xs bg-white rounded-2xl border border-gray-100 shadow-xl z-40 p-3 space-y-2.5 flex flex-col text-left"
+              >
                 <span className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider font-sans">
                   搜索收信人 (请输入用户名或邮箱)
                 </span>
@@ -361,13 +369,14 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
                     ));
                   })()}
                 </div>
-              </div>
+              </motion.div>
             </>
           )}
+          </AnimatePresence>
         </div>
       </div>
 
-      <div className="bg-white border border-gray-100 rounded-2xl shadow-sm overflow-hidden grid grid-cols-1 md:grid-cols-3 h-[580px]">
+      <div className="bg-white border border-gray-100 rounded-2xl shadow-sm overflow-hidden grid grid-cols-1 md:grid-cols-3 h-[calc(100dvh-215px)] min-h-[420px] max-h-[760px]">
         {/* Left pane: Threads list */}
         <div className={`border-r border-gray-100 flex flex-col h-full bg-zinc-50/20 ${activeThreadUserId ? 'hidden md:flex' : 'flex'}`}>
           <div className="p-4 border-b border-gray-100 bg-white">
@@ -469,9 +478,12 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
                   activeMessages.map((msg) => {
                     const isMyMsg = msg.senderId === user?.firebaseUid;
                     return (
-                      <div
+                      <motion.div
                         key={msg.id}
-                        className={`flex gap-3 max-w-[85%] ${isMyMsg ? 'ml-auto flex-row-reverse' : 'mr-auto'}`}
+                        initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        transition={{ duration: 0.16 }}
+                        className={`flex gap-2.5 sm:gap-3 max-w-[88%] sm:max-w-[82%] ${isMyMsg ? 'ml-auto flex-row-reverse' : 'mr-auto'}`}
                       >
                         <img
                           src={msg.senderAvatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80'}
@@ -498,7 +510,7 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
                             <span>{new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
                           </span>
                         </div>
-                      </div>
+                      </motion.div>
                     );
                   })
                 )}

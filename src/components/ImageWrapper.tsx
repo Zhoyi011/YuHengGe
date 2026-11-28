@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { ImageIcon, Loader2, X, ZoomIn, ShieldAlert } from 'lucide-react';
+import { ImageIcon, Loader2, X, ZoomIn, RotateCw } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
+import { normalizeImageUrl } from '../utils/imageUtils';
 
 interface ImageWrapperProps extends React.ImgHTMLAttributes<HTMLImageElement> {
   src: string;
@@ -188,12 +189,20 @@ export default function ImageWrapper({
   const [isInView, setIsInView] = useState(false);
   const [isLoaded, setIsLoaded] = useState(false);
   const [hasError, setHasError] = useState(false);
+  const [useRawFallback, setUseRawFallback] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
+  const safeSrc = normalizeImageUrl(src);
   // Apply optimizations & LQIP calculation
-  const optimizedSrc = getOptimizedImageUrl(src, { width, height, quality, crop });
-  const lqipSrc = lqip || getLQIPUrl(src);
+  const optimizedSrc = useRawFallback ? safeSrc : getOptimizedImageUrl(safeSrc, { width, height, quality, crop });
+  const lqipSrc = useRawFallback ? '' : (lqip || getLQIPUrl(safeSrc));
+
+  useEffect(() => {
+    setHasError(false);
+    setIsLoaded(false);
+    setUseRawFallback(false);
+  }, [src]);
 
   useEffect(() => {
     // If IntersectionObserver is not available, immediately load image
@@ -256,6 +265,10 @@ export default function ImageWrapper({
   };
 
   const handleImageError = () => {
+    if (!useRawFallback && optimizedSrc !== safeSrc && safeSrc) {
+      setUseRawFallback(true);
+      return;
+    }
     setHasError(true);
   };
 
@@ -293,14 +306,30 @@ export default function ImageWrapper({
 
         {/* Broken image error state */}
         {hasError && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-zinc-100 text-zinc-400 p-2 text-center select-none">
-            <ImageIcon className="h-6 w-6 opacity-60 mb-1 shrink-0" />
-            <span className="text-[10px] font-mono tracking-tight font-medium opacity-75">IMAGE NOT LOADED</span>
+          <div className="absolute inset-0 flex flex-col items-center justify-center bg-zinc-100 text-zinc-500 p-2 text-center select-none gap-1">
+            <ImageIcon className="h-5 w-5 opacity-60 shrink-0" />
+            <span className="text-[10px] font-medium opacity-80 leading-snug">
+              {typeof navigator !== 'undefined' && !navigator.onLine && /^https?:\/\//i.test(safeSrc)
+                ? '离线状态下未缓存的外链图片暂无法加载'
+                : '图片暂无法加载'}
+            </span>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setHasError(false);
+                setUseRawFallback(true);
+              }}
+              className="inline-flex items-center gap-1 text-[10px] font-semibold text-indigo-600 hover:text-indigo-700 cursor-pointer"
+            >
+              <RotateCw className="h-2.5 w-2.5" />
+              重试
+            </button>
           </div>
         )}
 
         {/* Actual High-Fidelity Responsive Image with zero-loss progressive fade-in */}
-        {isInView && !hasError && (
+        {isInView && !hasError && safeSrc && (
           <img
             src={optimizedSrc}
             alt={alt}
@@ -354,13 +383,13 @@ export default function ImageWrapper({
               animate={{ scale: 1, y: 0 }}
               exit={{ scale: 0.95, y: 10 }}
               transition={{ type: 'spring', damping: 25, stiffness: 220 }}
-              className="relative max-w-5xl max-h-[85vh] flex items-center justify-center"
+              className="relative max-w-5xl max-h-[85dvh] flex items-center justify-center"
               onClick={(e) => e.stopPropagation()}
             >
               <img
-                src={src} // Show uncompressed original source in lightbox
+                src={safeSrc} // Show uncompressed original source in lightbox
                 alt={alt}
-                className="max-w-full max-h-[85vh] object-contain rounded-xl shadow-2xl border border-white/5"
+                className="max-w-full max-h-[85dvh] object-contain rounded-xl shadow-2xl border border-white/5"
                 referrerPolicy="no-referrer"
               />
             </motion.div>

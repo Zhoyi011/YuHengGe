@@ -368,6 +368,35 @@
         "votedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["candidateId", "userId", "votedAt"]
+    },
+    "CampaignEvent": {
+      "title": "Campaign Event",
+      "description": "Site-wide reading, writing, and contest campaign events",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "type": { "type": "string", "enum": ["writing_challenge", "reading_punch", "cp_contest"] },
+        "rules": { "type": "string" },
+        "startDate": { "type": "string" },
+        "endDate": { "type": "string" },
+        "isActive": { "type": "boolean" },
+        "participantCount": { "type": "integer" },
+        "participants": { "type": "array" },
+        "rewards": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "description", "type", "isActive", "createdAt"]
+    },
+    "UserNightOwlCount": {
+      "title": "User Night Owl Count",
+      "description": "Tracks late-night reading sessions per user",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "count": { "type": "integer" }
+      },
+      "required": ["userId", "count"]
     }
   },
   "firestore": {
@@ -446,6 +475,14 @@
     "booklists/{booklistId}": {
       "schema": "Booklist",
       "description": "User curated booklists"
+    },
+    "campaign_events/{eventId}": {
+      "schema": "CampaignEvent",
+      "description": "Site-wide campaign events"
+    },
+    "user_night_owl_counts/{userId}": {
+      "schema": "UserNightOwlCount",
+      "description": "Late-night reading session counters per user"
     }
   }
 }

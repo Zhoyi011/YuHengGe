@@ -1,5 +1,14 @@
 apply plugin: 'com.android.application'
 
+def keyPropertiesFile = rootProject.file("key.properties")
+def keyProperties = new Properties()
+if (keyPropertiesFile.exists()) {
+    keyProperties.load(new FileInputStream(keyPropertiesFile))
+}
+
+def resolvedVersionName = System.getenv("APP_VERSION") ?: "1.0.0"
+def resolvedVersionCode = (System.getenv("ANDROID_VERSION_CODE") ?: "10000").toInteger()
+
 android {
     namespace = "com.secret.reading"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -7,8 +16,8 @@ android {
         applicationId "com.secret.reading"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode resolvedVersionCode
+        versionName resolvedVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -16,38 +25,23 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
-    // Load keystore credentials dynamically for CLI builds
-    def keystorePropertiesFile = rootProject.file("key.properties")
-    def keystoreProperties = new Properties()
-    if (keystorePropertiesFile.exists()) {
-        keystoreProperties.load(new java.io.FileInputStream(keystorePropertiesFile))
-    }
-
     signingConfigs {
-        release {
-            if (keystorePropertiesFile.exists()) {
-                storeFile rootProject.file(keystoreProperties['storeFile'])
-                storePassword keystoreProperties['storePassword']
-                keyAlias keystoreProperties['keyAlias']
-                keyPassword keystoreProperties['keyPassword']
+        if (keyPropertiesFile.exists()) {
+            release {
+                storeFile rootProject.file(keyProperties.getProperty('storeFile'))
+                storePassword keyProperties.getProperty('storePassword')
+                keyAlias keyProperties.getProperty('keyAlias')
+                keyPassword keyProperties.getProperty('keyPassword')
             }
         }
     }
-
     buildTypes {
-        debug {
-            matchingFallbacks = ['release']
-        }
         release {
-            // Enable R8 resource/code optimizations and shrinking for reduced APK size and increased asset protection
-            minifyEnabled true
-            shrinkResources true
-            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            
-            // Attach signing configuration if key.properties exists
-            if (keystorePropertiesFile.exists()) {
+            if (signingConfigs.findByName('release') != null) {
                 signingConfig signingConfigs.release
             }
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
     }
 }

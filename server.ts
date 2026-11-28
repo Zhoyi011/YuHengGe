@@ -2,13 +2,18 @@ import express from "express";
 import path from "path";
 import dotenv from "dotenv";
 import { createServer as createViteServer } from "vite";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, Type } from "@google/genai";
+import { applyApiCors } from "./api/_cors";
 
 dotenv.config();
 
 // Initialize Express
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: "2mb" }));
+app.use("/api", (req, res, next) => {
+  if (applyApiCors(req, res)) return;
+  next();
+});
 const PORT = 3000;
 
 // Initialize Gemini Client
@@ -25,8 +30,11 @@ const ai = new GoogleGenAI({
 // AI Customer Service Chat API Endpoint
 app.post("/api/customer-service/chat", async (req, res) => {
   try {
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({ error: "服务端尚未配置 GEMINI_API_KEY，暂时无法启用智能客服。" });
+    }
     const { messages } = req.body;
-    if (!messages || !Array.isArray(messages)) {
+    if (!messages || !Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({ error: "Invalid messages array" });
     }
 
@@ -88,8 +96,11 @@ b) 用非常诚恳、温暖且尊重的语气向用户致歉，并明确告知�
 // Intelligent Text-to-Speech API Endpoint with Gasp and Symbol Enhancement
 app.post("/api/tts/generate", async (req, res) => {
   try {
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({ error: "服务端尚未配置 GEMINI_API_KEY，暂时无法启用 AI 语音朗读。" });
+    }
     const { text, voice, toneStyle, enableGaspEnhancement } = req.body;
-    if (!text || typeof text !== "string") {
+    if (!text || typeof text !== "string" || !text.trim()) {
       return res.status(400).json({ error: "输入文本无效或为空" });
     }
 
@@ -177,6 +188,224 @@ ${text}`;
   }
 });
 
+// AI Selected-Text Literary Polish Endpoint (reads full article context)
+app.post("/api/ai/polish-selection", async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({ error: "服务端尚未配置 GEMINI_API_KEY，暂时无法启用 AI 润色。" });
+    }
+
+    const {
+      selectedText,
+      fullContent = "",
+      title = "",
+      seriesTitle = "",
+      beforeContext = "",
+      afterContext = "",
+      direction = "",
+    } = req.body ?? {};
+
+    if (typeof selectedText !== "string" || !selectedText.trim()) {
+      return res.status(400).json({ error: "请先在正文中选中需要润色的词句。" });
+    }
+
+    const cleanSelected = selectedText.trim();
+    if (cleanSelected.length > 1500) {
+      return res.status(400).json({ error: "单次选中润色的字数不能超过 1500 字，请分段选中。" });
+    }
+
+    const safeFullContent = typeof fullContent === "string" ? fullContent.slice(0, 30000) : "";
+    const safeTitle = typeof title === "string" ? title.slice(0, 200) : "";
+    const safeSeriesTitle = typeof seriesTitle === "string" ? seriesTitle.slice(0, 120) : "";
+    const safeBefore = typeof beforeContext === "string" ? beforeContext.slice(-400) : "";
+    const safeAfter = typeof afterContext === "string" ? afterContext.slice(0, 400) : "";
+    const safeDirection = typeof direction === "string" ? direction.trim().slice(0, 300) : "";
+
+    const prompt = `你是一位文字功底深厚的华文文学编辑与同人小说专栏主编。请先完整通读作者的整篇文章，准确把握行文语境、人称视角、情感张力与修辞习惯，再对作者【精准选中的词句】提供 3 个可直接无缝替换原选区的润色建议。
+
+【所属系列】：${safeSeriesTitle ? `《${safeSeriesTitle}》` : "独立单篇"}
+【当前文章标题】：${safeTitle || "暂未拟定"}
+【作者额外偏好】：${safeDirection || "保持原作人设与叙事节奏，在自然细腻中提升表达质感，不堆砌辞藻、不带AI翻译腔"}
+
+【完整文章正文参考】：
+"""
+${safeFullContent || cleanSelected}
+"""
+
+【选中词句所在局部语境】：
+前文紧邻：${safeBefore || "（段首）"}
+>>>【需要润色的选中原文】：${cleanSelected}<<<
+后文紧邻：${safeAfter || "（段尾）"}
+
+严格要求：
+1. 返回的 replacement 必须能够**直接替换**「>>>【需要润色的选中原文】<<<」，与前文紧邻和后文紧邻天然衔接，切忌重复前文或后文已经出现的字词，也不要附带引号、括号或解释。
+2. 三条建议应体现不同但都贴合全文文风的思路（例如：一条贴近原意微调得更妥帖自然，一条强化动作/神态/氛围细节或文字凝练度，一条富有文学意象与情绪余韵），避免千篇一律。
+3. 如果选中文本仅是单个词、短语或半句，replacement 也请保持相应体量或句式协调，切勿无故扩写成整段。`;
+
+    const response = await ai.models.generateContent({
+      model: "gemini-4-hydrogen",
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            suggestions: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  replacement: { type: Type.STRING },
+                  styleTag: { type: Type.STRING },
+                  reason: { type: Type.STRING },
+                },
+                required: ["replacement", "styleTag", "reason"],
+              },
+            },
+          },
+          required: ["suggestions"],
+        },
+      },
+    });
+
+    const rawText = response.text;
+    if (!rawText) {
+      return res.status(502).json({ error: "AI 未返回有效润色结果，请稍后重试。" });
+    }
+
+    const parsed = JSON.parse(rawText);
+    const suggestions = Array.isArray(parsed?.suggestions)
+      ? parsed.suggestions
+          .filter((item: any) => item && typeof item.replacement === "string" && item.replacement.trim())
+          .slice(0, 4)
+      : [];
+
+    if (suggestions.length === 0) {
+      return res.status(502).json({ error: "未能解析出可用的润色建议，请重试。" });
+    }
+
+    res.json({ suggestions });
+  } catch (error: any) {
+    console.error("AI Polish Selection Error:", error);
+    res.status(500).json({ error: error?.message || "AI 词句润色失败，请稍后重试。" });
+  }
+});
+
+// AI Title Polish Endpoint (reads series context + previous chapter titles + full article)
+app.post("/api/ai/polish-title", async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({ error: "服务端尚未配置 GEMINI_API_KEY，暂时无法启用 AI 标题润色。" });
+    }
+
+    const {
+      currentTitle = "",
+      content = "",
+      seriesTitle = "",
+      seriesDescription = "",
+      seriesOrder = null,
+      previousTitles = [],
+      direction = "",
+    } = req.body ?? {};
+
+    const safeTitle = typeof currentTitle === "string" ? currentTitle.trim().slice(0, 200) : "";
+    const safeContent = typeof content === "string" ? content.trim().slice(0, 24000) : "";
+    const safeSeriesTitle = typeof seriesTitle === "string" ? seriesTitle.trim().slice(0, 120) : "";
+    const safeSeriesDesc = typeof seriesDescription === "string" ? seriesDescription.trim().slice(0, 600) : "";
+    const safeOrder = typeof seriesOrder === "number" && Number.isFinite(seriesOrder) ? seriesOrder : null;
+    const safePrevTitles = Array.isArray(previousTitles)
+      ? previousTitles
+          .filter((t: unknown): t is string => typeof t === "string" && t.trim().length > 0)
+          .slice(0, 30)
+          .map((t) => t.trim().slice(0, 120))
+      : [];
+    const safeDirection = typeof direction === "string" ? direction.trim().slice(0, 300) : "";
+
+    if (!safeTitle && !safeContent && !safeSeriesTitle) {
+      return res.status(400).json({ error: "请至少填写文章正文、原标题或选择所属系列，再让 AI 润色标题。" });
+    }
+
+    const prevChaptersBlock =
+      safePrevTitles.length > 0
+        ? safePrevTitles.map((t, i) => `  - ${t}`).join("\n")
+        : "  （当前尚无已关联的同系列历史章节标题）";
+
+    const prompt = `你是一位擅长中文小说、散文与同人专栏命名的资深文学编辑。请先仔细阅读该作品的【系列连载背景与同系列过往标题】，再完整阅读【当前文章正文】与【作者当前暂定标题】，为本篇创作或润色 4 个贴切动人的文章标题供作者挑选。
+
+【连载系列信息】：
+- 系列名称：${safeSeriesTitle ? `《${safeSeriesTitle}》` : "独立单篇（未关联系列）"}
+- 系列简介：${safeSeriesDesc || "暂无"}
+- 本篇预设序号：${safeSeriesTitle && safeOrder ? `第 ${safeOrder} 篇` : "未指定"}
+- 同系列已有章节标题参考：
+${prevChaptersBlock}
+
+【作者当前标题】：${safeTitle || "（尚未拟定，请根据内容与系列基调直接拟题）"}
+【作者补充方向】：${safeDirection || "兼顾系列格调统一与本篇独特辨识度，拒绝俗套网文口水感，不要自带《》书名号"}
+
+【当前文章正文】：
+"""
+${safeContent || "（正文尚未展开，请结合系列设定与原标题构思）"}
+"""
+
+要求：
+1. 若文章属于某个系列且存在过往标题，至少保留 1-2 个在字数节奏、意象或句式上与系列前作高度呼应的标题方案；其余可覆盖「凝练直白」、「诗意含蓄」、「剧情张力」等不同取向。
+2. 每个标题建议干净利落，不要外加书名号《》或序号前缀（除非系列过往标题本身习惯带章节式格式且十分自然）。
+3. 每条给出简短的 styleTag（如：延续系列韵味 / 诗意留白 / 情绪张力 / 凝练切题）及 1 句精准的命名理由 reason。`;
+
+    const response = await ai.models.generateContent({
+      model: "gemini-4-hydrogen",
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            suggestions: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  styleTag: { type: Type.STRING },
+                  reason: { type: Type.STRING },
+                },
+                required: ["title", "styleTag", "reason"],
+              },
+            },
+          },
+          required: ["suggestions"],
+        },
+      },
+    });
+
+    const rawText = response.text;
+    if (!rawText) {
+      return res.status(502).json({ error: "AI 未返回有效标题建议，请稍后重试。" });
+    }
+
+    const parsed = JSON.parse(rawText);
+    const suggestions = Array.isArray(parsed?.suggestions)
+      ? parsed.suggestions
+          .filter((item: any) => item && typeof item.title === "string" && item.title.trim())
+          .slice(0, 5)
+      : [];
+
+    if (suggestions.length === 0) {
+      return res.status(502).json({ error: "未能解析出可用的标题建议，请重试。" });
+    }
+
+    res.json({ suggestions });
+  } catch (error: any) {
+    console.error("AI Polish Title Error:", error);
+    res.status(500).json({ error: error?.message || "AI 标题润色失败，请稍后重试。" });
+  }
+});
+
+// Ensure unknown /api/* requests return JSON instead of SPA index.html
+app.use("/api", (_req, res) => {
+  res.status(404).json({ error: "API 接口不存在或后端尚未更新。" });
+});
+
 // Configure Vite middleware for development or Static Serving for production
 async function setupVite() {
   if (process.env.NODE_ENV !== "production") {
@@ -191,16 +420,15 @@ async function setupVite() {
     const distPath = path.join(process.cwd(), "dist");
     app.use(express.static(distPath, {
       setHeaders: (res, filePath) => {
-        const base = path.basename(filePath);
-        if (base === "sw.js") {
-          res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0");
-          res.setHeader("Service-Worker-Allowed", "/");
-        } else if (base === "manifest.json") {
-          res.setHeader("Cache-Control", "no-cache");
+        if (filePath.endsWith("version.json") || filePath.endsWith("sw.js") || filePath.endsWith("manifest.webmanifest")) {
+          res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
         }
-      }
+      },
     }));
     app.get("*", (req, res) => {
+      if (req.path.startsWith("/api/")) {
+        return res.status(404).json({ error: "API 接口不存在。" });
+      }
       res.sendFile(path.join(distPath, "index.html"));
     });
   }

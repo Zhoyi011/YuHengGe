@@ -4,6 +4,7 @@ import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import { BookOpen, ShieldCheck, ArrowLeft, HelpCircle } from 'lucide-react';
 import { safeLocalStorage } from '../utils/safeStorage';
+import { motion } from 'motion/react';
 
 interface RegisterProps {
   onNavigate: (route: string) => void;
@@ -75,8 +76,13 @@ export default function Register({ onNavigate, onSuccess }: RegisterProps) {
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-gray-50 px-4 py-12 sm:px-6 lg:px-8">
-      <div className="w-full max-w-md space-y-6 bg-white p-8 rounded-3xl shadow-sm border border-gray-100">
+    <div className="flex min-h-dvh items-center justify-center bg-gray-50 px-4 py-8 sm:py-12 sm:px-6 lg:px-8">
+      <motion.div
+        initial={{ opacity: 0, y: 16, scale: 0.98 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
+        className="w-full max-w-md space-y-6 bg-white p-6 sm:p-8 rounded-3xl shadow-sm border border-gray-100"
+      >
         <div className="flex flex-col items-center text-center">
           <div className="inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600 mb-4 shadow-xs">
             <BookOpen className="h-6 w-6" />
@@ -149,7 +155,7 @@ export default function Register({ onNavigate, onSuccess }: RegisterProps) {
 
           <span className="text-[11px] text-gray-400">私密阅读专栏安全系统</span>
         </div>
-      </div>
+      </motion.div>
     </div>
   );
 }

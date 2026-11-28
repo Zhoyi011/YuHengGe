@@ -2,7 +2,20 @@ node_modules/
 build/
 dist/
 coverage/
+release-artifacts/
 .DS_Store
 *.log
 .env*
 !.env.example
+
+# Android generated & signing secrets (never commit keystores)
+android/app/build/
+android/build/
+android/.gradle/
+android/local.properties
+android/key.properties
+android/*.jks
+android/app/*.jks
+*.jks
+*.keystore
+!android/app/google-services.json

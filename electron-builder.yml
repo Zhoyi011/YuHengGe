@@ -1,0 +1,70 @@
+appId: com.secret.reading.desktop
+productName: 欲衡阁
+copyright: Copyright © 2026 欲衡阁 (YuHengGe)
+directories:
+  output: release-artifacts
+  buildResources: electron-resources
+
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+
+asar: true
+
+win:
+  icon: electron-resources/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: 欲衡阁
+  artifactName: YuHengGe-${version}-win-${arch}-setup.${ext}
+
+portable:
+  artifactName: YuHengGe-${version}-win-${arch}-portable.${ext}
+
+linux:
+  icon: electron-resources/icons
+  category: Education
+  maintainer: YuHengGe <zhoyilee@gmail.com>
+  synopsis: 欲衡阁私密阅读桌面客户端
+  description: 欲衡阁 · 私密阅读平台官方跨平台桌面客户端
+  desktop:
+    entry:
+      Name: 欲衡阁
+      Comment: 私密阅读专栏与个人书架桌面客户端
+      Categories: Education;Literature;Utility;
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64
+
+appImage:
+  artifactName: YuHengGe-${version}-linux-x86_64.${ext}
+
+deb:
+  artifactName: YuHengGe-${version}-linux-amd64.${ext}
+  depends:
+    - libgtk-3-0
+    - libnotify4
+    - libnss3
+    - libxss1
+    - libxtst6
+    - xdg-utils
+    - libatspi2.0-0
+    - libuuid1
+    - libsecret-1-0

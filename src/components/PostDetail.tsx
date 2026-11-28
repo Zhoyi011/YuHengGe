@@ -10,6 +10,9 @@ import { ArrowLeft, Heart, Calendar, User, Trash2, Edit, Loader2, Sparkles, Aler
 import ImageWrapper, { isSaveDataEnabled } from './ImageWrapper';
 import { safeLocalStorage } from '../utils/safeStorage';
 import { getDriveAccessToken, connectGoogleDrive, searchOrCreateFolder, backupPostToDrive } from '../utils/googleDrive';
+import { getApiBaseUrl, postApiJson } from '../utils/apiClient';
+import { Capacitor } from '@capacitor/core';
+import { motion, AnimatePresence } from 'motion/react';
 
 interface PostDetailProps {
   postId: string;
@@ -93,6 +96,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
 
   // --- Native Web Speech API Customization States ---
   const [localVoices, setLocalVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [voicesChecked, setVoicesChecked] = useState(false);
   const [selectedLocalVoiceURI, setSelectedLocalVoiceURI] = useState<string>(() => {
     return safeLocalStorage.getItem('tts_local_voice_uri') || '';
   });
@@ -108,17 +112,21 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
   const audioContextRef = React.useRef<AudioContext | null>(null);
   const currentSourceRef = React.useRef<AudioBufferSourceNode | null>(null);
   const prefetchedAudioRef = React.useRef<Record<number, { audio: string; cleanedText: string }>>({});
-  const currentUtteranceRef = React.useRef<any | null>(null);
+  const currentUtteranceRef = React.useRef<SpeechSynthesisUtterance | null>(null);
+  const ttsSessionRef = React.useRef<number>(0);
+  const ttsTimersRef = React.useRef<Set<number>>(new Set());
+  const toastTimerRef = React.useRef<number | null>(null);
+  const isWebSpeechModeRef = React.useRef<boolean>(isWebSpeechMode);
+
+  useEffect(() => {
+    isWebSpeechModeRef.current = isWebSpeechMode;
+  }, [isWebSpeechMode]);
 
   // Sync offline and forced speech mode changes
   useEffect(() => {
-    if (!isOnline) {
-      setIsWebSpeechMode(true);
-    } else if (forceLocalSpeech) {
-      setIsWebSpeechMode(true);
-    } else {
-      setIsWebSpeechMode(false);
-    }
+    const nextMode = !isOnline || forceLocalSpeech;
+    isWebSpeechModeRef.current = nextMode;
+    setIsWebSpeechMode(nextMode);
   }, [isOnline, forceLocalSpeech]);
 
   useEffect(() => {
@@ -127,15 +135,18 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
 
   // Fetch local system voices for native Web Speech API
   useEffect(() => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      setVoicesChecked(true);
+      return;
+    }
 
     const loadVoices = () => {
       const voices = window.speechSynthesis.getVoices();
-      // Filter out for Chinese voices or just list all available if none found
       const zhVoices = voices.filter(v => v.lang.includes('zh') || v.lang.includes('ZH'));
       const list = zhVoices.length > 0 ? zhVoices : voices;
       setLocalVoices(list);
-      
+      setVoicesChecked(true);
+
       // Auto-select voice URI if not set
       if (voices.length > 0) {
         const savedURI = safeLocalStorage.getItem('tts_local_voice_uri');
@@ -153,9 +164,17 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     };
 
     loadVoices();
+    const retryTimer = window.setTimeout(loadVoices, 350);
     if ('onvoiceschanged' in window.speechSynthesis) {
       window.speechSynthesis.onvoiceschanged = loadVoices;
     }
+
+    return () => {
+      window.clearTimeout(retryTimer);
+      if ('onvoiceschanged' in window.speechSynthesis) {
+        window.speechSynthesis.onvoiceschanged = null;
+      }
+    };
   }, []);
 
   // Sync native settings to local storage
@@ -221,22 +240,115 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     handleStopTts();
   }, [post?.content]);
 
-  // Clean up Web Audio on unmount
+  const clearTtsTimers = () => {
+    ttsTimersRef.current.forEach((id) => {
+      window.clearTimeout(id);
+      window.clearInterval(id);
+    });
+    ttsTimersRef.current.clear();
+  };
+
+  const scheduleTtsTimeout = (fn: () => void, ms: number): number => {
+    const id = window.setTimeout(() => {
+      ttsTimersRef.current.delete(id);
+      fn();
+    }, ms);
+    ttsTimersRef.current.add(id);
+    return id;
+  };
+
+  const scheduleTtsInterval = (fn: () => void, ms: number): number => {
+    const id = window.setInterval(fn, ms);
+    ttsTimersRef.current.add(id);
+    return id;
+  };
+
+  const showTtsToast = (type: 'success' | 'error', text: string, duration = 4000) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToastMessage({ type, text });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+      toastTimerRef.current = null;
+    }, duration);
+  };
+
+  const isCloudBackendConfigured = () => {
+    if (getApiBaseUrl()) return true;
+    if (Capacitor.isNativePlatform()) return false;
+    if (typeof window !== 'undefined') {
+      const isDesktopStatic =
+        window.location.protocol === 'file:' ||
+        (window.location.hostname === '127.0.0.1' && window.location.port !== '3000');
+      if (isDesktopStatic) return false;
+    }
+    return true;
+  };
+
+  const splitSpeechChunks = (raw: string, maxLen = 140): string[] => {
+    const cleaned = raw.replace(/[#*`_~[\]()]/g, '').trim();
+    if (!cleaned) return [];
+    if (cleaned.length <= maxLen) return [cleaned];
+
+    const sentences = cleaned
+      .split(/(?<=[。！？；!?;…\n])/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const chunks: string[] = [];
+    let buffer = '';
+    for (const sentence of sentences) {
+      if (sentence.length > maxLen) {
+        if (buffer) {
+          chunks.push(buffer);
+          buffer = '';
+        }
+        for (let i = 0; i < sentence.length; i += maxLen) {
+          chunks.push(sentence.slice(i, i + maxLen));
+        }
+        continue;
+      }
+      if ((buffer + sentence).length > maxLen) {
+        if (buffer) chunks.push(buffer);
+        buffer = sentence;
+      } else {
+        buffer += sentence;
+      }
+    }
+    if (buffer) chunks.push(buffer);
+    return chunks.length > 0 ? chunks : [cleaned];
+  };
+
+  const stopActiveSpeechAndAudio = () => {
+    ttsSessionRef.current += 1;
+    clearTtsTimers();
+    currentUtteranceRef.current = null;
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch (e) {}
+    }
+    if (currentSourceRef.current) {
+      try {
+        currentSourceRef.current.onended = null;
+        currentSourceRef.current.stop();
+      } catch (e) {}
+      currentSourceRef.current = null;
+    }
+  };
+
+  // Clean up Web Audio & speech timers on unmount
   useEffect(() => {
     return () => {
-      if (currentSourceRef.current) {
-        try {
-          currentSourceRef.current.stop();
-        } catch (e) {}
+      stopActiveSpeechAndAudio();
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
       }
       if (audioContextRef.current) {
         try {
           audioContextRef.current.close();
-        } catch (e) {}
-      }
-      if ('speechSynthesis' in window) {
-        try {
-          window.speechSynthesis.cancel();
         } catch (e) {}
       }
     };
@@ -245,25 +357,25 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
   const prefetchParagraph = async (index: number) => {
     if (index < 0 || index >= ttsParagraphs.length) return;
     if (prefetchedAudioRef.current[index]) return;
-    if (isWebSpeechMode) return; // No prefetch needed for local speech
-    if (isSaveDataEnabled()) return; // Conserve cellular data when Save-Data mode is active
+    if (isWebSpeechModeRef.current) return;
+    if (!isOnline || !isCloudBackendConfigured()) return;
+    if (isSaveDataEnabled()) return;
 
     try {
-      const res = await fetch('/api/tts/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const data = await postApiJson<{ audio?: string; cleanedText?: string }>(
+        '/api/tts/generate',
+        {
           text: ttsParagraphs[index],
           voice: selectedVoice,
           toneStyle: selectedToneStyle,
           enableGaspEnhancement: enableGaspEnhancement
-        })
-      });
-      if (res.ok) {
-        const data = await res.json();
+        },
+        { fallbackError: '语音预加载失败' }
+      );
+      if (data?.audio) {
         prefetchedAudioRef.current[index] = {
           audio: data.audio,
-          cleanedText: data.cleanedText
+          cleanedText: data.cleanedText || ttsParagraphs[index]
         };
       }
     } catch (e) {
@@ -271,88 +383,254 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     }
   };
 
-  const speakLocalParagraph = (text: string, onEndCallback: () => void) => {
-    if (!('speechSynthesis' in window)) {
-      setToastMessage({ type: 'error', text: '您的浏览器不支持本地 TTS 语音。' });
-      setTimeout(() => setToastMessage(null), 3000);
-      onEndCallback();
+  const handleLocalSpeechFallbackOrStop = (paragraphIndex: number, sessionId: number, reason?: string) => {
+    if (ttsSessionRef.current !== sessionId) return;
+    clearTtsTimers();
+    currentUtteranceRef.current = null;
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch (e) {}
+    }
+
+    if (isOnline && isCloudBackendConfigured()) {
+      isWebSpeechModeRef.current = false;
+      setForceLocalSpeech(false);
+      setIsWebSpeechMode(false);
+      showTtsToast('success', reason || '本地语音引擎当前不可用，已为您切换至云端 AI 朗读。', 3500);
+      playCloudParagraph(paragraphIndex, sessionId);
       return;
     }
 
-    // Cancel current speech
-    window.speechSynthesis.cancel();
-
-    // Clean text of markdown characters
-    const cleanText = text
-      .replace(/[#*`_~[\]()]/g, '') // strip markdown chars
-      .trim();
-
-    if (!cleanText) {
-      onEndCallback();
-      return;
-    }
-
-    const utterance = new SpeechSynthesisUtterance(cleanText);
-    utterance.lang = 'zh-CN';
-    utterance.rate = speechRate;
-    utterance.pitch = speechPitch;
-    
-    // Find selected local voice
-    const voices = window.speechSynthesis.getVoices();
-    const localVoice = voices.find(v => v.voiceURI === selectedLocalVoiceURI);
-    if (localVoice) {
-      utterance.voice = localVoice;
+    setAudioLoading(false);
+    setIsPlaying(false);
+    if (!isOnline) {
+      showTtsToast(
+        'error',
+        '当前处于离线状态且设备暂无可用本地语音包，暂无法朗读；联网后可使用云端 AI 朗读。',
+        4500
+      );
     } else {
-      const zhVoice = voices.find(v => v.lang.includes('zh') || v.lang.includes('ZH'));
-      if (zhVoice) {
-        utterance.voice = zhVoice;
-      }
+      showTtsToast(
+        'error',
+        '当前设备暂无可用的本地语音引擎，且未配置云端语音服务地址，暂无法启动朗读。',
+        4500
+      );
     }
-
-    utterance.onend = () => {
-      if (currentUtteranceRef.current === utterance) {
-        currentUtteranceRef.current = null;
-        onEndCallback();
-      }
-    };
-
-    utterance.onerror = (e) => {
-      console.warn("SpeechSynthesis error:", e);
-      if (currentUtteranceRef.current === utterance) {
-        currentUtteranceRef.current = null;
-        onEndCallback();
-      }
-    };
-
-    currentUtteranceRef.current = utterance;
-    window.speechSynthesis.speak(utterance);
   };
 
-  const playParagraph = async (index: number, startPlayingState: boolean = true) => {
-    if (index < 0 || index >= ttsParagraphs.length) {
-      setIsPlaying(false);
-      setCurrentParagraphIndex(0);
-      setToastMessage({ type: 'success', text: '🎉 全文已朗读完毕！' });
-      setTimeout(() => setToastMessage(null), 3000);
+  const speakLocalParagraph = (
+    paragraphIndex: number,
+    text: string,
+    sessionId: number,
+    onEndCallback: () => void
+  ) => {
+    if (ttsSessionRef.current !== sessionId) return;
+
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      handleLocalSpeechFallbackOrStop(
+        paragraphIndex,
+        sessionId,
+        '当前运行环境不支持系统本地语音，已切换至云端 AI 朗读。'
+      );
       return;
     }
 
-    setCurrentParagraphIndex(index);
-    if (!startPlayingState) return;
+    currentUtteranceRef.current = null;
+    window.speechSynthesis.cancel();
 
-    if (isWebSpeechMode) {
+    const chunks = splitSpeechChunks(text);
+    if (chunks.length === 0) {
+      onEndCallback();
+      return;
+    }
+
+    const resolveVoicesAndSpeak = (waitedForVoices = false) => {
+      if (ttsSessionRef.current !== sessionId) return;
+      const voices = window.speechSynthesis.getVoices();
+
+      if (voices.length === 0 && !waitedForVoices) {
+        scheduleTtsTimeout(() => resolveVoicesAndSpeak(true), 300);
+        return;
+      }
+
+      const localVoice = voices.find(v => v.voiceURI === selectedLocalVoiceURI);
+      const zhVoice = voices.find(v => v.lang.includes('zh') || v.lang.includes('ZH'));
+      const chosenVoice = localVoice || zhVoice || voices[0] || null;
+
+      let chunkIdx = 0;
+
+      const speakNextChunk = () => {
+        if (ttsSessionRef.current !== sessionId) return;
+        if (chunkIdx >= chunks.length) {
+          clearTtsTimers();
+          onEndCallback();
+          return;
+        }
+
+        const chunkText = chunks[chunkIdx];
+        const utterance = new SpeechSynthesisUtterance(chunkText);
+        utterance.lang = chosenVoice?.lang || 'zh-CN';
+        utterance.rate = speechRate;
+        utterance.pitch = speechPitch;
+        if (chosenVoice) {
+          utterance.voice = chosenVoice;
+        }
+
+        let started = false;
+        let settled = false;
+        let startupTimerId: number | null = null;
+        let completionTimerId: number | null = null;
+        let keepAliveId: number | null = null;
+
+        const clearChunkTimers = () => {
+          if (startupTimerId !== null) {
+            window.clearTimeout(startupTimerId);
+            ttsTimersRef.current.delete(startupTimerId);
+            startupTimerId = null;
+          }
+          if (completionTimerId !== null) {
+            window.clearTimeout(completionTimerId);
+            ttsTimersRef.current.delete(completionTimerId);
+            completionTimerId = null;
+          }
+          if (keepAliveId !== null) {
+            window.clearInterval(keepAliveId);
+            ttsTimersRef.current.delete(keepAliveId);
+            keepAliveId = null;
+          }
+        };
+
+        const finishChunk = () => {
+          if (settled || ttsSessionRef.current !== sessionId) return;
+          settled = true;
+          clearChunkTimers();
+          if (currentUtteranceRef.current === utterance) {
+            currentUtteranceRef.current = null;
+          }
+          chunkIdx += 1;
+          speakNextChunk();
+        };
+
+        utterance.onstart = () => {
+          if (settled || ttsSessionRef.current !== sessionId) return;
+          started = true;
+          if (startupTimerId !== null) {
+            window.clearTimeout(startupTimerId);
+            ttsTimersRef.current.delete(startupTimerId);
+            startupTimerId = null;
+          }
+
+          // Guard against Chrome ~15s pause quirk and missed onend callback
+          keepAliveId = scheduleTtsInterval(() => {
+            if (ttsSessionRef.current !== sessionId || settled) return;
+            if (window.speechSynthesis.paused) {
+              try {
+                window.speechSynthesis.resume();
+              } catch {}
+            }
+          }, 8500);
+
+          const rateSafe = Math.max(0.5, speechRate || 1);
+          const expectedMs = Math.max(12000, Math.round((chunkText.length * 460) / rateSafe));
+          completionTimerId = scheduleTtsTimeout(() => {
+            if (settled || ttsSessionRef.current !== sessionId) return;
+            if (!window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+              finishChunk();
+            }
+          }, expectedMs);
+        };
+
+        utterance.onend = () => {
+          if (currentUtteranceRef.current === utterance) {
+            finishChunk();
+          }
+        };
+
+        utterance.onerror = (e: SpeechSynthesisErrorEvent) => {
+          if (settled || ttsSessionRef.current !== sessionId) return;
+          const errCode = e?.error || '';
+          if (errCode === 'interrupted' || errCode === 'canceled') {
+            return;
+          }
+          settled = true;
+          clearChunkTimers();
+          console.warn("SpeechSynthesis error:", errCode, e);
+          handleLocalSpeechFallbackOrStop(
+            paragraphIndex,
+            sessionId,
+            '本地语音引擎播放异常，已为您切换至云端 AI 朗读。'
+          );
+        };
+
+        // Startup watchdog: some environments have speechSynthesis object but no working voice engine
+        startupTimerId = scheduleTtsTimeout(() => {
+          if (settled || started || ttsSessionRef.current !== sessionId) return;
+          if (!window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+            settled = true;
+            clearChunkTimers();
+            handleLocalSpeechFallbackOrStop(
+              paragraphIndex,
+              sessionId,
+              voices.length === 0
+                ? '当前设备未检测到可用本地语音包，已为您切换至云端 AI 朗读。'
+                : '本地语音引擎响应超时，已为您切换至云端 AI 朗读。'
+            );
+          }
+        }, voices.length === 0 ? 1200 : 2400);
+
+        currentUtteranceRef.current = utterance;
+        try {
+          window.speechSynthesis.speak(utterance);
+        } catch (err) {
+          settled = true;
+          clearChunkTimers();
+          handleLocalSpeechFallbackOrStop(paragraphIndex, sessionId);
+        }
+      };
+
+      speakNextChunk();
+    };
+
+    resolveVoicesAndSpeak(false);
+  };
+
+  const playCloudParagraph = async (index: number, sessionId: number) => {
+    if (ttsSessionRef.current !== sessionId) return;
+
+    if (!isOnline) {
+      const hasLocalVoices =
+        typeof window !== 'undefined' &&
+        'speechSynthesis' in window &&
+        window.speechSynthesis.getVoices().length > 0;
+      if (hasLocalVoices) {
+        isWebSpeechModeRef.current = true;
+        setForceLocalSpeech(true);
+        setIsWebSpeechMode(true);
+        showTtsToast('success', '当前处于离线状态，已为您切换至系统本地朗读。', 3500);
+        speakLocalParagraph(index, ttsParagraphs[index], sessionId, () => {
+          playParagraph(index + 1, true, sessionId);
+        });
+        return;
+      }
       setAudioLoading(false);
-      speakLocalParagraph(ttsParagraphs[index], () => {
-        playParagraph(index + 1, true);
-      });
+      setIsPlaying(false);
+      showTtsToast('error', '当前处于离线状态，云端 AI 朗读需要联网后使用。', 4000);
+      return;
+    }
+
+    if (!isCloudBackendConfigured()) {
+      setAudioLoading(false);
+      setIsPlaying(false);
+      showTtsToast('error', '当前运行环境未配置云端语音服务地址，请改用系统本地朗读。', 4000);
       return;
     }
 
     setAudioLoading(true);
 
-    // Stop currently playing source
     if (currentSourceRef.current) {
       try {
+        currentSourceRef.current.onended = null;
         currentSourceRef.current.stop();
       } catch (e) {}
       currentSourceRef.current = null;
@@ -360,44 +638,52 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
 
     try {
       let audioBase64 = "";
-      let cleanedText = ttsParagraphs[index];
 
       if (prefetchedAudioRef.current[index]) {
         audioBase64 = prefetchedAudioRef.current[index].audio;
-        cleanedText = prefetchedAudioRef.current[index].cleanedText;
       } else {
-        const res = await fetch('/api/tts/generate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        const data = await postApiJson<{ audio?: string; cleanedText?: string }>(
+          '/api/tts/generate',
+          {
             text: ttsParagraphs[index],
             voice: selectedVoice,
             toneStyle: selectedToneStyle,
             enableGaspEnhancement: enableGaspEnhancement
-          })
-        });
-        if (!res.ok) throw new Error("TTS generation request failed");
-        const data = await res.json();
+          },
+          { fallbackError: '语音合成请求失败，请稍后重试。' }
+        );
+        if (ttsSessionRef.current !== sessionId) return;
+        if (!data?.audio) throw new Error('语音合成未返回音频数据');
         audioBase64 = data.audio;
-        cleanedText = data.cleanedText;
       }
+
+      if (ttsSessionRef.current !== sessionId) return;
 
       if (!audioContextRef.current) {
         audioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 24000 });
       }
       const ctx = audioContextRef.current;
 
-      // Resume context if suspended (browser security policy)
       if (ctx.state === 'suspended') {
         await ctx.resume();
       }
+
+      if (ttsSessionRef.current !== sessionId) return;
 
       const binary = window.atob(audioBase64);
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i++) {
         bytes[i] = binary.charCodeAt(i);
       }
-      const int16Data = new Int16Array(bytes.buffer);
+      const hasRiffHeader =
+        bytes.length > 44 &&
+        bytes[0] === 0x52 &&
+        bytes[1] === 0x49 &&
+        bytes[2] === 0x46 &&
+        bytes[3] === 0x46;
+      const pcmOffset = hasRiffHeader ? 44 : 0;
+      const evenByteLength = (bytes.length - pcmOffset) & ~1;
+      const int16Data = new Int16Array(bytes.buffer, pcmOffset, evenByteLength / 2);
 
       const buffer = ctx.createBuffer(1, int16Data.length, 24000);
       const channelData = buffer.getChannelData(0);
@@ -412,73 +698,85 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
       source.connect(ctx.destination);
 
       source.onended = () => {
-        if (currentSourceRef.current === source) {
+        if (currentSourceRef.current === source && ttsSessionRef.current === sessionId) {
           currentSourceRef.current = null;
-          // Trigger next paragraph
-          playParagraph(index + 1, true);
+          playParagraph(index + 1, true, sessionId);
         }
       };
 
       currentSourceRef.current = source;
       source.start(0);
 
-      // Warm up prefetch for next index
       prefetchParagraph(index + 1);
-
     } catch (err: any) {
+      if (ttsSessionRef.current !== sessionId) return;
       console.error("Audio playback error:", err);
       setAudioLoading(false);
-      setToastMessage({ type: 'error', text: "加载本段音频失败，已自动跳过该段。" });
-      setTimeout(() => setToastMessage(null), 3000);
-      // Advance on error
-      playParagraph(index + 1, true);
+      setIsPlaying(false);
+      showTtsToast(
+        'error',
+        err?.message || '云端 AI 朗读加载失败，请检查网络状态或切换为系统本地朗读。',
+        4500
+      );
     }
+  };
+
+  const playParagraph = async (index: number, startPlayingState: boolean = true, existingSessionId?: number) => {
+    const sessionId = existingSessionId ?? ttsSessionRef.current;
+
+    if (index < 0 || index >= ttsParagraphs.length) {
+      stopActiveSpeechAndAudio();
+      setAudioLoading(false);
+      setIsPlaying(false);
+      setCurrentParagraphIndex(0);
+      showTtsToast('success', '🎉 全文已朗读完毕！', 3000);
+      return;
+    }
+
+    setCurrentParagraphIndex(index);
+    if (!startPlayingState) return;
+
+    if (isWebSpeechModeRef.current) {
+      setAudioLoading(false);
+      speakLocalParagraph(index, ttsParagraphs[index], sessionId, () => {
+        playParagraph(index + 1, true, sessionId);
+      });
+      return;
+    }
+
+    await playCloudParagraph(index, sessionId);
   };
 
   const handleStartTts = () => {
+    if (ttsParagraphs.length === 0) {
+      showTtsToast('error', '当前文章暂无可朗读的正文段落。', 3000);
+      return;
+    }
+    stopActiveSpeechAndAudio();
+    const sessionId = ttsSessionRef.current;
     setIsTtsActive(true);
     setIsPlaying(true);
-    playParagraph(currentParagraphIndex, true);
+    playParagraph(currentParagraphIndex, true, sessionId);
   };
 
   const handlePauseTts = () => {
+    stopActiveSpeechAndAudio();
+    setAudioLoading(false);
     setIsPlaying(false);
-    if (isWebSpeechMode) {
-      if ('speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
-      currentUtteranceRef.current = null;
-    } else {
-      if (currentSourceRef.current) {
-        try {
-          currentSourceRef.current.stop();
-        } catch (e) {}
-        currentSourceRef.current = null;
-      }
-    }
   };
 
   const handleResumeTts = () => {
+    stopActiveSpeechAndAudio();
+    const sessionId = ttsSessionRef.current;
     setIsPlaying(true);
-    playParagraph(currentParagraphIndex, true);
+    playParagraph(currentParagraphIndex, true, sessionId);
   };
 
   const handleStopTts = () => {
+    stopActiveSpeechAndAudio();
+    setAudioLoading(false);
     setIsPlaying(false);
     setIsTtsActive(false);
-    if (isWebSpeechMode) {
-      if ('speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
-      currentUtteranceRef.current = null;
-    } else {
-      if (currentSourceRef.current) {
-        try {
-          currentSourceRef.current.stop();
-        } catch (e) {}
-        currentSourceRef.current = null;
-      }
-    }
     setCurrentParagraphIndex(0);
     prefetchedAudioRef.current = {};
   };
@@ -487,7 +785,8 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     const nextIdx = Math.max(0, currentParagraphIndex - 1);
     setCurrentParagraphIndex(nextIdx);
     if (isPlaying) {
-      playParagraph(nextIdx, true);
+      stopActiveSpeechAndAudio();
+      playParagraph(nextIdx, true, ttsSessionRef.current);
     }
   };
 
@@ -495,7 +794,8 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     const nextIdx = Math.min(ttsParagraphs.length - 1, currentParagraphIndex + 1);
     setCurrentParagraphIndex(nextIdx);
     if (isPlaying) {
-      playParagraph(nextIdx, true);
+      stopActiveSpeechAndAudio();
+      playParagraph(nextIdx, true, ttsSessionRef.current);
     }
   };
   const [liking, setLiking] = useState(false);
@@ -1774,7 +2074,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
   const nextChapter = currentChapterIndex >= 0 && currentChapterIndex < seriesChapters.length - 1 ? seriesChapters[currentChapterIndex + 1] : null;
 
   return (
-    <div className="max-w-3xl mx-auto px-4 py-8">
+    <div className="max-w-3xl lg:max-w-4xl mx-auto px-3 sm:px-6 py-5 sm:py-8">
       {/* Visual Reading Progress Bar */}
       <div className="fixed top-0 left-0 w-full h-[3px] bg-gray-100/30 z-[99] pointer-events-none">
         <div 
@@ -1969,7 +2269,12 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
       ) : null}
 
       {/* Main post container */}
-      <article className="bg-white rounded-3xl border border-gray-100 shadow-sm p-6 sm:p-10 space-y-6">
+      <motion.article
+        initial={{ opacity: 0, y: 12 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
+        className="bg-white rounded-2xl sm:rounded-3xl border border-gray-100 shadow-sm p-4 sm:p-8 lg:p-10 space-y-6"
+      >
         <div ref={articleRef} className="space-y-6">
         {!isOnline && (
           <div className="flex items-start gap-2.5 p-3.5 bg-amber-50/75 rounded-2xl border border-amber-100 text-amber-800 text-xs font-semibold leading-relaxed mb-4">
@@ -1979,7 +2284,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
         )}
         <div className="space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
-            <h1 className="font-display font-bold text-gray-950 text-2xl sm:text-3.5xl tracking-tight leading-snug flex-grow flex items-center gap-2 flex-wrap">
+            <h1 className="font-display font-bold text-gray-950 text-xl sm:text-3xl tracking-tight leading-snug flex-grow flex items-center gap-2 flex-wrap">
               {post.isR18 && (
                 <span className="shrink-0 bg-rose-100 text-rose-700 text-xs font-extrabold px-2.5 py-0.5 rounded-lg border border-rose-250 font-mono tracking-wide uppercase">
                   R18 限制级
@@ -2150,7 +2455,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
               )}
             </div>
             {post.images.length > 1 && (
-              <div className="grid grid-cols-4 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 {post.images.slice(1).map((img, idx) => (
                   <div key={idx} className={`aspect-square sm:aspect-video rounded-xl overflow-hidden border border-gray-150/60 bg-gray-50 flex items-center justify-center p-0.5 hover:border-indigo-200 transition-colors cursor-zoom-in relative transition-all duration-500 ${
                     ((post.isR18 && !isR18Expanded) || !user) ? 'filter blur-2xl saturate-0 select-none pointer-events-none' : ''
@@ -2322,7 +2627,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
           </div>
         )}
       </div>
-    </article>
+    </motion.article>
           {/* Reader Interactive Hub */}
         {!isFocusMode && (
           <div className="mt-10 bg-white border border-gray-200/70 rounded-3xl p-5 sm:p-6 shadow-sm text-left" id="reader-interaction-hub">
@@ -2374,7 +2679,13 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
             </div>
 
             {/* Active Tab Content Area */}
-            <div className="space-y-6">
+            <motion.div
+              key={activeTab}
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+              className="space-y-6"
+            >
               {activeTab === 'recommendations' && (
                 <div className="space-y-6 animate-in fade-in duration-300">
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
@@ -2881,7 +3192,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
                   )}
                 </div>
               )}
-            </div>
+            </motion.div>
           </div>
         )}
 
@@ -3235,8 +3546,15 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
       )}
 
       {/* Floating Smart TTS Player Control Bar */}
+      <AnimatePresence>
       {isTtsActive && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 w-[94%] max-w-md bg-zinc-950/95 text-white backdrop-blur-md rounded-2xl shadow-2xl z-[90] border border-zinc-800/80 p-4 transition-all duration-300 flex flex-col gap-3 animate-fade-in font-sans">
+        <motion.div
+          initial={{ opacity: 0, y: 24, scale: 0.97 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={{ opacity: 0, y: 20, scale: 0.97 }}
+          transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+          className="fixed bottom-4 sm:bottom-6 left-1/2 -translate-x-1/2 w-[calc(100%-1.5rem)] max-w-md bg-zinc-950/95 text-white backdrop-blur-md rounded-2xl shadow-2xl z-[90] border border-zinc-800/80 p-3.5 sm:p-4 flex flex-col gap-3 font-sans pb-safe"
+        >
           <div className="flex items-center justify-between">
             {/* Left Status */}
             <div className="flex items-center gap-2">
@@ -3251,7 +3569,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
               </div>
               <div className="flex flex-col">
                 <span className="text-[11px] font-bold text-zinc-400 tracking-wide uppercase">
-                  {forceLocalSpeech ? "系统免费朗读" : "AI 智能朗读专栏"}
+                  {isWebSpeechMode ? "系统免费朗读" : "AI 智能朗读专栏"}
                 </span>
                 <span className="text-[10px] font-bold text-indigo-400">第 {currentParagraphIndex + 1} / {ttsParagraphs.length} 段</span>
               </div>
@@ -3338,13 +3656,28 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
               ttsParagraphs[currentParagraphIndex] || "（空白段落）"
             )}
           </div>
-        </div>
+        </motion.div>
       )}
+      </AnimatePresence>
 
       {/* Voice & Speech Options Settings Modal */}
+      <AnimatePresence>
       {showTtsSettings && (
-        <div className="fixed inset-0 z-[110] flex items-end sm:items-center justify-center p-4 bg-black/60 backdrop-blur-xs font-sans">
-          <div className="bg-white dark:bg-zinc-900 rounded-t-3xl sm:rounded-3xl p-6 sm:p-8 max-w-md w-full border border-gray-100 dark:border-zinc-800 shadow-2xl space-y-5 text-left animate-slide-up max-h-[85vh] overflow-y-auto">
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          className="fixed inset-0 z-[110] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/60 backdrop-blur-xs font-sans"
+          onClick={() => setShowTtsSettings(false)}
+        >
+          <motion.div
+            initial={{ opacity: 0, y: 32 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 24 }}
+            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white dark:bg-zinc-900 rounded-t-3xl sm:rounded-3xl p-5 sm:p-8 max-w-md w-full border border-gray-100 dark:border-zinc-800 shadow-2xl space-y-5 text-left max-h-[85dvh] overflow-y-auto pb-safe"
+          >
             <div className="flex items-center justify-between border-b border-gray-100 dark:border-zinc-800 pb-3">
               <div className="flex items-center gap-2">
                 <Settings className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
@@ -3415,7 +3748,9 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
                     className="w-full bg-white dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-xl px-3 py-2.5 text-xs font-bold text-gray-805 dark:text-zinc-200 focus:outline-none focus:ring-1 focus:ring-indigo-500 shadow-sm cursor-pointer"
                   >
                     {localVoices.length === 0 ? (
-                      <option value="">默认系统声线 (正在载入...)</option>
+                      <option value="">
+                        {voicesChecked ? '未检测到可用系统声线（可切换云端 AI 朗读）' : '默认系统声线 (正在载入...)'}
+                      </option>
                     ) : (
                       localVoices.map((v, idx) => (
                         <option key={`${v.voiceURI || 'voice'}-${v.name}-${idx}`} value={v.voiceURI}>
@@ -3560,9 +3895,10 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
             >
               应用配置并返回
             </button>
-          </div>
-        </div>
+          </motion.div>
+        </motion.div>
       )}
+      </AnimatePresence>
     </div>
   );
 }

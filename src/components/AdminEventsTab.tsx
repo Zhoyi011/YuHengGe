@@ -3,6 +3,7 @@ import { collection, query, onSnapshot, addDoc, doc, updateDoc, deleteDoc } from
 import { db } from '../firebase';
 import { CampaignEvent } from '../types';
 import { Plus, Trash2, Calendar, Award, Compass, Check, X, Megaphone, Trophy, Sparkles, Loader2 } from 'lucide-react';
+import ConfirmModal from './ConfirmModal';
 
 export default function AdminEventsTab() {
   const [events, setEvents] = useState<CampaignEvent[]>([]);
@@ -18,6 +19,8 @@ export default function AdminEventsTab() {
   const [endDate, setEndDate] = useState('');
   const [rewards, setRewards] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [pendingDeleteEventId, setPendingDeleteEventId] = useState<string | null>(null);
+  const [deletingEvent, setDeletingEvent] = useState(false);
 
   // Fetch events
   useEffect(() => {
@@ -95,15 +98,20 @@ export default function AdminEventsTab() {
   };
 
   // Delete event
-  const handleDeleteEvent = async (eventId: string) => {
-    const confirmDel = window.confirm("确定要下架并删除该活动吗？此操作无法撤销。");
-    if (!confirmDel) return;
+  const handleDeleteEvent = (eventId: string) => {
+    setPendingDeleteEventId(eventId);
+  };
 
+  const confirmDeleteEvent = async () => {
+    if (!pendingDeleteEventId) return;
+    setDeletingEvent(true);
     try {
-      await deleteDoc(doc(db, 'campaign_events', eventId));
-      alert("活动已成功下架删除。");
+      await deleteDoc(doc(db, 'campaign_events', pendingDeleteEventId));
+      setPendingDeleteEventId(null);
     } catch (err) {
       console.error("Failed to delete event:", err);
+    } finally {
+      setDeletingEvent(false);
     }
   };
 
@@ -347,6 +355,17 @@ export default function AdminEventsTab() {
           ))}
         </div>
       )}
+
+      <ConfirmModal
+        open={Boolean(pendingDeleteEventId)}
+        title="下架并删除活动"
+        description="确定要下架并永久删除该站内活动吗？此操作无法撤销。"
+        confirmText={deletingEvent ? '正在删除...' : '确认删除'}
+        variant="danger"
+        loading={deletingEvent}
+        onConfirm={confirmDeleteEvent}
+        onCancel={() => setPendingDeleteEventId(null)}
+      />
     </div>
   );
 }

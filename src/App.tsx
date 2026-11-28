@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { Capacitor } from '@capacitor/core';
+import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import { doc, onSnapshot, getDoc, setDoc, collection, query, where, orderBy, limit, updateDoc, writeBatch, deleteDoc, getDocs } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import { AppUser, Notification } from './types';
@@ -16,11 +18,14 @@ import Bookshelf from './components/Bookshelf';
 import Messages from './components/Messages';
 import AuthorProfile from './components/AuthorProfile';
 import CustomerService from './components/CustomerService';
-import DownloadAndroidModal from './components/DownloadAndroidModal';
 import BossKeyOverlay from './components/BossKeyOverlay';
-import { motion, AnimatePresence } from 'motion/react';
-import { BookOpen, User, Shield, Compass, LogOut, Settings as SettingsIcon, Loader2, Bell, BellRing, Heart, UserPlus, Check, Trash2, Bookmark, MessageSquare, ShieldAlert, Menu, X, PenTool, Headphones, Smartphone, Wifi, WifiOff } from 'lucide-react';
+import DownloadCenterButton from './components/DownloadCenterButton';
+import DownloadCenterModal from './components/DownloadCenterModal';
+import UpdatePromptModal from './components/UpdatePromptModal';
+import { motion, AnimatePresence, MotionConfig } from 'motion/react';
+import { BookOpen, User, Shield, Compass, LogOut, Settings as SettingsIcon, Loader2, Bell, BellRing, Heart, UserPlus, Check, Trash2, Bookmark, MessageSquare, ShieldAlert, Menu, X, PenTool, Headphones, RefreshCw } from 'lucide-react';
 import { safeLocalStorage, safeSessionStorage } from './utils/safeStorage';
+import { checkForAppUpdates, CURRENT_APP_VERSION, isUpdateVersionDismissed, UpdateCheckResult } from './utils/appUpdater';
 
 export default function App() {
   const [user, setUser] = useState<AppUser | null>(() => {
@@ -43,6 +48,59 @@ export default function App() {
   const [prevRoute, setPrevRoute] = useState<string>('home');
   const [isFocusMode, setIsFocusMode] = useState(false);
   const [isBossMode, setIsBossMode] = useState(false);
+  const [showDownloadModal, setShowDownloadModal] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updateFeedback, setUpdateFeedback] = useState<string | null>(null);
+  const swUpdateWaitingRef = React.useRef(false);
+
+  const runUpdateCheck = React.useCallback(async (manual = false) => {
+    setCheckingUpdates(true);
+    if (manual) setUpdateFeedback(null);
+    try {
+      const result = await checkForAppUpdates(swUpdateWaitingRef.current);
+      setUpdateInfo(result);
+      if (result.hasUpdate) {
+        if (manual || result.mandatory || !isUpdateVersionDismissed(result.latestVersion)) {
+          setShowUpdateModal(true);
+        }
+        if (manual) {
+          setUpdateFeedback(`发现新版本 v${result.latestVersion}`);
+        }
+      } else if (manual) {
+        setUpdateFeedback(`当前已是最新版本 v${result.currentVersion}`);
+      }
+    } catch {
+      if (manual) {
+        setUpdateFeedback('暂无法连接更新服务器，请稍后重试。');
+      }
+    } finally {
+      setCheckingUpdates(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const initialTimer = window.setTimeout(() => {
+      void runUpdateCheck(false);
+    }, 2200);
+
+    const periodicTimer = window.setInterval(() => {
+      void runUpdateCheck(false);
+    }, 30 * 60 * 1000);
+
+    const handleSwUpdate = () => {
+      swUpdateWaitingRef.current = true;
+      void runUpdateCheck(false);
+    };
+
+    window.addEventListener('yuhengge:sw-update', handleSwUpdate);
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(periodicTimer);
+      window.removeEventListener('yuhengge:sw-update', handleSwUpdate);
+    };
+  }, [runUpdateCheck]);
 
   // Global Boss Key (老板键/防窥模式) hotkey listener (Alt + Shift + P) or Esc to close
   useEffect(() => {
@@ -65,29 +123,6 @@ export default function App() {
 
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [showNotifications, setShowNotifications] = useState(false);
-  
-  const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
-  const [showDownloadModal, setShowDownloadModal] = useState(false);
-  const [isStandalone, setIsStandalone] = useState<boolean>(() => {
-    if (typeof window !== 'undefined') {
-      return window.matchMedia('(display-mode: standalone)').matches || 
-             (window.navigator as any).standalone === true;
-    }
-    return false;
-  });
-  const [isOnline, setIsOnline] = useState(() => typeof navigator !== 'undefined' ? navigator.onLine : true);
-
-  // Monitor network connection status for premium offline layout updates
-  useEffect(() => {
-    const handleOnline = () => setIsOnline(true);
-    const handleOffline = () => setIsOnline(false);
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-    return () => {
-      window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
-    };
-  }, []);
 
   // Sync user state changes to local storage for offline retrieval
   useEffect(() => {
@@ -97,58 +132,6 @@ export default function App() {
       safeLocalStorage.removeItem('secret_reading_offline_user');
     }
   }, [user]);
-
-  // Listen for changes in PWA standalone display mode
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    
-    const mediaQuery = window.matchMedia('(display-mode: standalone)');
-    const handleMediaChange = (e: MediaQueryListEvent) => {
-      const standalone = e.matches;
-      setIsStandalone(standalone);
-      if (standalone) {
-        setShowDownloadModal(false);
-      }
-    };
-    
-    // Modern browsers
-    if (mediaQuery.addEventListener) {
-      mediaQuery.addEventListener('change', handleMediaChange);
-    } else {
-      // Legacy support
-      mediaQuery.addListener(handleMediaChange);
-    }
-    
-    // Check initially on mount
-    const checkStandalone = () => {
-      const standalone = mediaQuery.matches || (window.navigator as any).standalone === true;
-      setIsStandalone(standalone);
-      if (standalone) {
-        setShowDownloadModal(false);
-      }
-    };
-    checkStandalone();
-    
-    return () => {
-      if (mediaQuery.removeEventListener) {
-        mediaQuery.removeEventListener('change', handleMediaChange);
-      } else {
-        mediaQuery.removeListener(handleMediaChange);
-      }
-    };
-  }, []);
-
-  // Catch Android PWA installation prompt for manual modal usage
-  useEffect(() => {
-    const handleBeforeInstallPrompt = (e: Event) => {
-      e.preventDefault();
-      setDeferredPrompt(e);
-    };
-    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-    return () => {
-      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-    };
-  }, []);
 
   useEffect(() => {
     if (route !== 'post-detail') {
@@ -194,7 +177,7 @@ export default function App() {
             if ('Notification' in window && window.Notification.permission === 'granted') {
               new window.Notification(data.title || '您有新的消息', {
                 body: data.body,
-                icon: data.senderAvatar || '/icon.png'
+                icon: data.senderAvatar || '/pwa-192x192.png'
               });
             }
           }
@@ -306,7 +289,7 @@ export default function App() {
           username: fbUser.displayName || `读者_${fbUser.uid.slice(0, 6)}`,
           birthday: '',
           avatar: fbUser.photoURL || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80',
-          role: emailVal === 'zhoyilee@gmail.com' ? 'owner' : 'reader',
+          role: ['zhoyilee@gmail.com', 'junyit.luee11@gmail.com', 'omnige.noreply@gmail.com'].includes(emailVal) ? 'owner' : 'reader',
           createdAt: new Date().toISOString(),
           onboarded: true,
         };
@@ -319,7 +302,7 @@ export default function App() {
         activeSnapshotUnsubscribe = onSnapshot(userRef, async (snapshot: any) => {
           if (snapshot.exists()) {
             const data = snapshot.data();
-            if (data.email === 'zhoyilee@gmail.com' && data.role !== 'owner') {
+            if (['zhoyilee@gmail.com', 'junyit.luee11@gmail.com', 'omnige.noreply@gmail.com'].includes(String(data.email || '').toLowerCase().trim()) && data.role !== 'owner') {
               console.log("[Self-Correction] Owner role mismatch detected, restoring owner role in database...");
               try {
                 await updateDoc(userRef, { role: 'owner' });
@@ -377,7 +360,7 @@ export default function App() {
             bootstrapTimerRef.current = setTimeout(async () => {
               try {
                 if (auth.currentUser) {
-                  const isBootstrapOwner = emailVal === 'zhoyilee@gmail.com';
+                  const isBootstrapOwner = ['zhoyilee@gmail.com', 'junyit.luee11@gmail.com', 'omnige.noreply@gmail.com'].includes(emailVal);
                   const initialRole = isBootstrapOwner ? 'owner' : 'reader';
                   const payload = {
                     firebaseUid: fbUser.uid,
@@ -606,8 +589,11 @@ export default function App() {
   const handleLogout = async () => {
     setAuthLoading(true);
     
-    // 1. Perform Firebase client signOut
+    // 1. Perform Firebase client signOut (and native Capacitor session signOut if applicable)
     try {
+      if (Capacitor.isNativePlatform()) {
+        await FirebaseAuthentication.signOut().catch(() => {});
+      }
       await signOut(auth);
     } catch (err) {
       console.error("Firebase sign out error:", err);
@@ -879,7 +865,16 @@ export default function App() {
       case 'profile':
         return <Profile user={user} onNavigate={setRoute} onSelectPost={handleSelectPost} onEditPost={handleEditPost} onSelectAuthor={handleSelectAuthor} />;
       case 'settings':
-        return <Settings user={user} onBack={() => setRoute('home')} />;
+        return (
+          <Settings
+            user={user}
+            onBack={() => setRoute('home')}
+            onCheckUpdates={() => runUpdateCheck(true)}
+            onOpenDownloads={() => setShowDownloadModal(true)}
+            checkingUpdates={checkingUpdates}
+            updateFeedback={updateFeedback}
+          />
+        );
       case 'bookshelf':
         return <Bookshelf user={user} onNavigate={setRoute} onSelectPost={handleSelectPost} />;
       case 'messages':
@@ -893,48 +888,38 @@ export default function App() {
   const needsOnboarding = user && user.onboarded !== true;
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#fafafa]">
+    <MotionConfig reducedMotion="user">
+    <div className="min-h-dvh flex flex-col bg-[#fafafa]">
       {/* Dynamic Header / Navigation Bar */}
       {!isAuthPage && user && !needsOnboarding && !isFocusMode && (
         <>
-          <header className="sticky top-0 z-40 bg-white/80 backdrop-blur-md border-b border-gray-100/80 shadow-xs" id="app-nav-bar">
-          <div className="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between">
+          <header className="sticky top-0 z-40 bg-white/85 backdrop-blur-md border-b border-gray-100/80 shadow-xs pt-safe" id="app-nav-bar">
+          <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-between gap-3">
             {/* Title / Logo */}
             <div
               onClick={() => setRoute('home')}
-              className="flex items-center gap-2 cursor-pointer group hover:opacity-90 transition-opacity"
+              className="flex items-center gap-2 cursor-pointer group hover:opacity-90 transition-opacity shrink-0"
             >
-              <div className="h-9 w-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold tracking-wider shadow-sm shadow-indigo-600/20 group-hover:scale-105 transition-transform">
+              <div className="h-8 w-8 sm:h-9 sm:w-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold tracking-wider shadow-sm shadow-indigo-600/20 group-hover:scale-105 transition-transform">
                 秘
               </div>
               <div className="flex flex-col">
                 <div className="flex items-center gap-1.5">
-                  <span className="block font-display font-extrabold text-sm text-gray-900 tracking-tight leading-none">
+                  <span className="block font-display font-extrabold text-sm text-gray-900 tracking-tight leading-none whitespace-nowrap">
                     私密阅读
                   </span>
-                  {isOnline ? (
-                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[8px] font-extrabold bg-emerald-50 text-emerald-600 border border-emerald-100/60 leading-none shadow-3xs" title="离线可用：所有页面和已读作品都已自动缓存">
-                      <Wifi className="h-2.5 w-2.5" />
-                      <span>已缓存</span>
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[8px] font-extrabold bg-amber-50 text-amber-600 border border-amber-150/50 leading-none shadow-3xs animate-pulse" title="您当前处于离线模式，仍可访问本地书架与已缓存作品">
-                      <WifiOff className="h-2.5 w-2.5" />
-                      <span>离线模式</span>
-                    </span>
-                  )}
                 </div>
-                <span className="block font-sans text-[10px] text-gray-400 font-bold mt-1 uppercase tracking-wider leading-none">
+                <span className="hidden sm:block font-sans text-[10px] text-gray-400 font-bold mt-1 uppercase tracking-wider leading-none whitespace-nowrap">
                   PREMIUM READING
                 </span>
               </div>
             </div>
 
-            {/* Menu options block */}
-            <nav className="flex items-center gap-1 sm:gap-2">
+            {/* Menu options block (Full inline nav at >= lg 1024px; compact drawer trigger below lg so tablets never wrap) */}
+            <nav className="flex items-center gap-1 sm:gap-1.5 lg:gap-2 shrink-0">
               <button
                 onClick={() => setRoute('home')}
-                className={`hidden md:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-all ${route === 'home' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-500 hover:text-gray-800 hover:bg-gray-50'}`}
+                className={`hidden lg:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-all cursor-pointer ${route === 'home' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-500 hover:text-gray-800 hover:bg-gray-50'}`}
               >
                 <Compass className="h-4 w-4" />
                 <span>专栏推荐</span>
@@ -942,7 +927,7 @@ export default function App() {
 
               <button
                 onClick={() => setRoute('bookshelf')}
-                className={`hidden md:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-all ${route === 'bookshelf' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-500 hover:text-gray-800 hover:bg-gray-50'}`}
+                className={`hidden lg:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-all cursor-pointer ${route === 'bookshelf' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-500 hover:text-gray-800 hover:bg-gray-50'}`}
               >
                 <Bookmark className="h-4 w-4" />
                 <span>我的书架</span>
@@ -953,7 +938,7 @@ export default function App() {
                   setActiveMessageUserId(null); // Clear any preselected recipient on direct click
                   setRoute('messages');
                 }}
-                className={`hidden md:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-all ${route === 'messages' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-500 hover:text-gray-800 hover:bg-gray-50'}`}
+                className={`hidden lg:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-all cursor-pointer ${route === 'messages' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-500 hover:text-gray-800 hover:bg-gray-50'}`}
               >
                 <MessageSquare className="h-4 w-4" />
                 <span>私人来信</span>
@@ -961,26 +946,16 @@ export default function App() {
 
               <button
                 onClick={() => setRoute('customer-service')}
-                className={`hidden md:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-all ${route === 'customer-service' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-500 hover:text-gray-800 hover:bg-gray-50'}`}
+                className={`hidden lg:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-all cursor-pointer ${route === 'customer-service' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-500 hover:text-gray-800 hover:bg-gray-50'}`}
               >
                 <Headphones className="h-4 w-4" />
                 <span>智能客服</span>
               </button>
 
-              {!isStandalone && (
-                <button
-                  onClick={() => setShowDownloadModal(true)}
-                  className="hidden md:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all bg-emerald-50 text-emerald-700 hover:bg-emerald-100/85 border border-emerald-200/50 cursor-pointer shadow-3xs"
-                >
-                  <Smartphone className="h-3.5 w-3.5 text-emerald-650 animate-pulse" />
-                  <span>下載 Android App 📱</span>
-                </button>
-              )}
-
               {user.role === 'owner' && (
                 <button
                   onClick={() => setRoute('admin')}
-                  className={`hidden md:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-all ${route === 'admin' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-500 hover:text-gray-800 hover:bg-gray-50'}`}
+                  className={`hidden lg:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-all cursor-pointer ${route === 'admin' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-500 hover:text-gray-800 hover:bg-gray-50'}`}
                 >
                   <Shield className="h-4 w-4" />
                   <span>管理后台</span>
@@ -989,11 +964,17 @@ export default function App() {
 
               <button
                 onClick={() => setRoute('profile')}
-                className={`hidden md:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-all ${route === 'profile' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-500 hover:text-gray-800 hover:bg-gray-50'}`}
+                className={`hidden lg:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-all cursor-pointer ${route === 'profile' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-500 hover:text-gray-800 hover:bg-gray-50'}`}
               >
                 <User className="h-4 w-4" />
                 <span>个人中心</span>
               </button>
+
+              <DownloadCenterButton
+                variant="nav"
+                onClick={() => setShowDownloadModal(true)}
+                className="hidden lg:inline-flex whitespace-nowrap shrink-0"
+              />
 
               {/* Notification Bell with Badge */}
               <div className="relative">
@@ -1005,7 +986,7 @@ export default function App() {
                     }
                   }}
                   title="通知中心"
-                  className={`p-2 rounded-xl transition-all relative ${showNotifications ? 'bg-indigo-50 text-indigo-600' : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'}`}
+                  className={`min-h-[40px] min-w-[40px] flex items-center justify-center p-2 rounded-xl transition-all relative cursor-pointer ${showNotifications ? 'bg-indigo-50 text-indigo-600' : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'}`}
                 >
                   {notifications.some(n => !n.read) ? (
                     <BellRing className="h-4.5 w-4.5 text-indigo-600 animate-pulse" />
@@ -1013,7 +994,7 @@ export default function App() {
                     <Bell className="h-4.5 w-4.5" />
                   )}
                   {notifications.filter(n => !n.read).length > 0 && (
-                    <span className="absolute -top-1 -right-1 bg-rose-600 text-white font-bold text-[9px] min-w-4 h-4 rounded-full flex items-center justify-center px-1 border border-white">
+                    <span className="absolute top-0.5 right-0.5 bg-rose-600 text-white font-bold text-[9px] min-w-4 h-4 rounded-full flex items-center justify-center px-1 border border-white">
                       {notifications.filter(n => !n.read).length}
                     </span>
                   )}
@@ -1027,11 +1008,11 @@ export default function App() {
                       <div className="fixed inset-0 z-40 cursor-default" onClick={() => setShowNotifications(false)} />
                       
                       <motion.div
-                        initial={{ opacity: 0, y: 10, scale: 0.95 }}
+                        initial={{ opacity: 0, y: 10, scale: 0.96 }}
                         animate={{ opacity: 1, y: 0, scale: 1 }}
-                        exit={{ opacity: 0, y: 10, scale: 0.95 }}
-                        transition={{ duration: 0.15 }}
-                        className="absolute -right-12 sm:right-0 mt-2 w-[85vw] sm:w-96 bg-white rounded-2xl border border-gray-150/70 shadow-xl z-50 overflow-hidden flex flex-col max-h-[480px]"
+                        exit={{ opacity: 0, y: 8, scale: 0.96 }}
+                        transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                        className="fixed sm:absolute right-3 sm:right-0 top-16 sm:top-auto sm:mt-2 w-[calc(100vw-1.5rem)] sm:w-96 max-w-sm bg-white rounded-2xl border border-gray-150/70 shadow-xl z-50 overflow-hidden flex flex-col max-h-[75dvh] sm:max-h-[480px]"
                       >
                         {/* Header */}
                         <div className="p-4 border-b border-gray-100 flex items-center justify-between bg-zinc-50/50">
@@ -1155,35 +1136,35 @@ export default function App() {
               <button
                 onClick={() => setRoute('settings')}
                 title="个人资料设置"
-                className={`hidden md:inline-flex p-2 rounded-xl transition-all ${route === 'settings' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'}`}
+                className={`hidden lg:inline-flex p-2 rounded-xl transition-all cursor-pointer ${route === 'settings' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'}`}
               >
                 <SettingsIcon className="h-4.5 w-4.5" />
               </button>
 
-              <div className="hidden md:block h-4 w-px bg-gray-200 mx-1 sm:mx-2"></div>
+              <div className="hidden lg:block h-4 w-px bg-gray-200 mx-1 sm:mx-2"></div>
 
               <button
                 onClick={() => setShowLogoutDialog(true)}
                 title="登出当前账户"
-                className="hidden md:inline-flex p-2 rounded-xl text-gray-400 hover:text-rose-600 hover:bg-rose-50 transition-all cursor-pointer"
+                className="hidden lg:inline-flex p-2 rounded-xl text-gray-400 hover:text-rose-600 hover:bg-rose-50 transition-all cursor-pointer"
                 id="logout-button-nav"
               >
                 <LogOut className="h-4.5 w-4.5" />
               </button>
 
-              {/* Hamburger Menu Trigger for Mobile */}
+              {/* Hamburger Menu Trigger for Mobile & Tablet */}
               <button
                 onClick={() => setIsMobileMenuOpen(true)}
                 title="打开菜单"
-                className="inline-flex md:hidden p-2 rounded-xl text-gray-400 hover:text-gray-600 hover:bg-gray-50 transition-all cursor-pointer"
+                className="inline-flex lg:hidden min-h-[40px] min-w-[40px] items-center justify-center p-2 rounded-xl text-gray-500 hover:text-gray-700 hover:bg-gray-50 transition-all cursor-pointer"
               >
-                <Menu className="h-4.5 w-4.5" />
+                <Menu className="h-5 w-5" />
               </button>
             </nav>
           </div>
         </header>
 
-        {/* Mobile Slide-Out Navigation Drawer */}
+        {/* Mobile & Tablet Slide-Out Navigation Drawer */}
         <AnimatePresence>
           {isMobileMenuOpen && (
             <>
@@ -1192,8 +1173,9 @@ export default function App() {
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
+                transition={{ duration: 0.18 }}
                 onClick={() => setIsMobileMenuOpen(false)}
-                className="fixed inset-0 z-40 bg-black/50 backdrop-blur-xs md:hidden"
+                className="fixed inset-0 z-40 bg-black/50 backdrop-blur-xs lg:hidden"
               />
 
               {/* Drawer panel */}
@@ -1201,8 +1183,8 @@ export default function App() {
                 initial={{ x: '100%' }}
                 animate={{ x: 0 }}
                 exit={{ x: '100%' }}
-                transition={{ type: 'spring', damping: 25, stiffness: 220 }}
-                className="fixed top-0 right-0 bottom-0 z-50 w-72 max-w-[85vw] bg-white shadow-2xl md:hidden border-l border-gray-100 flex flex-col text-left"
+                transition={{ type: 'spring', damping: 28, stiffness: 260 }}
+                className="fixed top-0 right-0 bottom-0 z-50 w-72 sm:w-80 max-w-[85vw] bg-white shadow-2xl lg:hidden border-l border-gray-100 flex flex-col text-left pt-safe pb-safe"
               >
                 {/* Header inside drawer */}
                 <div className="p-4 border-b border-gray-100 flex items-center justify-between bg-zinc-50/50">
@@ -1214,17 +1196,6 @@ export default function App() {
                       <span className="font-display font-extrabold text-sm text-gray-900 leading-none">
                         功能导航
                       </span>
-                      {isOnline ? (
-                        <span className="inline-flex items-center gap-0.5 mt-1 text-[8px] font-black text-emerald-600">
-                          <Wifi className="h-2.5 w-2.5" />
-                          <span>已缓存离线可用</span>
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-0.5 mt-1 text-[8px] font-black text-amber-600 animate-pulse">
-                          <WifiOff className="h-2.5 w-2.5" />
-                          <span>离线阅读模式</span>
-                        </span>
-                      )}
                     </div>
                   </div>
                   <button
@@ -1272,16 +1243,6 @@ export default function App() {
                     <span>智能客服</span>
                   </button>
 
-                  {!isStandalone && (
-                    <button
-                      onClick={() => { setShowDownloadModal(true); setIsMobileMenuOpen(false); }}
-                      className="w-full flex items-center gap-3 px-4 py-3 rounded-xl text-xs font-bold transition-all bg-emerald-50 text-emerald-700 hover:bg-emerald-100/80 cursor-pointer border border-emerald-100"
-                    >
-                      <Smartphone className="h-4.5 w-4.5 text-emerald-650 animate-pulse" />
-                      <span>下載 Android App 📱</span>
-                    </button>
-                  )}
-
                   {user.role === 'owner' && (
                     <button
                       onClick={() => { setRoute('admin'); }}
@@ -1309,6 +1270,14 @@ export default function App() {
                       <span>申请成为作者 🖋️</span>
                     </button>
                   )}
+
+                  <DownloadCenterButton
+                    variant="drawer"
+                    onClick={() => {
+                      setIsMobileMenuOpen(false);
+                      setShowDownloadModal(true);
+                    }}
+                  />
 
                   <div className="h-px bg-gray-100 my-3"></div>
 
@@ -1350,15 +1319,16 @@ export default function App() {
         </>
       )}
 
-      {/* Primary body view wrapper with standard animations */}
-      <main className="flex-grow">
+      {/* Primary body view wrapper with smooth compositor route transitions */}
+      <main className="flex-grow w-full">
         <AnimatePresence mode="wait">
           <motion.div
             key={route + (selectedPostId || '') + (editingPostId || '')}
-            initial={{ opacity: 0, y: 10 }}
+            initial={{ opacity: 0, y: 12 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -10 }}
-            transition={{ duration: 0.18, ease: "easeInOut" }}
+            exit={{ opacity: 0, y: -8 }}
+            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+            className="w-full"
           >
             {renderContent()}
           </motion.div>
@@ -1367,12 +1337,23 @@ export default function App() {
 
       {/* Simple footer indicator */}
       {!isAuthPage && !isFocusMode && (
-        <footer className="py-6 text-center text-[10px] text-gray-400 border-t border-gray-100/60 bg-white">
-          <div className="max-w-6xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2.5">
-            <span className="font-medium">© 2026 私密阅读专栏. 阮梅230 刻晴95.</span>
-            <div className="flex items-center gap-3 font-semibold text-gray-500">
-              <span className="bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded font-mono">Firebase Online</span>
-              <button onClick={() => setRoute('settings')} className="hover:text-indigo-600 hover:underline">
+        <footer className="py-5 sm:py-6 text-center text-[10px] text-gray-400 border-t border-gray-100/60 bg-white pb-safe">
+          <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-2.5">
+            <span className="font-medium">© 2026 欲衡阁 · 私密阅读专栏. 阮梅230 刻晴95.</span>
+            <div className="flex flex-wrap items-center justify-center gap-3 font-semibold text-gray-500">
+              <span className="bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded font-mono">
+                v{CURRENT_APP_VERSION}
+              </span>
+              <button
+                type="button"
+                onClick={() => void runUpdateCheck(true)}
+                disabled={checkingUpdates}
+                className="inline-flex items-center gap-1 hover:text-indigo-600 hover:underline cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${checkingUpdates ? 'animate-spin' : ''}`} />
+                <span>{checkingUpdates ? '检查中...' : '检查更新'}</span>
+              </button>
+              <button onClick={() => setRoute('settings')} className="hover:text-indigo-600 hover:underline cursor-pointer">
                 个人资料设置
               </button>
             </div>
@@ -1425,17 +1406,25 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      <DownloadAndroidModal
-        isOpen={showDownloadModal}
-        onClose={() => setShowDownloadModal(false)}
-        deferredPrompt={deferredPrompt}
-      />
-
       {/* Global Boss Key Overlay (一键防窥模式) */}
       <BossKeyOverlay
         isOpen={isBossMode}
         onClose={() => setIsBossMode(false)}
       />
+
+      {/* Unified Multi-Platform Download Center */}
+      <DownloadCenterModal
+        isOpen={showDownloadModal}
+        onClose={() => setShowDownloadModal(false)}
+      />
+
+      {/* Cross-Platform Update Prompt */}
+      <UpdatePromptModal
+        updateInfo={updateInfo}
+        isOpen={showUpdateModal}
+        onClose={() => setShowUpdateModal(false)}
+      />
     </div>
+    </MotionConfig>
   );
 }

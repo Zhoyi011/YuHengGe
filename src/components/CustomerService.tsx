@@ -3,6 +3,8 @@ import { db } from '../firebase';
 import { collection, query, where, getDocs, addDoc } from 'firebase/firestore';
 import { AppUser } from '../types';
 import { MessageSquare, Send, Loader2, ArrowLeft, Bot, HelpCircle, User, Headphones, Check, ShieldAlert } from 'lucide-react';
+import { motion, AnimatePresence } from 'motion/react';
+import { postApiJson } from '../utils/apiClient';
 
 interface CustomerServiceProps {
   user: AppUser | null;
@@ -65,8 +67,20 @@ export default function CustomerService({ user, onNavigate, onStartChat }: Custo
   const [ownerInfo, setOwnerInfo] = useState<{ uid: string; username: string; avatar: string } | null>(null);
   const [toast, setToast] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
   const [helpCategory, setHelpCategory] = useState<'all' | 'features' | 'creator'>('all');
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
 
   // Auto scroll to bottom of chat
   useEffect(() => {
@@ -132,6 +146,21 @@ export default function CustomerService({ user, onNavigate, onStartChat }: Custo
 
     setMessages(prev => [...prev, userMsg]);
     setInputText('');
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setMessages(prev => [
+        ...prev,
+        {
+          id: `offline-${Date.now()}`,
+          role: 'assistant',
+          content: '当前处于离线状态，AI 在线客服对话功能暂时不可用。您仍可点击「自助操作与使用指南」里的常见问题卡片查看离线说明；恢复网络连接后即可正常提问或转人工。',
+          timestamp: new Date()
+        }
+      ]);
+      triggerToast('info', '当前处于离线状态，AI 在线问答需要联网后使用。');
+      return;
+    }
+
     setIsTyping(true);
 
     try {
@@ -141,20 +170,15 @@ export default function CustomerService({ user, onNavigate, onStartChat }: Custo
         content: m.content
       }));
 
-      const res = await fetch('/api/customer-service/chat', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ messages: history })
-      });
-
-      if (!res.ok) {
-        throw new Error('API request failed');
-      }
-
-      const data = await res.json();
-      const botText = data.text;
+      const data = await postApiJson<{ text?: string }>(
+        '/api/customer-service/chat',
+        { messages: history },
+        { fallbackError: '智能客服暂时无法回应，请稍后重试。' }
+      );
+      const botText =
+        typeof data.text === 'string' && data.text.trim()
+          ? data.text
+          : '客服助手暂时无法回应，请重试或前往私信联系创办者。';
 
       setIsTyping(false);
 
@@ -189,6 +213,10 @@ export default function CustomerService({ user, onNavigate, onStartChat }: Custo
   // Automated PM transfer to the founder
   const executeHumanTransfer = async (lastUserQ: string, lastBotA: string) => {
     if (!user || !ownerInfo) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      triggerToast('error', '当前处于离线状态，发送私信工单需要联网后操作。');
+      return;
+    }
     setTransferredToHuman(true);
 
     try {
@@ -268,36 +296,46 @@ export default function CustomerService({ user, onNavigate, onStartChat }: Custo
   };
 
   return (
-    <div className="max-w-4xl mx-auto px-4 py-8 flex flex-col h-[calc(100vh-140px)]" id="customer-service-container">
+    <div className="max-w-5xl mx-auto px-3 sm:px-6 py-4 sm:py-6 flex flex-col min-h-[480px] h-[calc(100dvh-132px)] sm:h-[calc(100dvh-150px)]" id="customer-service-container">
       {/* Toast Alert */}
+      <AnimatePresence>
       {toast && (
-        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-4 py-3 bg-zinc-900 text-white rounded-2xl shadow-xl text-xs font-bold animate-fade-in border border-white/10">
-          {toast.type === 'success' ? <Check className="h-4.5 w-4.5 text-emerald-400" /> : <ShieldAlert className="h-4.5 w-4.5 text-rose-400" />}
+        <motion.div
+          initial={{ opacity: 0, y: -10, scale: 0.96 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={{ opacity: 0, y: -8, scale: 0.96 }}
+          className="fixed top-20 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-4 py-3 bg-zinc-900 text-white rounded-2xl shadow-xl text-xs font-bold border border-white/10 max-w-[calc(100vw-2rem)]"
+        >
+          {toast.type === 'success' ? <Check className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> : <ShieldAlert className="h-4.5 w-4.5 text-rose-400 shrink-0" />}
           <span>{toast.text}</span>
-        </div>
+        </motion.div>
       )}
+      </AnimatePresence>
 
       {/* Header Block */}
-      <div className="bg-white p-5 rounded-t-3xl border-t border-x border-gray-150/60 shadow-xs flex items-center justify-between">
-        <div className="flex items-center gap-3">
+      <div className="bg-white p-3.5 sm:p-5 rounded-t-2xl sm:rounded-t-3xl border-t border-x border-gray-150/60 shadow-xs flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
           <button
             onClick={() => onNavigate('home')}
-            className="p-2 text-gray-500 hover:text-gray-800 hover:bg-gray-50 rounded-xl transition-all cursor-pointer"
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center p-2 text-gray-500 hover:text-gray-800 hover:bg-gray-50 rounded-xl transition-all cursor-pointer shrink-0"
             title="返回首页"
           >
             <ArrowLeft className="h-4 w-4" />
           </button>
-          <div className="flex items-center gap-2">
-            <div className="h-10 w-10 rounded-2xl bg-indigo-600 text-white flex items-center justify-center font-bold tracking-wider shadow-sm shadow-indigo-600/20">
-              <Headphones className="h-5 w-5" />
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="h-9 w-9 sm:h-10 sm:w-10 rounded-xl sm:rounded-2xl bg-indigo-600 text-white flex items-center justify-center font-bold tracking-wider shadow-sm shadow-indigo-600/20 shrink-0">
+              <Headphones className="h-4.5 w-4.5 sm:h-5 sm:w-5" />
             </div>
-            <div className="text-left">
-              <h1 className="font-display font-extrabold text-sm text-gray-900 tracking-tight leading-none">
+            <div className="text-left min-w-0">
+              <h1 className="font-display font-extrabold text-sm text-gray-900 tracking-tight leading-none truncate">
                 智能客服中心
               </h1>
-              <span className="inline-flex items-center gap-1 text-[10px] text-emerald-600 font-bold mt-1.5 uppercase tracking-wider">
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-ping"></span>
-                AI 助理在线中
+              <span
+                className={`inline-flex items-center gap-1 text-[10px] font-bold mt-1.5 tracking-wider ${
+                  isOnline ? 'text-emerald-600' : 'text-amber-600'
+                }`}
+              >
+                {isOnline ? 'AI 助理在线中' : '当前离线 · 仅可使用自助指南'}
               </span>
             </div>
           </div>
@@ -305,7 +343,7 @@ export default function CustomerService({ user, onNavigate, onStartChat }: Custo
 
         <button
           onClick={handleGoToPM}
-          className="px-3.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-xl text-[11px] font-bold transition-all flex items-center gap-1.5 cursor-pointer"
+          className="px-3.5 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-xl text-[11px] font-bold transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
         >
           <MessageSquare className="h-3.5 w-3.5" />
           <span>直接联系创办者</span>
@@ -423,14 +461,20 @@ export default function CustomerService({ user, onNavigate, onStartChat }: Custo
             {messages.map((msg) => {
               const isBot = msg.role === 'assistant';
               return (
-                <div key={msg.id} className={`flex items-start gap-2.5 ${isBot ? 'justify-start text-left' : 'justify-end text-right'}`}>
+                <motion.div
+                  key={msg.id}
+                  initial={{ opacity: 0, y: 8, scale: 0.98 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  transition={{ duration: 0.16 }}
+                  className={`flex items-start gap-2.5 ${isBot ? 'justify-start text-left' : 'justify-end text-right'}`}
+                >
                   {isBot && (
                     <div className="h-8 w-8 rounded-lg bg-indigo-50 border border-indigo-100 text-indigo-600 flex items-center justify-center shrink-0">
                       <Bot className="h-4.5 w-4.5" />
                     </div>
                   )}
 
-                  <div className={`max-w-[75%] space-y-1`}>
+                  <div className="max-w-[85%] sm:max-w-[75%] space-y-1">
                     <div className={`p-3.5 rounded-2xl text-xs font-medium leading-relaxed break-words text-left ${
                       isBot 
                         ? 'bg-white border border-gray-100 text-gray-800 rounded-tl-none' 
@@ -450,7 +494,7 @@ export default function CustomerService({ user, onNavigate, onStartChat }: Custo
                       className="h-8 w-8 rounded-full object-cover shrink-0 border border-gray-150"
                     />
                   )}
-                </div>
+                </motion.div>
               );
             })}
 

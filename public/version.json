@@ -1,0 +1,52 @@
+{
+  "appName": "欲衡阁",
+  "packageName": "yuhengge-reading",
+  "version": "1.0.0",
+  "versionCode": 10000,
+  "releaseTag": "v1.0.0",
+  "buildTime": "2026-11-28T11:43:13.663Z",
+  "mandatory": false,
+  "releaseNotes": "全平台稳定性优化与版本自动更新机制升级，提升离线缓存可靠性与跨端阅读体验。",
+  "repo": "Zhoyi011/YuHengGe",
+  "releasePageUrl": "https://github.com/Zhoyi011/YuHengGe/releases/tag/v1.0.0",
+  "latestReleaseUrl": "https://github.com/Zhoyi011/YuHengGe/releases/latest",
+  "platforms": {
+    "android": {
+      "label": "Android 客户端 (.apk)",
+      "filename": "YuHengGe-1.0.0-android-release.apk",
+      "downloadUrl": "https://github.com/Zhoyi011/YuHengGe/releases/download/v1.0.0/YuHengGe-1.0.0-android-release.apk",
+      "fallbackUrl": "https://github.com/Zhoyi011/YuHengGe/releases/latest/download/YuHengGe-1.0.0-android-release.apk",
+      "debugFilename": "YuHengGe-1.0.0-android-debug.apk",
+      "debugDownloadUrl": "https://github.com/Zhoyi011/YuHengGe/releases/download/v1.0.0/YuHengGe-1.0.0-android-debug.apk",
+      "sizeBytes": 0
+    },
+    "windows": {
+      "label": "Windows 桌面版安装包 (.exe)",
+      "filename": "YuHengGe-1.0.0-win-x64-setup.exe",
+      "downloadUrl": "https://github.com/Zhoyi011/YuHengGe/releases/download/v1.0.0/YuHengGe-1.0.0-win-x64-setup.exe",
+      "fallbackUrl": "https://github.com/Zhoyi011/YuHengGe/releases/latest/download/YuHengGe-1.0.0-win-x64-setup.exe",
+      "portableFilename": "YuHengGe-1.0.0-win-x64-portable.exe",
+      "portableDownloadUrl": "https://github.com/Zhoyi011/YuHengGe/releases/download/v1.0.0/YuHengGe-1.0.0-win-x64-portable.exe",
+      "sizeBytes": 0
+    },
+    "linuxAppImage": {
+      "label": "Linux 便携镜像 (.AppImage)",
+      "filename": "YuHengGe-1.0.0-linux-x86_64.AppImage",
+      "downloadUrl": "https://github.com/Zhoyi011/YuHengGe/releases/download/v1.0.0/YuHengGe-1.0.0-linux-x86_64.AppImage",
+      "fallbackUrl": "https://github.com/Zhoyi011/YuHengGe/releases/latest/download/YuHengGe-1.0.0-linux-x86_64.AppImage",
+      "sizeBytes": 0
+    },
+    "linuxDeb": {
+      "label": "Linux Debian/Ubuntu 安装包 (.deb)",
+      "filename": "YuHengGe-1.0.0-linux-amd64.deb",
+      "downloadUrl": "https://github.com/Zhoyi011/YuHengGe/releases/download/v1.0.0/YuHengGe-1.0.0-linux-amd64.deb",
+      "fallbackUrl": "https://github.com/Zhoyi011/YuHengGe/releases/latest/download/YuHengGe-1.0.0-linux-amd64.deb",
+      "sizeBytes": 0
+    },
+    "pwa": {
+      "label": "PWA 渐进式网页应用",
+      "webUrl": "/",
+      "supportsOffline": true
+    }
+  }
+}

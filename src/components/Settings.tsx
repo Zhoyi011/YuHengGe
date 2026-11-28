@@ -4,14 +4,30 @@ import { db, handleFirestoreError, OperationType } from '../firebase';
 import { AppUser } from '../types';
 import ImageUploader from './ImageUploader';
 import { mongoClient, MongoUserDoc } from '../lib/mongoClient';
-import { Save, User, Calendar, ShieldCheck, Check, ArrowLeft, Loader2, Database, Code, CheckCircle2 } from 'lucide-react';
+import { Save, User, Calendar, ShieldCheck, Check, ArrowLeft, Loader2, RefreshCw, Sparkles, Crop } from 'lucide-react';
+import { CURRENT_APP_VERSION } from '../utils/appUpdater';
+import { detectPlatformEnvironment } from '../utils/platform';
+import DownloadCenterButton from './DownloadCenterButton';
+import { motion, AnimatePresence } from 'motion/react';
+import ImageCropper from './ImageCropper';
 
 interface SettingsProps {
   user: AppUser | null;
   onBack: () => void;
+  onCheckUpdates?: () => Promise<void> | void;
+  onOpenDownloads?: () => void;
+  checkingUpdates?: boolean;
+  updateFeedback?: string | null;
 }
 
-export default function Settings({ user, onBack }: SettingsProps) {
+export default function Settings({
+  user,
+  onBack,
+  onCheckUpdates,
+  onOpenDownloads,
+  checkingUpdates = false,
+  updateFeedback = null,
+}: SettingsProps) {
   const [username, setUsername] = useState('');
   const [avatar, setAvatar] = useState('');
   const [filterR18, setFilterR18] = useState(true);
@@ -21,6 +37,8 @@ export default function Settings({ user, onBack }: SettingsProps) {
   const [error, setError] = useState<string | null>(null);
   const [mongoDoc, setMongoDoc] = useState<MongoUserDoc | null>(null);
   const [resetSuccess, setResetSuccess] = useState(false);
+  const [croppingAvatarUrl, setCroppingAvatarUrl] = useState<string | null>(null);
+  const platformEnv = detectPlatformEnvironment();
 
   // Pre-fill fields with user data and fetch MongoDB state
   useEffect(() => {
@@ -109,8 +127,13 @@ export default function Settings({ user, onBack }: SettingsProps) {
   }
 
   return (
-    <div className="max-w-xl mx-auto px-4 py-8 space-y-6">
-      <div className="bg-white rounded-3xl border border-gray-100 p-6 sm:p-8 shadow-sm space-y-6">
+    <motion.div
+      initial={{ opacity: 0, y: 12 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
+      className="max-w-xl mx-auto px-3 sm:px-6 py-5 sm:py-8 space-y-6"
+    >
+      <div className="bg-white rounded-2xl sm:rounded-3xl border border-gray-100 p-4 sm:p-8 shadow-sm space-y-6">
         {/* Header Block */}
         <div className="flex items-center gap-3 border-b border-gray-100 pb-4">
           <button
@@ -148,9 +171,19 @@ export default function Settings({ user, onBack }: SettingsProps) {
                 PRO
               </span>
             </div>
-            <div className="text-center sm:text-left space-y-1">
+            <div className="text-center sm:text-left space-y-1.5 flex-1">
               <h4 className="text-xs font-bold text-gray-700">头像预览与上传</h4>
-              <p className="text-[10px] text-gray-400">支持拖拽图片在下方上传，自适应格式并自动配置档案</p>
+              <p className="text-[10px] text-gray-400">支持拖拽、上传 PNG/JPG/WebP/GIF 等多种格式，并在本地自由裁切圆形头像</p>
+              {avatar && (
+                <button
+                  type="button"
+                  onClick={() => setCroppingAvatarUrl(avatar)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-gray-200 bg-white hover:border-indigo-300 hover:text-indigo-600 text-[11px] font-semibold text-gray-600 transition-colors cursor-pointer"
+                >
+                  <Crop className="h-3 w-3" />
+                  重新剪裁当前头像
+                </button>
+              )}
             </div>
           </div>
 
@@ -211,7 +244,7 @@ export default function Settings({ user, onBack }: SettingsProps) {
 
           {/* R18 Warnings Reset Choice */}
           <div className="bg-gray-50/55 p-4 rounded-2xl border border-gray-100/80 space-y-2 text-left">
-            <div className="flex items-center justify-between gap-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
               <div>
                 <h4 className="text-xs font-bold text-gray-700">重置 R18 敏感提示警告</h4>
                 <p className="text-[10px] text-gray-400 leading-normal">如果您之前设置了“今天不再提醒”或“不再提醒（永久）”，您可以在此手动清除，重新启用敏感提示。</p>
@@ -224,7 +257,7 @@ export default function Settings({ user, onBack }: SettingsProps) {
                   setResetSuccess(true);
                   setTimeout(() => setResetSuccess(false), 2000);
                 }}
-                className={`px-3 py-1.5 border text-[10px] font-bold rounded-lg transition-colors shadow-2xs cursor-pointer shrink-0 ${
+                className={`px-3 py-2 sm:py-1.5 border text-[10px] font-bold rounded-lg transition-colors shadow-2xs cursor-pointer shrink-0 self-start sm:self-auto ${
                   resetSuccess 
                     ? 'bg-emerald-50 border-emerald-200 text-emerald-600' 
                     : 'bg-white border-gray-200 text-gray-600 hover:text-indigo-600 hover:border-indigo-600'
@@ -240,7 +273,50 @@ export default function Settings({ user, onBack }: SettingsProps) {
             <ImageUploader
               onUploadSuccess={(url) => setAvatar(url)}
               label="使用本地图片/拖拽快速上传头像（直接同步至云数据库）"
+              defaultAspectRatio="1:1"
+              cropShape="circle"
+              maxOutputDim={512}
+              allowUrlInput={true}
             />
+          </div>
+
+          {/* Client Version & Update Check */}
+          <div className="bg-gray-50/55 p-4 rounded-2xl border border-gray-100/80 space-y-3 text-left">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <h4 className="text-xs font-bold text-gray-700 flex items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5 text-indigo-600" />
+                  <span>应用版本与多端客户端</span>
+                </h4>
+                <p className="text-[11px] text-gray-500 font-mono">
+                  当前版本 v{CURRENT_APP_VERSION} · 运行环境：{platformEnv.runtimeLabel}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {onCheckUpdates && (
+                  <button
+                    type="button"
+                    onClick={() => onCheckUpdates()}
+                    disabled={checkingUpdates}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-gray-200 bg-white hover:border-indigo-500 hover:text-indigo-600 text-gray-700 text-[11px] font-bold rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdates ? 'animate-spin' : ''}`} />
+                    <span>{checkingUpdates ? '检查中...' : '检查更新'}</span>
+                  </button>
+                )}
+                {onOpenDownloads && (
+                  <DownloadCenterButton
+                    variant="settings"
+                    onClick={onOpenDownloads}
+                  />
+                )}
+              </div>
+            </div>
+            {updateFeedback && (
+              <p className="text-[11px] text-indigo-700 bg-indigo-50/70 border border-indigo-100 rounded-xl px-3 py-2 font-medium">
+                {updateFeedback}
+              </p>
+            )}
           </div>
 
           {/* Verified tag */}
@@ -252,11 +328,11 @@ export default function Settings({ user, onBack }: SettingsProps) {
             </div>
           </div>
 
-          <div className="flex gap-3 pt-2">
+          <div className="flex flex-col-reverse sm:flex-row gap-3 pt-2">
             <button
               type="button"
               onClick={onBack}
-              className="flex-1 py-3 rounded-xl border border-gray-200 text-xs font-semibold text-gray-600 hover:bg-gray-50 transition-colors"
+              className="flex-1 py-3 rounded-xl border border-gray-200 text-xs font-semibold text-gray-600 hover:bg-gray-50 transition-colors cursor-pointer"
             >
               返回
             </button>
@@ -285,6 +361,23 @@ export default function Settings({ user, onBack }: SettingsProps) {
           </div>
         </form>
       </div>
-    </div>
+
+      <AnimatePresence>
+        {croppingAvatarUrl && (
+          <ImageCropper
+            imageSrc={croppingAvatarUrl}
+            title="剪裁用户头像"
+            defaultAspectRatio="1:1"
+            cropShape="circle"
+            maxOutputDim={512}
+            onCropComplete={(cropped) => {
+              setAvatar(cropped);
+              setCroppingAvatarUrl(null);
+            }}
+            onCancel={() => setCroppingAvatarUrl(null)}
+          />
+        )}
+      </AnimatePresence>
+    </motion.div>
   );
 }

@@ -5,11 +5,12 @@ import { Post, AppUser, Announcement, StoryBounty, CPVoteTheme, UserStreak, Boun
 import { Search, PenTool, LayoutGrid, List, Heart, Calendar, User as UserIcon, BookOpen, AlertCircle, Eye, Bookmark, Tag, SlidersHorizontal, Check, X, Megaphone, Sparkles, Star, Flame, Trophy, TrendingUp, Plus, ChevronRight, HelpCircle, Send, Award, Gift, Clock, Ban, ShieldCheck } from 'lucide-react';
 import { searchMatches } from '../utils/chineseConverter';
 import ImageWrapper from './ImageWrapper';
-import { motion } from 'motion/react';
+import { motion, AnimatePresence } from 'motion/react';
 import AuthorDirectory from './AuthorDirectory';
 import { evaluateUserAchievements } from '../utils/readingTime';
 import { performDailyCheckIn, getLocalDateString } from '../utils/checkInHelper';
 import BooklistsSection from './BooklistsSection';
+import ConfirmModal from './ConfirmModal';
 
 interface HomeProps {
   user: AppUser | null;
@@ -78,6 +79,8 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
   const [claimLink, setClaimLink] = useState('');
   const [claimComment, setClaimComment] = useState('');
   const [claimSubmitting, setClaimSubmitting] = useState(false);
+  const [pendingDeleteBountyId, setPendingDeleteBountyId] = useState<string | null>(null);
+  const [deletingBounty, setDeletingBounty] = useState(false);
 
   // 4. Reader Fan List & Trending
   const [topFansList, setTopFansList] = useState<{ userId: string; username: string; avatar: string; score: number }[]>([]);
@@ -515,15 +518,21 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
   };
 
   // Delete a Bounty (only creator or owner)
-  const handleDeleteBounty = async (bountyId: string) => {
+  const handleDeleteBounty = (bountyId: string) => {
     if (!user) return;
-    if (!window.confirm("确定要删除此求文悬赏吗？")) return;
+    setPendingDeleteBountyId(bountyId);
+  };
 
+  const confirmDeleteBounty = async () => {
+    if (!user || !pendingDeleteBountyId) return;
+    setDeletingBounty(true);
     try {
-      await deleteDoc(doc(db, 'story_bounties', bountyId));
-      alert("悬赏已成功删除。");
+      await deleteDoc(doc(db, 'story_bounties', pendingDeleteBountyId));
+      setPendingDeleteBountyId(null);
     } catch (err) {
       console.error("Failed to delete bounty:", err);
+    } finally {
+      setDeletingBounty(false);
     }
   };
 
@@ -672,25 +681,33 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
     });
 
   return (
-    <div className="max-w-6xl mx-auto px-4 py-8 text-left animate-fade-in">
+    <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-5 sm:py-8 text-left">
       {/* System Announcements */}
+      <AnimatePresence>
       {announcements.filter(ann => !closedAnnouncementIds.includes(ann.id)).map((ann) => (
-        <div key={ann.id} className="mb-6 bg-indigo-55/45 bg-indigo-50/50 border border-indigo-100 rounded-2xl p-4 shadow-3xs flex gap-3.5 relative overflow-hidden animate-fade-in group">
-          <div className="absolute top-0 left-0 w-1 h-full bg-indigo-600"></div>
+        <motion.div
+          key={ann.id}
+          initial={{ opacity: 0, y: -8 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, height: 0, marginBottom: 0 }}
+          transition={{ duration: 0.2 }}
+          className="mb-5 sm:mb-6 bg-indigo-50/60 border border-indigo-100 rounded-2xl p-4 shadow-3xs flex gap-3.5 relative overflow-hidden group"
+        >
           <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-100 text-indigo-600 shrink-0">
-            <Megaphone className="h-5 w-5 animate-bounce" style={{ animationDuration: '3s' }} />
+            <Megaphone className="h-5 w-5" />
           </div>
-          <div className="flex-grow pr-6 space-y-1">
-            <div className="flex items-center gap-2">
-              <span className="text-[9px] bg-indigo-100 text-indigo-800 font-extrabold px-1.5 py-0.5 rounded-md uppercase tracking-wider font-sans">
+          <div className="flex-grow pr-6 space-y-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[10px] text-indigo-700 font-bold font-sans">
                 系统公告
               </span>
+              <span aria-hidden="true" className="text-gray-300">·</span>
               <span className="text-[10px] text-gray-400 font-mono">
                 {new Date(ann.createdAt).toLocaleDateString()}
               </span>
             </div>
-            <h4 className="text-sm font-bold text-gray-900 font-display">{ann.title}</h4>
-            <p className="text-xs text-gray-600 leading-relaxed font-sans whitespace-pre-wrap">{ann.content}</p>
+            <h4 className="text-sm font-bold text-gray-900 font-display break-words">{ann.title}</h4>
+            <p className="text-xs text-gray-600 leading-relaxed font-sans whitespace-pre-wrap break-words">{ann.content}</p>
           </div>
           <button
             onClick={() => handleCloseAnnouncement(ann.id)}
@@ -699,8 +716,9 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
           >
             <X className="h-4 w-4" />
           </button>
-        </div>
+        </motion.div>
       ))}
+      </AnimatePresence>
 
       {indexErrorLink && (
         <div className="mb-6 p-4 bg-amber-50 rounded-2xl border border-amber-200 shadow-sm" id="composite-index-tip">
@@ -727,9 +745,14 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
       )}
 
       {/* Greetings area */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-8 bg-gradient-to-r from-indigo-50/60 to-purple-50/20 p-6 rounded-2xl border border-indigo-100/30">
-        <div>
-          <h2 className="font-display text-2xl font-bold text-gray-900 tracking-tight flex items-center gap-2">
+      <motion.div
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
+        className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-6 sm:mb-8 bg-gradient-to-r from-indigo-50/60 to-purple-50/20 p-4 sm:p-6 rounded-2xl border border-indigo-100/30"
+      >
+        <div className="min-w-0">
+          <h2 className="font-display text-xl sm:text-2xl font-bold text-gray-900 tracking-tight flex flex-wrap items-center gap-2">
             {getGreeting()}，{user?.username || '朗读者'}
           </h2>
           <p className="text-gray-500 text-xs mt-1 leading-normal">
@@ -740,7 +763,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
         {user && (user.role === 'author' || user.role === 'owner') && (
           <button
             onClick={() => onNavigate('write')}
-            className="inline-flex items-center gap-2 px-5 py-2.5 bg-indigo-600 text-white hover:bg-indigo-500 rounded-xl text-xs font-semibold shadow-sm hover:shadow transition-all group shrink-0 cursor-pointer"
+            className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-indigo-600 text-white hover:bg-indigo-500 rounded-xl text-xs font-semibold shadow-sm hover:shadow transition-all group shrink-0 cursor-pointer whitespace-nowrap w-full sm:w-auto"
           >
             <PenTool className="h-4 w-4 group-hover:rotate-12 transition-transform" />
             开始落笔写文
@@ -750,26 +773,31 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
         {user && user.role === 'reader' && (
           <button
             onClick={() => onNavigate('profile')}
-            className="inline-flex items-center gap-2 px-5 py-2.5 bg-amber-50 border border-amber-200 text-amber-800 hover:bg-amber-100 rounded-xl text-xs font-semibold shadow-sm hover:shadow transition-all group shrink-0 cursor-pointer"
+            className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-amber-50 border border-amber-200 text-amber-800 hover:bg-amber-100 rounded-xl text-xs font-semibold shadow-sm hover:shadow transition-all group shrink-0 cursor-pointer whitespace-nowrap w-full sm:w-auto"
           >
             <PenTool className="h-4 w-4 group-hover:rotate-12 transition-transform text-amber-600" />
             申请成为专栏作者 🖋️
           </button>
         )}
-      </div>
+      </motion.div>
 
       {/* Station Master Recommended Section */}
       {recommendedPosts.length > 0 && (
-        <div className="mb-8 p-6 bg-gradient-to-br from-amber-50/40 via-amber-50/15 to-transparent border border-amber-200/50 rounded-2xl shadow-3xs animate-fade-in">
-          <div className="flex items-center gap-2 mb-4">
-            <div className="h-6 w-6 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center">
-              <Sparkles className="h-4 w-4 animate-pulse text-amber-655" />
+        <motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.25, delay: 0.05 }}
+          className="mb-6 sm:mb-8 p-4 sm:p-6 bg-gradient-to-br from-amber-50/40 via-amber-50/15 to-transparent border border-amber-200/50 rounded-2xl shadow-3xs"
+        >
+          <div className="flex flex-wrap items-center gap-2 mb-4">
+            <div className="h-6 w-6 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+              <Sparkles className="h-4 w-4 text-amber-600" />
             </div>
-            <h3 className="font-display font-bold text-base text-amber-950 tracking-tight flex items-center gap-1.5">
+            <h3 className="font-display font-bold text-sm sm:text-base text-amber-950 tracking-tight flex items-center gap-1.5">
               站长亲自推荐 🌟
             </h3>
-            <span className="text-[10px] text-amber-800 bg-amber-100/60 px-2.5 py-0.5 rounded-full font-bold">
-              精选博文限时特推 48 小时
+            <span className="text-[11px] text-amber-800 font-semibold">
+              · 精选博文限时特推 48 小时
             </span>
           </div>
 
@@ -830,55 +858,76 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
               );
             })}
           </div>
-        </div>
+        </motion.div>
       )}
 
-      {/* Home Navigation Tabs Switcher */}
-      <div className="flex gap-6 border-b border-gray-100 mb-8 mt-4 shrink-0 overflow-x-auto scrollbar-none">
+      {/* Home Navigation Tabs Switcher with shared Framer Motion layoutId underline */}
+      <div className="flex gap-4 sm:gap-6 border-b border-gray-100 mb-6 sm:mb-8 mt-4 shrink-0 overflow-x-auto scrollbar-none">
         <button
           onClick={() => setHomeTab('posts')}
-          className={`pb-3 text-sm font-bold transition-all border-b-2 px-1 relative cursor-pointer shrink-0 ${
+          className={`pb-3 text-xs sm:text-sm font-bold transition-colors px-1 relative cursor-pointer shrink-0 whitespace-nowrap min-h-[44px] flex items-center ${
             homeTab === 'posts'
-              ? 'border-indigo-600 text-indigo-650 font-extrabold'
-              : 'border-transparent text-gray-400 hover:text-gray-655'
+              ? 'text-indigo-600 font-extrabold'
+              : 'text-gray-400 hover:text-gray-700'
           }`}
         >
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2">
             <BookOpen className="h-4 w-4" />
-            精选作品专区
+            <span>精选作品专区</span>
           </div>
+          {homeTab === 'posts' && (
+            <motion.div
+              layoutId="home-tab-indicator"
+              transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+              className="absolute bottom-0 left-0 right-0 h-0.5 bg-indigo-600 rounded-full"
+            />
+          )}
         </button>
         <button
           onClick={() => setHomeTab('community')}
-          className={`pb-3 text-sm font-bold transition-all border-b-2 px-1 relative cursor-pointer shrink-0 ${
+          className={`pb-3 text-xs sm:text-sm font-bold transition-colors px-1 relative cursor-pointer shrink-0 whitespace-nowrap min-h-[44px] flex items-center ${
             homeTab === 'community'
-              ? 'border-indigo-600 text-indigo-650 font-extrabold'
-              : 'border-transparent text-gray-400 hover:text-gray-655'
+              ? 'text-indigo-600 font-extrabold'
+              : 'text-gray-400 hover:text-gray-700'
           }`}
         >
-          <div className="flex items-center gap-2">
-            <Sparkles className="h-4 w-4 text-indigo-500 animate-pulse" />
-            同人互动广场
-            <span className="inline-flex items-center justify-center px-1.5 py-0.5 rounded-full text-[8px] font-black bg-indigo-100 text-indigo-850">
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            <Sparkles className="h-4 w-4 text-indigo-500" />
+            <span>同人互动广场</span>
+            <span className="inline-flex items-center justify-center px-1.5 py-0.5 rounded-md text-[9px] font-black bg-indigo-50 text-indigo-700">
               HOT
             </span>
           </div>
+          {homeTab === 'community' && (
+            <motion.div
+              layoutId="home-tab-indicator"
+              transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+              className="absolute bottom-0 left-0 right-0 h-0.5 bg-indigo-600 rounded-full"
+            />
+          )}
         </button>
         <button
           onClick={() => setHomeTab('authors')}
-          className={`pb-3 text-sm font-bold transition-all border-b-2 px-1 relative cursor-pointer shrink-0 ${
+          className={`pb-3 text-xs sm:text-sm font-bold transition-colors px-1 relative cursor-pointer shrink-0 whitespace-nowrap min-h-[44px] flex items-center ${
             homeTab === 'authors'
-              ? 'border-indigo-600 text-indigo-650 font-extrabold'
-              : 'border-transparent text-gray-400 hover:text-gray-655'
+              ? 'text-indigo-600 font-extrabold'
+              : 'text-gray-400 hover:text-gray-700'
           }`}
         >
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2">
             <UserIcon className="h-4 w-4 text-indigo-500" />
-            创作者名录 / 搜索
-            <span className="inline-flex items-center justify-center px-1.5 py-0.5 rounded-full text-[8px] font-black bg-indigo-100 text-indigo-850">
+            <span>创作者名录 / 搜索</span>
+            <span className="inline-flex items-center justify-center px-1.5 py-0.5 rounded-md text-[9px] font-black bg-indigo-50 text-indigo-700">
               NEW
             </span>
           </div>
+          {homeTab === 'authors' && (
+            <motion.div
+              layoutId="home-tab-indicator"
+              transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+              className="absolute bottom-0 left-0 right-0 h-0.5 bg-indigo-600 rounded-full"
+            />
+          )}
         </button>
       </div>
 
@@ -1080,8 +1129,8 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
               )}
             </div>
           ) : (
-            <div className={viewMode === 'grid' ? "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 animate-fade-in" : "space-y-4 animate-fade-in"}>
-              {filteredPosts.map((post) => {
+            <div className={viewMode === 'grid' ? "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5 lg:gap-6" : "space-y-4"}>
+              {filteredPosts.map((post, idx) => {
                 const hasCover = post.images && post.images.length > 0;
                 const coverImage = post.coverImage || (hasCover ? post.images[0] : 'https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=800&q=80');
                 const cleanSummary = post.content.replace(/[#*`_[\]()-]/g, '').slice(0, 80) + '...';
@@ -1089,10 +1138,14 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                 const isFuture = post.publishAt && new Date(post.publishAt) > new Date();
 
                 return (
-                  <div
+                  <motion.div
                     key={post.id}
+                    initial={{ opacity: 0, y: 12 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.22, delay: Math.min(idx, 8) * 0.025, ease: [0.16, 1, 0.3, 1] }}
+                    whileHover={{ y: -2 }}
                     onClick={() => onSelectPost(post.id)}
-                    className={`group bg-white rounded-2xl overflow-hidden border border-gray-100 cursor-pointer shadow-2xs hover:shadow-sm transition-all duration-300 flex ${viewMode === 'grid' ? 'flex-col' : 'flex-col sm:flex-row h-auto sm:h-40'}`}
+                    className={`group bg-white rounded-2xl overflow-hidden border border-gray-100 cursor-pointer shadow-2xs hover:shadow-sm transition-shadow duration-200 flex ${viewMode === 'grid' ? 'flex-col' : 'flex-col sm:flex-row h-auto sm:h-40'}`}
                   >
                     {/* Image Section */}
                     <div className={`relative overflow-hidden shrink-0 ${viewMode === 'grid' ? 'aspect-video w-full' : 'w-full sm:w-1/3 md:w-1/4 h-48 sm:h-full'}`}>
@@ -1200,7 +1253,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                         </div>
                       </div>
                     </div>
-                  </div>
+                  </motion.div>
                 );
               })}
             </div>
@@ -1879,9 +1932,23 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
           </div>
 
           {/* Create Bounty Modal */}
+          <AnimatePresence>
           {showBountyModal && (
-            <div className="fixed inset-0 bg-zinc-950/40 backdrop-blur-xs flex items-center justify-center p-4 z-50">
-              <div className="bg-white rounded-3xl max-w-md w-full border border-gray-100 shadow-2xl p-6 space-y-4 animate-in fade-in zoom-in-95 duration-150 text-left">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setShowBountyModal(false)}
+              className="fixed inset-0 bg-zinc-950/45 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 z-50"
+            >
+              <motion.div
+                initial={{ opacity: 0, y: 24, scale: 0.98 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 16, scale: 0.98 }}
+                transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+                onClick={(e) => e.stopPropagation()}
+                className="bg-white rounded-t-3xl sm:rounded-3xl max-w-md w-full border border-gray-100 shadow-2xl p-5 sm:p-6 space-y-4 text-left max-h-[90dvh] overflow-y-auto pb-safe"
+              >
                 <div className="flex justify-between items-start">
                   <div className="flex items-center gap-2">
                     <span className="p-1.5 bg-amber-50 text-amber-600 rounded-xl">
@@ -1943,9 +2010,10 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                     {bountySubmitting ? '正在发布许愿...' : '发布悬赏 💰'}
                   </button>
                 </form>
-              </div>
-            </div>
+              </motion.div>
+            </motion.div>
           )}
+          </AnimatePresence>
 
         </div>
       )}
@@ -1955,9 +2023,23 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
       )}
 
       {/* Premium Tag Selector & Blacklist Modal */}
+      <AnimatePresence>
       {showTagModal && (
-        <div className="fixed inset-0 bg-zinc-950/40 backdrop-blur-xs flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-3xl max-w-2xl w-full border border-gray-100 shadow-2xl flex flex-col h-[85vh] max-h-[680px] overflow-hidden animate-in fade-in zoom-in-95 duration-150 text-left">
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          onClick={() => setShowTagModal(false)}
+          className="fixed inset-0 bg-zinc-950/45 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 z-50"
+        >
+          <motion.div
+            initial={{ opacity: 0, y: 24, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 16, scale: 0.98 }}
+            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-t-3xl sm:rounded-3xl max-w-2xl w-full border border-gray-100 shadow-2xl flex flex-col h-[88dvh] sm:h-[85dvh] max-h-[680px] overflow-hidden text-left"
+          >
             
             {/* Header */}
             <div className="p-6 border-b border-gray-100 flex items-start justify-between shrink-0">
@@ -2197,9 +2279,21 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
               </div>
             </div>
 
-          </div>
-        </div>
+          </motion.div>
+        </motion.div>
       )}
+      </AnimatePresence>
+
+      <ConfirmModal
+        open={Boolean(pendingDeleteBountyId)}
+        title="删除求文悬赏"
+        description="确定要删除此求文悬赏吗？删除后将无法恢复，已投稿记录也会一并移除。"
+        confirmText={deletingBounty ? '正在删除...' : '确认删除'}
+        variant="danger"
+        loading={deletingBounty}
+        onConfirm={confirmDeleteBounty}
+        onCancel={() => setPendingDeleteBountyId(null)}
+      />
 
     </div>
   );

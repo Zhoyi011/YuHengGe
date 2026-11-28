@@ -5,21 +5,17 @@
 # For more details, see
 #   http://developer.android.com/guide/developing/tools/proguard.html
 
-# Keep Capacitor and its plugins intact to prevent JS-to-Native bridge breakdown
--keep class com.getcapacitor.** { *; }
--keep interface com.getcapacitor.** { *; }
+# If your project uses WebView with JS, uncomment the following
+# and specify the fully qualified class name to the JavaScript interface
+# class:
+#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
+#   public *;
+#}
 
-# Keep Cordova plugins (if any are used)
--keep class com.ionicframework.cordova.** { *; }
--keep class org.apache.cordova.** { *; }
+# Uncomment this to preserve the line number information for
+# debugging stack traces.
+#-keepattributes SourceFile,LineNumberTable
 
-# Maintain the webkit JavascriptInterface annotation and annotated methods
--keepattributes *Annotation*,EnclosingMethod,InnerClasses,Signature
--keepclassmembers class * {
-    @android.webkit.JavascriptInterface <methods>;
-}
-
-# Preserve line number and source file information for meaningful production crash stacks
--keepattributes SourceFile,LineNumberTable
--renamesourcefileattribute SourceFile
-
+# If you keep the line number information, uncomment this to
+# hide the original source file name.
+#-renamesourcefileattribute SourceFile

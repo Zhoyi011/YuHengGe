@@ -6,6 +6,7 @@ import { Users, BookOpen, ShieldAlert, KeyRound, Trash2, Calendar, Shield, Arrow
 import ImageWrapper from './ImageWrapper';
 import AdminEventsTab from './AdminEventsTab';
 import { Sparkles } from 'lucide-react';
+import { motion, AnimatePresence } from 'motion/react';
 
 interface AdminProps {
   user: AppUser | null;
@@ -747,7 +748,12 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
   }
 
   return (
-    <div className="max-w-6xl mx-auto px-4 py-8">
+    <motion.div
+      initial={{ opacity: 0, y: 10 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+      className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-5 sm:py-8"
+    >
       {/* Title Segment */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-8">
         <div className="flex items-center gap-3">
@@ -1922,9 +1928,22 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
       )}
 
       {/* Dynamic Unified Admin Dialog Overlay */}
+      <AnimatePresence>
       {adminDialog.show && (
-        <div className="fixed inset-0 bg-zinc-950/45 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-fade-in" id="admin-unified-dialog">
-          <div className="bg-white rounded-3xl max-w-md w-full border border-gray-100 p-6 sm:p-8 shadow-2xl space-y-6">
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          className="fixed inset-0 bg-zinc-950/45 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 z-50"
+          id="admin-unified-dialog"
+        >
+          <motion.div
+            initial={{ opacity: 0, y: 20, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 14, scale: 0.98 }}
+            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+            className="bg-white rounded-t-3xl sm:rounded-3xl max-w-md w-full border border-gray-100 p-5 sm:p-8 shadow-2xl space-y-6 pb-safe"
+          >
             <div className="flex items-start gap-4">
               <div className={`p-3 rounded-2xl ${
                 adminDialog.type === 'confirm_delete' || adminDialog.type === 'error'
@@ -2005,9 +2024,10 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
                 </button>
               )}
             </div>
-          </div>
-        </div>
+          </motion.div>
+        </motion.div>
       )}
-    </div>
+      </AnimatePresence>
+    </motion.div>
   );
 }
