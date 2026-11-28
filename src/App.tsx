@@ -21,11 +21,13 @@ import CustomerService from './components/CustomerService';
 import BossKeyOverlay from './components/BossKeyOverlay';
 import DownloadCenterButton from './components/DownloadCenterButton';
 import DownloadCenterModal from './components/DownloadCenterModal';
-import UpdatePromptModal from './components/UpdatePromptModal';
+import ToastHost from './components/ToastHost';
 import { motion, AnimatePresence, MotionConfig } from 'motion/react';
-import { BookOpen, User, Shield, Compass, LogOut, Settings as SettingsIcon, Loader2, Bell, BellRing, Heart, UserPlus, Check, Trash2, Bookmark, MessageSquare, ShieldAlert, Menu, X, PenTool, Headphones, RefreshCw } from 'lucide-react';
+import { BookOpen, User, Shield, Compass, LogOut, Settings as SettingsIcon, Loader2, Bell, BellRing, Heart, UserPlus, Check, Trash2, Bookmark, MessageSquare, ShieldAlert, Menu, X, PenTool, Headphones, ExternalLink } from 'lucide-react';
 import { safeLocalStorage, safeSessionStorage } from './utils/safeStorage';
-import { checkForAppUpdates, CURRENT_APP_VERSION, isUpdateVersionDismissed, UpdateCheckResult } from './utils/appUpdater';
+import { CURRENT_APP_VERSION, getGitHubReleasesPageUrl } from './utils/appUpdater';
+import { detectPlatformEnvironment, openDownloadUrl } from './utils/platform';
+import { showAppToast } from './utils/toast';
 
 export default function App() {
   const [user, setUser] = useState<AppUser | null>(() => {
@@ -49,58 +51,6 @@ export default function App() {
   const [isFocusMode, setIsFocusMode] = useState(false);
   const [isBossMode, setIsBossMode] = useState(false);
   const [showDownloadModal, setShowDownloadModal] = useState(false);
-  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
-  const [showUpdateModal, setShowUpdateModal] = useState(false);
-  const [checkingUpdates, setCheckingUpdates] = useState(false);
-  const [updateFeedback, setUpdateFeedback] = useState<string | null>(null);
-  const swUpdateWaitingRef = React.useRef(false);
-
-  const runUpdateCheck = React.useCallback(async (manual = false) => {
-    setCheckingUpdates(true);
-    if (manual) setUpdateFeedback(null);
-    try {
-      const result = await checkForAppUpdates(swUpdateWaitingRef.current);
-      setUpdateInfo(result);
-      if (result.hasUpdate) {
-        if (manual || result.mandatory || !isUpdateVersionDismissed(result.latestVersion)) {
-          setShowUpdateModal(true);
-        }
-        if (manual) {
-          setUpdateFeedback(`发现新版本 v${result.latestVersion}`);
-        }
-      } else if (manual) {
-        setUpdateFeedback(`当前已是最新版本 v${result.currentVersion}`);
-      }
-    } catch {
-      if (manual) {
-        setUpdateFeedback('暂无法连接更新服务器，请稍后重试。');
-      }
-    } finally {
-      setCheckingUpdates(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    const initialTimer = window.setTimeout(() => {
-      void runUpdateCheck(false);
-    }, 2200);
-
-    const periodicTimer = window.setInterval(() => {
-      void runUpdateCheck(false);
-    }, 30 * 60 * 1000);
-
-    const handleSwUpdate = () => {
-      swUpdateWaitingRef.current = true;
-      void runUpdateCheck(false);
-    };
-
-    window.addEventListener('yuhengge:sw-update', handleSwUpdate);
-    return () => {
-      window.clearTimeout(initialTimer);
-      window.clearInterval(periodicTimer);
-      window.removeEventListener('yuhengge:sw-update', handleSwUpdate);
-    };
-  }, [runUpdateCheck]);
 
   // Global Boss Key (老板键/防窥模式) hotkey listener (Alt + Shift + P) or Esc to close
   useEffect(() => {
@@ -168,17 +118,32 @@ export default function App() {
       list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
       setNotifications(list.slice(0, 50));
 
-      // Trigger standard HTML5 system desktop notifications for newly added unread notifications
+      // Trigger system desktop/PWA notifications safely (Capacitor Android WebView throws Illegal constructor on new Notification)
       snapshot.docChanges().forEach((change) => {
         if (change.type === 'added') {
           const data = change.doc.data();
           const diffMs = Date.now() - new Date(data.createdAt).getTime();
           if (!data.read && diffMs < 15000) {
-            if ('Notification' in window && window.Notification.permission === 'granted') {
-              new window.Notification(data.title || '您有新的消息', {
-                body: data.body,
-                icon: data.senderAvatar || '/pwa-192x192.png'
-              });
+            const title = data.title || '您有新的消息';
+            const body = data.body || '';
+            const icon = data.senderAvatar || '/pwa-192x192.png';
+            const env = detectPlatformEnvironment();
+
+            if (env.isNativeApp) {
+              showAppToast(`${title}${body ? `：${body}` : ''}`, 'info');
+              return;
+            }
+
+            if (typeof window !== 'undefined' && 'Notification' in window && window.Notification.permission === 'granted') {
+              try {
+                new window.Notification(title, { body, icon });
+              } catch {
+                if ('serviceWorker' in navigator) {
+                  navigator.serviceWorker.ready
+                    .then((reg) => reg.showNotification(title, { body, icon }))
+                    .catch(() => {});
+                }
+              }
             }
           }
         }
@@ -695,7 +660,7 @@ export default function App() {
                   </li>
                   <li>
                     <strong className="text-gray-800">核对 Authorized Domains (授权域名)：</strong><br />
-                    在 Firebase Console ➔ <strong>Authentication</strong> ➔ <strong>Settings</strong> ➔ <strong>Authorized domains</strong> 下，确保将当前所在的域名 <span className="font-mono bg-zinc-100 px-1 py-0.5 rounded text-zinc-800 font-bold">{window.location.hostname}</span> 与 <span className="font-mono bg-zinc-100 px-1 py-0.5 rounded text-zinc-800 font-bold">secret-reading.vercel.app</span> 添加进去。
+                    在 Firebase Console ➔ <strong>Authentication</strong> ➔ <strong>Settings</strong> ➔ <strong>Authorized domains</strong> 下，确保将当前所在的域名 <span className="font-mono bg-zinc-100 px-1 py-0.5 rounded text-zinc-800 font-bold">{window.location.hostname}</span> 与 <span className="font-mono bg-zinc-100 px-1 py-0.5 rounded text-zinc-800 font-bold">yuhengge.vercel.app</span> 添加进去。
                   </li>
                 </ol>
               </div>
@@ -869,10 +834,7 @@ export default function App() {
           <Settings
             user={user}
             onBack={() => setRoute('home')}
-            onCheckUpdates={() => runUpdateCheck(true)}
             onOpenDownloads={() => setShowDownloadModal(true)}
-            checkingUpdates={checkingUpdates}
-            updateFeedback={updateFeedback}
           />
         );
       case 'bookshelf':
@@ -981,8 +943,9 @@ export default function App() {
                 <button
                   onClick={() => {
                     setShowNotifications(!showNotifications);
-                    if ('Notification' in window && window.Notification.permission === 'default') {
-                      window.Notification.requestPermission();
+                    const env = detectPlatformEnvironment();
+                    if (!env.isNativeApp && typeof window !== 'undefined' && 'Notification' in window && window.Notification.permission === 'default') {
+                      window.Notification.requestPermission().catch(() => {});
                     }
                   }}
                   title="通知中心"
@@ -1113,19 +1076,36 @@ export default function App() {
 
                         {/* Footer info explaining browser pushes */}
                         <div className="p-3 border-t border-gray-100 bg-zinc-50/40 text-[10px] text-gray-400 flex items-center justify-between font-medium">
-                          <span>🔔 开启浏览器桌面通知，即使离开页面也能收到推送。</span>
-                          <button
-                            onClick={() => {
-                              if ('Notification' in window) {
-                                window.Notification.requestPermission().then(permission => {
-                                  alert(permission === 'granted' ? '桌面通知授权成功！' : '桌面通知授权已被拒绝，请在浏览器设置中开启。');
-                                });
-                              }
-                            }}
-                            className="text-indigo-600 font-bold hover:underline font-display"
-                          >
-                            立即开启
-                          </button>
+                          {detectPlatformEnvironment().isNativeApp ? (
+                            <span>🔔 应用内消息实时同步提醒已开启</span>
+                          ) : (
+                            <>
+                              <span>🔔 开启浏览器桌面通知，即使离开页面也能收到推送。</span>
+                              <button
+                                onClick={() => {
+                                  if (typeof window !== 'undefined' && 'Notification' in window) {
+                                    window.Notification.requestPermission()
+                                      .then((permission) => {
+                                        showAppToast(
+                                          permission === 'granted'
+                                            ? '桌面通知授权成功！'
+                                            : '桌面通知授权已被拒绝，请在浏览器设置中开启。',
+                                          permission === 'granted' ? 'success' : 'warning'
+                                        );
+                                      })
+                                      .catch(() => {
+                                        showAppToast('当前运行环境不支持网页桌面通知授权。', 'info');
+                                      });
+                                  } else {
+                                    showAppToast('当前浏览器不支持桌面通知。', 'info');
+                                  }
+                                }}
+                                className="text-indigo-600 font-bold hover:underline font-display cursor-pointer"
+                              >
+                                立即开启
+                              </button>
+                            </>
+                          )}
                         </div>
                       </motion.div>
                     </>
@@ -1346,12 +1326,11 @@ export default function App() {
               </span>
               <button
                 type="button"
-                onClick={() => void runUpdateCheck(true)}
-                disabled={checkingUpdates}
-                className="inline-flex items-center gap-1 hover:text-indigo-600 hover:underline cursor-pointer disabled:opacity-50"
+                onClick={() => openDownloadUrl(getGitHubReleasesPageUrl())}
+                className="inline-flex items-center gap-1 hover:text-indigo-600 hover:underline cursor-pointer"
               >
-                <RefreshCw className={`h-3 w-3 ${checkingUpdates ? 'animate-spin' : ''}`} />
-                <span>{checkingUpdates ? '检查中...' : '检查更新'}</span>
+                <span>GitHub Releases</span>
+                <ExternalLink className="h-3 w-3" />
               </button>
               <button onClick={() => setRoute('settings')} className="hover:text-indigo-600 hover:underline cursor-pointer">
                 个人资料设置
@@ -1418,12 +1397,8 @@ export default function App() {
         onClose={() => setShowDownloadModal(false)}
       />
 
-      {/* Cross-Platform Update Prompt */}
-      <UpdatePromptModal
-        updateInfo={updateInfo}
-        isOpen={showUpdateModal}
-        onClose={() => setShowUpdateModal(false)}
-      />
+      {/* Global Cross-Platform Toast Notifications */}
+      <ToastHost />
     </div>
     </MotionConfig>
   );

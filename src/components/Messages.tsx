@@ -4,6 +4,7 @@ import { db } from '../firebase';
 import { AppUser } from '../types';
 import { ArrowLeft, Loader2, Send, MessageSquare, User as UserIcon, CheckCircle2, ShieldAlert, BellOff } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
+import { showAppToast } from '../utils/toast';
 
 interface MessagesProps {
   user: AppUser | null;
@@ -217,7 +218,7 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
     if (!user || !activeThreadUser || !text.trim() || isSending) return;
 
     if (user.isMuted) {
-      alert("您已被管理员禁言，无法发送私人来信。如有疑问请联系客服/站长。");
+      showAppToast("您已被管理员禁言，无法发送私人来信。如有疑问请联系客服/站长。", "warning");
       return;
     }
 
@@ -261,7 +262,7 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
 
     } catch (err) {
       console.error("Failed to send message:", err);
-      alert("发送失败，请稍后重试");
+      showAppToast("发送失败，请稍后重试", "error");
     } finally {
       setIsSending(false);
     }

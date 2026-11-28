@@ -1,6 +1,30 @@
+export const DEFAULT_PUBLIC_WEB_ORIGIN = 'https://yuhengge.vercel.app';
+
 export function getApiBaseUrl(): string {
   const raw = import.meta.env.VITE_API_BASE_URL || '';
   return raw.trim().replace(/\/+$/, '');
+}
+
+export function getPublicWebOrigin(): string {
+  const explicitOrigin = (import.meta.env.VITE_PUBLIC_WEB_ORIGIN || '').trim().replace(/\/+$/, '');
+  if (explicitOrigin) return explicitOrigin;
+
+  const apiBase = getApiBaseUrl();
+  if (apiBase) return apiBase;
+
+  if (typeof window !== 'undefined') {
+    const origin = window.location.origin || '';
+    const hostname = window.location.hostname || '';
+    if (origin && hostname !== 'localhost' && hostname !== '127.0.0.1') {
+      return origin.replace(/\/+$/, '');
+    }
+  }
+
+  return DEFAULT_PUBLIC_WEB_ORIGIN;
+}
+
+export function buildPostShareUrl(authorName: string, shortId?: string): string {
+  return `${getPublicWebOrigin()}/${encodeURIComponent(authorName)}/${shortId || ''}`;
 }
 
 export function resolveApiUrl(path: string): string {

@@ -7,6 +7,7 @@ import ImageWrapper from './ImageWrapper';
 import AdminEventsTab from './AdminEventsTab';
 import { Sparkles } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
+import { showAppToast } from '../utils/toast';
 
 interface AdminProps {
   user: AppUser | null;
@@ -99,6 +100,9 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
     message: string;
     onConfirm?: () => Promise<void> | void;
   }>({ show: false, type: 'info', title: '', message: '' });
+  const [rejectModalApp, setRejectModalApp] = useState<AuthorApplication | null>(null);
+  const [rejectReasonInput, setRejectReasonInput] = useState('');
+  const [rejectReasonError, setRejectReasonError] = useState<string | null>(null);
 
   // Verify access: Owner role only
   const isOwner = user && (user.role === 'owner' || user.email === 'zhoyilee@gmail.com');
@@ -433,7 +437,7 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
   const handleSaveAnnouncement = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!announcementTitle.trim() || !announcementContent.trim()) {
-      alert('请填写完整的标题和内容');
+      showAppToast('请填写完整的标题和内容', 'warning');
       return;
     }
 
@@ -582,23 +586,34 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
     });
   };
 
-  const handleRejectApplication = async (app: AuthorApplication) => {
-    const rejectReason = prompt("请输入拒绝理由 (拒绝需要理由):");
-    if (rejectReason === null) return; // cancelled
-    if (!rejectReason.trim()) {
-      alert("必须输入拒绝理由，否则无法拒绝。");
+  const handleRejectApplication = (app: AuthorApplication) => {
+    setRejectModalApp(app);
+    setRejectReasonInput('');
+    setRejectReasonError(null);
+  };
+
+  const handleConfirmRejectReason = () => {
+    if (!rejectModalApp) return;
+    const rejectReason = rejectReasonInput.trim();
+    if (!rejectReason) {
+      setRejectReasonError('必须输入拒绝理由，否则无法拒绝。');
       return;
     }
+
+    const targetApp = rejectModalApp;
+    setRejectModalApp(null);
+    setRejectReasonInput('');
+    setRejectReasonError(null);
 
     setAdminDialog({
       show: true,
       type: 'confirm_role',
       title: "拒绝作者入驻申请",
-      message: `确定要拒绝用户「${app.username}」的入驻申请吗？\n拒绝理由：${rejectReason}`,
+      message: `确定要拒绝用户「${targetApp.username}」的入驻申请吗？\n拒绝理由：${rejectReason}`,
       onConfirm: async () => {
         setDialogLoading(true);
         try {
-          const appRef = doc(db, 'author_applications', app.id);
+          const appRef = doc(db, 'author_applications', targetApp.id);
 
           // 1. Update application status to rejected and set rejectReason
           await updateDoc(appRef, {
@@ -608,7 +623,7 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
 
           // 2. Create system notification for applicant
           await addDoc(collection(db, 'notifications'), {
-            recipientId: app.userId,
+            recipientId: targetApp.userId,
             senderId: user?.firebaseUid || 'system',
             senderName: user?.username || '站长',
             senderAvatar: user?.avatar || '',
@@ -623,7 +638,7 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
             show: true,
             type: 'success',
             title: "申请拒绝成功",
-            message: `已拒绝「${app.username}」的入驻申请，并发送系统退信通知。`
+            message: `已拒绝「${targetApp.username}」的入驻申请，并发送系统退信通知。`
           });
         } catch (err: any) {
           console.error("Failed to reject application:", err);
@@ -922,7 +937,7 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
                                   const userRef = doc(db, 'users', target.firebaseUid);
                                   await updateDoc(userRef, { level: nextLevel });
                                 } catch (err: any) {
-                                  alert("更新作者等级失败：" + err.message);
+                                  showAppToast("更新作者等级失败：" + err.message, "error");
                                 }
                               }}
                               className="text-[10px] font-bold text-indigo-600 bg-indigo-50 border border-indigo-200/50 rounded px-1.5 py-0.5 focus:outline-none"
@@ -1031,7 +1046,7 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
                               const userRef = doc(db, 'users', target.firebaseUid);
                               await updateDoc(userRef, { level: nextLevel });
                             } catch (err: any) {
-                              alert("更新作者等级失败：" + err.message);
+                              showAppToast("更新作者等级失败：" + err.message, "error");
                             }
                           }}
                           className="text-[9px] font-bold text-indigo-600 bg-indigo-50 border border-indigo-200/40 rounded px-1 py-0.5 focus:outline-none mt-1"
@@ -1926,6 +1941,98 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
           </div>
         </div>
       )}
+
+      {/* In-App Reject Reason Modal (replaces window.prompt for Electron/APK/PWA compatibility) */}
+      <AnimatePresence>
+      {rejectModalApp && (
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          className="fixed inset-0 bg-zinc-950/45 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 z-50"
+          onClick={() => {
+            setRejectModalApp(null);
+            setRejectReasonError(null);
+          }}
+        >
+          <motion.div
+            initial={{ opacity: 0, y: 20, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 14, scale: 0.98 }}
+            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-t-3xl sm:rounded-3xl max-w-md w-full border border-gray-100 p-5 sm:p-7 shadow-2xl space-y-5 pb-safe"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="p-2.5 rounded-2xl bg-rose-50 text-rose-600">
+                  <ShieldAlert className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-gray-900 font-display">填写拒绝理由</h3>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    申请人：{rejectModalApp.username}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setRejectModalApp(null);
+                  setRejectReasonError(null);
+                }}
+                className="p-1.5 rounded-xl text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition-colors cursor-pointer"
+                aria-label="关闭弹窗"
+              >
+                <X className="h-4.5 w-4.5" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <label className="text-xs font-bold text-gray-700 block">
+                拒绝原因（将通过系统通知告知申请人）
+              </label>
+              <textarea
+                value={rejectReasonInput}
+                onChange={(e) => {
+                  setRejectReasonInput(e.target.value);
+                  if (rejectReasonError && e.target.value.trim()) {
+                    setRejectReasonError(null);
+                  }
+                }}
+                rows={4}
+                autoFocus
+                placeholder="请输入明确的审核退回原因..."
+                className="w-full rounded-2xl border border-gray-200 bg-gray-50/60 px-3.5 py-2.5 text-xs text-gray-800 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-400 resize-none"
+              />
+              {rejectReasonError && (
+                <p className="text-xs font-semibold text-rose-600">{rejectReasonError}</p>
+              )}
+            </div>
+
+            <div className="flex gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setRejectModalApp(null);
+                  setRejectReasonError(null);
+                }}
+                className="flex-1 py-3 px-4 bg-gray-50 hover:bg-gray-100 text-gray-700 font-bold rounded-2xl text-xs transition-colors border border-gray-100 cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmRejectReason}
+                className="flex-1 py-3 px-4 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-2xl text-xs transition-colors shadow-md shadow-rose-600/10 cursor-pointer"
+              >
+                下一步确认拒绝
+              </button>
+            </div>
+          </motion.div>
+        </motion.div>
+      )}
+      </AnimatePresence>
 
       {/* Dynamic Unified Admin Dialog Overlay */}
       <AnimatePresence>

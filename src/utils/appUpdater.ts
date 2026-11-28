@@ -1,4 +1,4 @@
-import { detectPlatformEnvironment, RuntimeEnvironment } from './platform';
+import { RuntimeEnvironment } from './platform';
 
 export interface PlatformArtifactInfo {
   label: string;
@@ -12,7 +12,25 @@ export interface PlatformArtifactInfo {
   sizeBytes?: number;
 }
 
-export type ManifestSource = 'vercel' | 'github' | 'local';
+export type ManifestSource = 'github' | 'local';
+
+export type UpdateCheckErrorReason =
+  | 'offline'
+  | 'timeout'
+  | 'rate-limit'
+  | 'not-found'
+  | 'invalid-response'
+  | 'network';
+
+export class UpdateCheckError extends Error {
+  reason: UpdateCheckErrorReason;
+
+  constructor(message: string, reason: UpdateCheckErrorReason) {
+    super(message);
+    this.name = 'UpdateCheckError';
+    this.reason = reason;
+  }
+}
 
 export interface VersionManifest {
   appName: string;
@@ -27,6 +45,7 @@ export interface VersionManifest {
   releasePageUrl: string;
   latestReleaseUrl: string;
   manifestSource?: ManifestSource;
+  runtime?: RuntimeEnvironment;
   platforms: {
     android: PlatformArtifactInfo;
     windows: PlatformArtifactInfo;
@@ -40,42 +59,13 @@ export interface VersionManifest {
   };
 }
 
-export interface UpdateCheckResult {
-  currentVersion: string;
-  latestVersion: string;
-  hasUpdate: boolean;
-  swUpdateAvailable: boolean;
-  mandatory: boolean;
-  manifest: VersionManifest;
-  manifestSource: ManifestSource;
-  runtime: RuntimeEnvironment;
-  recommendedActionLabel: string;
-  recommendedDownloadUrl: string;
-  checkedAt: string;
-}
-
 export const CURRENT_APP_VERSION = (import.meta.env.VITE_APP_VERSION || '1.0.0').replace(/^v/i, '');
 export const DEFAULT_GITHUB_REPO = import.meta.env.VITE_GITHUB_REPO || 'Zhoyi011/YuHengGe';
-export const DEFAULT_VERCEL_ORIGIN = 'https://yuhengge.vercel.app';
 
-const DISMISSED_VERSION_KEY = 'yuhengge_dismissed_update_version';
-const FETCH_TIMEOUT_MS = 5000;
+const FETCH_TIMEOUT_MS = 6500;
 
-export function resolveRemoteVersionManifestUrl(): string {
-  const explicitUrl = (import.meta.env.VITE_VERSION_MANIFEST_URL || '').trim();
-  if (explicitUrl) {
-    if (/\.json(\?.*)?$/i.test(explicitUrl)) {
-      return explicitUrl;
-    }
-    return `${explicitUrl.replace(/\/+$/, '')}/version.json`;
-  }
-
-  const apiBase = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
-  if (apiBase) {
-    return `${apiBase}/version.json`;
-  }
-
-  return `${DEFAULT_VERCEL_ORIGIN}/version.json`;
+export function getGitHubReleasesPageUrl(repo = DEFAULT_GITHUB_REPO): string {
+  return `https://github.com/${repo}/releases/latest`;
 }
 
 export function buildFallbackManifest(version = CURRENT_APP_VERSION, repo = DEFAULT_GITHUB_REPO): VersionManifest {
@@ -141,24 +131,6 @@ export function buildFallbackManifest(version = CURRENT_APP_VERSION, repo = DEFA
   };
 }
 
-export function compareSemver(a: string, b: string): number {
-  const parse = (val: string) =>
-    String(val || '0.0.0')
-      .replace(/^v/i, '')
-      .split('-')[0]
-      .split('.')
-      .map((n) => parseInt(n, 10) || 0);
-
-  const pa = parse(a);
-  const pb = parse(b);
-  const len = Math.max(pa.length, pb.length, 3);
-  for (let i = 0; i < len; i += 1) {
-    const diff = (pa[i] || 0) - (pb[i] || 0);
-    if (diff !== 0) return diff > 0 ? 1 : -1;
-  }
-  return 0;
-}
-
 export function formatBytes(bytes?: number): string {
   if (!bytes || bytes <= 0) return '';
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
@@ -179,66 +151,9 @@ interface GitHubReleaseResponse {
   assets?: GitHubAsset[];
 }
 
-function normalizeRemoteManifest(raw: any, source: ManifestSource): VersionManifest | null {
-  if (!raw || typeof raw !== 'object') return null;
-  if (typeof raw.version !== 'string' || !raw.version.trim()) return null;
-  if (!raw.platforms || typeof raw.platforms !== 'object') return null;
-
-  const cleanVersion = raw.version.replace(/^v/i, '').trim();
-  if (!/^\d+\.\d+\.\d+/.test(cleanVersion)) return null;
-
-  const repo = typeof raw.repo === 'string' && raw.repo.trim() ? raw.repo.trim() : DEFAULT_GITHUB_REPO;
-  const defaults = buildFallbackManifest(cleanVersion, repo);
-
-  const mergeArtifact = (
-    incoming: Partial<PlatformArtifactInfo> | undefined,
-    fallback: PlatformArtifactInfo
-  ): PlatformArtifactInfo => ({
-    ...fallback,
-    ...(incoming && typeof incoming === 'object' ? incoming : {}),
-    label: typeof incoming?.label === 'string' && incoming.label.trim() ? incoming.label : fallback.label,
-    filename: typeof incoming?.filename === 'string' && incoming.filename.trim() ? incoming.filename : fallback.filename,
-    downloadUrl:
-      typeof incoming?.downloadUrl === 'string' && /^https?:\/\//i.test(incoming.downloadUrl)
-        ? incoming.downloadUrl
-        : fallback.downloadUrl,
-  });
-
-  return {
-    ...defaults,
-    appName: typeof raw.appName === 'string' && raw.appName.trim() ? raw.appName : defaults.appName,
-    packageName: typeof raw.packageName === 'string' ? raw.packageName : defaults.packageName,
-    version: cleanVersion,
-    versionCode: typeof raw.versionCode === 'number' ? raw.versionCode : defaults.versionCode,
-    releaseTag: typeof raw.releaseTag === 'string' && raw.releaseTag.trim() ? raw.releaseTag : defaults.releaseTag,
-    buildTime: typeof raw.buildTime === 'string' && raw.buildTime.trim() ? raw.buildTime : defaults.buildTime,
-    mandatory: Boolean(raw.mandatory),
-    releaseNotes: typeof raw.releaseNotes === 'string' && raw.releaseNotes.trim() ? raw.releaseNotes.trim() : defaults.releaseNotes,
-    repo,
-    releasePageUrl:
-      typeof raw.releasePageUrl === 'string' && /^https?:\/\//i.test(raw.releasePageUrl)
-        ? raw.releasePageUrl
-        : defaults.releasePageUrl,
-    latestReleaseUrl:
-      typeof raw.latestReleaseUrl === 'string' && /^https?:\/\//i.test(raw.latestReleaseUrl)
-        ? raw.latestReleaseUrl
-        : defaults.latestReleaseUrl,
-    manifestSource: source,
-    platforms: {
-      android: mergeArtifact(raw.platforms.android, defaults.platforms.android),
-      windows: mergeArtifact(raw.platforms.windows, defaults.platforms.windows),
-      linuxAppImage: mergeArtifact(raw.platforms.linuxAppImage, defaults.platforms.linuxAppImage),
-      linuxDeb: mergeArtifact(raw.platforms.linuxDeb, defaults.platforms.linuxDeb),
-      pwa: {
-        ...defaults.platforms.pwa,
-        ...(raw.platforms.pwa && typeof raw.platforms.pwa === 'object' ? raw.platforms.pwa : {}),
-      },
-    },
-  };
-}
-
-function mergeGitHubReleaseIntoManifest(base: VersionManifest, gh: GitHubReleaseResponse): VersionManifest {
-  const ghVersion = (gh.tag_name || '').replace(/^v/i, '').trim();
+function mapGitHubReleaseToManifest(gh: GitHubReleaseResponse, repo = DEFAULT_GITHUB_REPO): VersionManifest {
+  const ghVersion = (gh.tag_name || '').replace(/^v/i, '').trim() || CURRENT_APP_VERSION;
+  const base = buildFallbackManifest(ghVersion, repo);
   const releaseTag = gh.tag_name || base.releaseTag;
   const assets = Array.isArray(gh.assets) ? gh.assets : [];
 
@@ -251,18 +166,16 @@ function mergeGitHubReleaseIntoManifest(base: VersionManifest, gh: GitHubRelease
   const appImage = pick((n) => n.endsWith('.AppImage'));
   const deb = pick((n) => n.endsWith('.deb'));
 
-  const useNewVer = Boolean(ghVersion && compareSemver(ghVersion, base.version) >= 0);
-  const nextVersion = useNewVer ? ghVersion : base.version;
-  const nextNotes = useNewVer && gh.body?.trim() ? gh.body.trim() : base.releaseNotes;
-  const nextMandatory = /\[强制更新\]|\[mandatory\]/i.test(nextNotes) ? true : base.mandatory;
+  const releaseNotes = gh.body?.trim() || base.releaseNotes;
+  const mandatory = /\[强制更新\]|\[mandatory\]/i.test(releaseNotes);
 
   return {
     ...base,
-    version: nextVersion,
-    releaseTag: useNewVer ? releaseTag : base.releaseTag,
+    version: ghVersion,
+    releaseTag,
     buildTime: gh.published_at || base.buildTime,
-    mandatory: nextMandatory,
-    releaseNotes: nextNotes,
+    mandatory,
+    releaseNotes,
     releasePageUrl: gh.html_url || base.releasePageUrl,
     manifestSource: 'github',
     platforms: {
@@ -299,142 +212,100 @@ function mergeGitHubReleaseIntoManifest(base: VersionManifest, gh: GitHubRelease
   };
 }
 
-async function fetchJsonWithTimeout(url: string, headers?: Record<string, string>): Promise<any | null> {
+async function fetchLatestGitHubReleaseStrict(repo = DEFAULT_GITHUB_REPO): Promise<GitHubReleaseResponse> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new UpdateCheckError(
+      '当前设备处于离线状态，无法拉取 GitHub Releases 资源，请联网后重试。',
+      'offline'
+    );
+  }
+
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+
   try {
-    const res = await fetch(url, {
+    const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
       method: 'GET',
       cache: 'no-store',
       signal: controller.signal,
-      headers,
+      headers: {
+        Accept: 'application/vnd.github+json',
+      },
     });
-    if (!res.ok) return null;
+
+    if (!res.ok) {
+      if (res.status === 403 || res.status === 429) {
+        throw new UpdateCheckError(
+          '访问 GitHub Releases 接口过于频繁，请稍后再试或直接前往 GitHub Releases 页面查看。',
+          'rate-limit'
+        );
+      }
+      if (res.status === 404) {
+        throw new UpdateCheckError(
+          '暂未从 GitHub 读取到已发布的 Release 版本信息，可直接前往 GitHub Releases 页面查看。',
+          'not-found'
+        );
+      }
+      throw new UpdateCheckError(
+        `获取 GitHub Releases 信息失败（状态码 ${res.status}），可点击重试或前往 GitHub 页面查看。`,
+        'network'
+      );
+    }
+
     const rawText = await res.text();
     const trimmed = rawText.trimStart();
-    if (!trimmed || trimmed.startsWith('<')) return null;
-    return JSON.parse(rawText);
-  } catch {
-    return null;
+    if (!trimmed || trimmed.startsWith('<')) {
+      throw new UpdateCheckError(
+        'GitHub Releases 返回了非 JSON 响应，请检查网络环境后重试。',
+        'invalid-response'
+      );
+    }
+
+    let parsed: GitHubReleaseResponse;
+    try {
+      parsed = JSON.parse(rawText) as GitHubReleaseResponse;
+    } catch {
+      throw new UpdateCheckError(
+        '解析 GitHub Releases 数据失败，请稍后重试。',
+        'invalid-response'
+      );
+    }
+
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.tag_name !== 'string' || !parsed.tag_name.trim()) {
+      throw new UpdateCheckError(
+        'GitHub Releases 返回的版本号格式无效，请稍后重试。',
+        'invalid-response'
+      );
+    }
+
+    return parsed;
+  } catch (err: any) {
+    if (err instanceof UpdateCheckError) {
+      throw err;
+    }
+    if (err?.name === 'AbortError') {
+      throw new UpdateCheckError(
+        '连接 GitHub Releases 超时，当前显示默认下载链接，可重试或直接前往 GitHub 页面查看。',
+        'timeout'
+      );
+    }
+    throw new UpdateCheckError(
+      '由于网络问题，暂无法直连 GitHub Releases，当前显示默认下载链接。',
+      'network'
+    );
   } finally {
     window.clearTimeout(timer);
   }
 }
 
-async function fetchRemoteVersionManifest(): Promise<VersionManifest | null> {
-  const baseManifestUrl = resolveRemoteVersionManifestUrl();
-  const cacheBustedUrl = `${baseManifestUrl}${baseManifestUrl.includes('?') ? '&' : '?'}t=${Date.now()}`;
-  const data = await fetchJsonWithTimeout(cacheBustedUrl);
-  return normalizeRemoteManifest(data, 'vercel');
-}
-
-async function fetchLocalVersionManifest(): Promise<VersionManifest | null> {
-  const data = await fetchJsonWithTimeout(`./version.json?t=${Date.now()}`);
-  return normalizeRemoteManifest(data, 'local');
-}
-
-async function fetchLatestGitHubRelease(repo: string): Promise<GitHubReleaseResponse | null> {
-  const data = await fetchJsonWithTimeout(`https://api.github.com/repos/${repo}/releases/latest`, {
-    Accept: 'application/vnd.github+json',
-  });
-  if (!data || typeof data !== 'object' || typeof data.tag_name !== 'string') {
-    return null;
-  }
-  return data as GitHubReleaseResponse;
-}
-
-export async function fetchLatestManifest(): Promise<VersionManifest> {
-  // 1. Primary source: Vercel-hosted version.json (fast, high availability, no GitHub rate limit)
-  const remoteManifest = await fetchRemoteVersionManifest();
-  if (remoteManifest) {
-    return remoteManifest;
-  }
-
-  // 2. Fallback: local baseline manifest + GitHub Releases API (only when primary fails/times out/invalid)
-  const fallback = buildFallbackManifest();
-  const localManifest = await fetchLocalVersionManifest();
-  const baseManifest = localManifest ? { ...fallback, ...localManifest, manifestSource: 'local' as const } : fallback;
-
-  const ghRelease = await fetchLatestGitHubRelease(baseManifest.repo || DEFAULT_GITHUB_REPO);
-  if (ghRelease) {
-    return mergeGitHubReleaseIntoManifest(baseManifest, ghRelease);
-  }
-
-  return baseManifest;
-}
-
-export async function checkForAppUpdates(swUpdateAvailable = false): Promise<UpdateCheckResult> {
-  const manifest = await fetchLatestManifest();
-  const env = detectPlatformEnvironment();
-  const remoteNewer = compareSemver(manifest.version, CURRENT_APP_VERSION) > 0;
-
-  let recommendedActionLabel = '刷新应用至最新版';
-  let recommendedDownloadUrl = manifest.latestReleaseUrl;
-
-  switch (env.runtime) {
-    case 'android-apk':
-      recommendedActionLabel = '下载新版 APK 安装包';
-      recommendedDownloadUrl = manifest.platforms.android.downloadUrl;
-      break;
-    case 'windows-desktop':
-      recommendedActionLabel = '下载新版 Windows 安装包 (.exe)';
-      recommendedDownloadUrl = manifest.platforms.windows.downloadUrl;
-      break;
-    case 'linux-desktop':
-      recommendedActionLabel = '下载新版 Linux AppImage';
-      recommendedDownloadUrl = manifest.platforms.linuxAppImage.downloadUrl;
-      break;
-    case 'pwa-standalone':
-    case 'web-browser':
-      recommendedActionLabel = swUpdateAvailable ? '立即刷新应用新版' : '重新加载页面获取新版';
-      recommendedDownloadUrl = manifest.releasePageUrl;
-      break;
-    default:
-      recommendedActionLabel = '前往 Release 查看新版';
-      recommendedDownloadUrl = manifest.releasePageUrl;
-      break;
-  }
-
-  return {
-    currentVersion: CURRENT_APP_VERSION,
-    latestVersion: manifest.version,
-    hasUpdate: remoteNewer || (swUpdateAvailable && !env.isNativeApp && !env.isDesktopApp),
-    swUpdateAvailable,
-    mandatory: Boolean(manifest.mandatory),
-    manifest,
-    manifestSource: manifest.manifestSource || 'local',
-    runtime: env.runtime,
-    recommendedActionLabel,
-    recommendedDownloadUrl,
-    checkedAt: new Date().toISOString(),
-  };
-}
-
-export function isUpdateVersionDismissed(version: string): boolean {
+export async function fetchLatestManifest(options?: { allowFallback?: boolean }): Promise<VersionManifest> {
   try {
-    return window.localStorage.getItem(DISMISSED_VERSION_KEY) === version;
-  } catch {
-    return false;
+    const ghRelease = await fetchLatestGitHubReleaseStrict(DEFAULT_GITHUB_REPO);
+    return mapGitHubReleaseToManifest(ghRelease, DEFAULT_GITHUB_REPO);
+  } catch (err) {
+    if (options?.allowFallback) {
+      return buildFallbackManifest(CURRENT_APP_VERSION, DEFAULT_GITHUB_REPO);
+    }
+    throw err;
   }
-}
-
-export function dismissUpdateVersion(version: string): void {
-  try {
-    window.localStorage.setItem(DISMISSED_VERSION_KEY, version);
-  } catch {
-    // ignore storage errors
-  }
-}
-
-export async function applyWebOrPwaUpdate(): Promise<void> {
-  const swHook = (window as unknown as { __yuhenggeUpdateSW?: (reloadPage?: boolean) => Promise<void> }).__yuhenggeUpdateSW;
-  if (typeof swHook === 'function') {
-    await swHook(true);
-    return;
-  }
-  if ('serviceWorker' in navigator) {
-    const regs = await navigator.serviceWorker.getRegistrations();
-    await Promise.all(regs.map((r) => r.update()));
-  }
-  window.location.reload();
 }

@@ -12,6 +12,8 @@ import {
   CheckCircle2,
   Loader2,
   Share,
+  WifiOff,
+  RefreshCw,
 } from 'lucide-react';
 import { detectPlatformEnvironment, openDownloadUrl, RecommendedPlatformKey } from '../utils/platform';
 import {
@@ -45,28 +47,29 @@ interface DownloadOptionItem {
 export default function DownloadCenterModal({ isOpen, onClose }: DownloadCenterModalProps) {
   const [manifest, setManifest] = useState<VersionManifest>(() => buildFallbackManifest());
   const [loading, setLoading] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [pwaNotice, setPwaNotice] = useState<string | null>(null);
   const env = useMemo(() => detectPlatformEnvironment(), [isOpen]);
   const { canPromptInstall, isIOS, isStandalone, promptInstall } = usePWAInstall();
 
+  const syncFromGitHub = React.useCallback(async () => {
+    setLoading(true);
+    setFetchError(null);
+    try {
+      const data = await fetchLatestManifest({ allowFallback: false });
+      setManifest(data);
+    } catch (err: any) {
+      setFetchError(err?.message || '由于网络原因，暂无法从 GitHub 获取最新版本信息，当前显示默认下载入口。');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!isOpen) return;
-    let active = true;
-    setLoading(true);
     setPwaNotice(null);
-
-    fetchLatestManifest()
-      .then((data) => {
-        if (active) setManifest(data);
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [isOpen]);
+    void syncFromGitHub();
+  }, [isOpen, syncFromGitHub]);
 
   const handlePwaAction = async () => {
     if (isStandalone) {
@@ -202,7 +205,24 @@ export default function DownloadCenterModal({ isOpen, onClose }: DownloadCenterM
               {loading && (
                 <div className="flex items-center gap-2 text-xs text-indigo-600 font-semibold bg-indigo-50/50 px-3.5 py-2 rounded-xl border border-indigo-100">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  <span>正在同步最新版本与多端下载资源...</span>
+                  <span>正在从 GitHub Releases 同步最新版本与多端下载资源...</span>
+                </div>
+              )}
+
+              {!loading && fetchError && (
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-amber-800 bg-amber-50/80 px-3.5 py-2.5 rounded-xl border border-amber-200/80">
+                  <div className="flex items-start gap-2">
+                    <WifiOff className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span className="leading-relaxed">{fetchError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void syncFromGitHub()}
+                    className="inline-flex items-center gap-1 self-end sm:self-center shrink-0 px-3 py-1.5 rounded-lg bg-white hover:bg-amber-100/70 text-amber-900 border border-amber-200 font-bold text-[11px] transition-colors cursor-pointer"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>重新检测</span>
+                  </button>
                 </div>
               )}
 

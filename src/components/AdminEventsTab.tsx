@@ -4,6 +4,7 @@ import { db } from '../firebase';
 import { CampaignEvent } from '../types';
 import { Plus, Trash2, Calendar, Award, Compass, Check, X, Megaphone, Trophy, Sparkles, Loader2 } from 'lucide-react';
 import ConfirmModal from './ConfirmModal';
+import { showAppToast } from '../utils/toast';
 
 export default function AdminEventsTab() {
   const [events, setEvents] = useState<CampaignEvent[]>([]);
@@ -48,7 +49,7 @@ export default function AdminEventsTab() {
   const handleCreateEvent = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim() || !description.trim() || !rules.trim() || !startDate || !endDate || !rewards.trim()) {
-      alert("请填写所有必填字段噢！");
+      showAppToast("请填写所有必填字段噢！", "warning");
       return;
     }
 
@@ -69,7 +70,7 @@ export default function AdminEventsTab() {
       };
 
       await addDoc(collection(db, 'campaign_events'), payload);
-      alert("站内活动发布成功！🎉 已向全站读者/作者广播！");
+      showAppToast("站内活动发布成功！🎉 已向全站读者/作者广播！", "success");
       
       // Reset form
       setTitle('');
@@ -81,7 +82,7 @@ export default function AdminEventsTab() {
       setShowForm(false);
     } catch (err: any) {
       console.error("Failed to create campaign event:", err);
-      alert("发布活动失败: " + err.message);
+      showAppToast("发布活动失败: " + err.message, "error");
     } finally {
       setSubmitting(false);
     }

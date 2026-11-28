@@ -4,9 +4,9 @@ import { db, handleFirestoreError, OperationType } from '../firebase';
 import { AppUser } from '../types';
 import ImageUploader from './ImageUploader';
 import { mongoClient, MongoUserDoc } from '../lib/mongoClient';
-import { Save, User, Calendar, ShieldCheck, Check, ArrowLeft, Loader2, RefreshCw, Sparkles, Crop } from 'lucide-react';
-import { CURRENT_APP_VERSION } from '../utils/appUpdater';
-import { detectPlatformEnvironment } from '../utils/platform';
+import { Save, User, Calendar, ShieldCheck, Check, ArrowLeft, Loader2, ExternalLink, Sparkles, Crop } from 'lucide-react';
+import { CURRENT_APP_VERSION, getGitHubReleasesPageUrl } from '../utils/appUpdater';
+import { detectPlatformEnvironment, openDownloadUrl } from '../utils/platform';
 import DownloadCenterButton from './DownloadCenterButton';
 import { motion, AnimatePresence } from 'motion/react';
 import ImageCropper from './ImageCropper';
@@ -14,19 +14,13 @@ import ImageCropper from './ImageCropper';
 interface SettingsProps {
   user: AppUser | null;
   onBack: () => void;
-  onCheckUpdates?: () => Promise<void> | void;
   onOpenDownloads?: () => void;
-  checkingUpdates?: boolean;
-  updateFeedback?: string | null;
 }
 
 export default function Settings({
   user,
   onBack,
-  onCheckUpdates,
   onOpenDownloads,
-  checkingUpdates = false,
-  updateFeedback = null,
 }: SettingsProps) {
   const [username, setUsername] = useState('');
   const [avatar, setAvatar] = useState('');
@@ -280,7 +274,7 @@ export default function Settings({
             />
           </div>
 
-          {/* Client Version & Update Check */}
+          {/* Client Version & GitHub Releases */}
           <div className="bg-gray-50/55 p-4 rounded-2xl border border-gray-100/80 space-y-3 text-left">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="space-y-0.5">
@@ -293,17 +287,14 @@ export default function Settings({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {onCheckUpdates && (
-                  <button
-                    type="button"
-                    onClick={() => onCheckUpdates()}
-                    disabled={checkingUpdates}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-gray-200 bg-white hover:border-indigo-500 hover:text-indigo-600 text-gray-700 text-[11px] font-bold rounded-lg transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdates ? 'animate-spin' : ''}`} />
-                    <span>{checkingUpdates ? '检查中...' : '检查更新'}</span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => openDownloadUrl(getGitHubReleasesPageUrl())}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-gray-200 bg-white hover:border-indigo-500 hover:text-indigo-600 text-gray-700 text-[11px] font-bold rounded-lg transition-colors cursor-pointer"
+                >
+                  <span>GitHub Releases</span>
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </button>
                 {onOpenDownloads && (
                   <DownloadCenterButton
                     variant="settings"
@@ -312,11 +303,6 @@ export default function Settings({
                 )}
               </div>
             </div>
-            {updateFeedback && (
-              <p className="text-[11px] text-indigo-700 bg-indigo-50/70 border border-indigo-100 rounded-xl px-3 py-2 font-medium">
-                {updateFeedback}
-              </p>
-            )}
           </div>
 
           {/* Verified tag */}

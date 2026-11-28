@@ -3,6 +3,7 @@ import { collection, query, where, getDocs, addDoc, doc, updateDoc, arrayUnion, 
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { AppUser, Booklist, Post, Bookmark } from '../types';
 import { Plus, Search, BookOpen, Heart, User, Calendar, Trash2, Check, X, Bookmark as BookmarkIcon, List, Sparkles, ChevronRight } from 'lucide-react';
+import { showAppToast } from '../utils/toast';
 
 interface BooklistsSectionProps {
   user: AppUser | null;
@@ -81,15 +82,15 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
   const handleCreateBooklist = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user) {
-      alert("请先登录再创建书单。");
+      showAppToast("请先登录再创建书单。", "warning");
       return;
     }
     if (!newTitle.trim()) {
-      alert("请输入书单标题。");
+      showAppToast("请输入书单标题。", "warning");
       return;
     }
     if (selectedPostIds.length === 0) {
-      alert("书单中至少需要添加一篇文章噢。");
+      showAppToast("书单中至少需要添加一篇文章噢。", "warning");
       return;
     }
 
@@ -117,7 +118,7 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
       };
 
       await addDoc(collection(db, 'booklists'), payload);
-      alert("书单创建成功！已向社区公开分享 ✨");
+      showAppToast("书单创建成功！已向社区公开分享 ✨", "success");
       
       // Reset
       setNewTitle('');
@@ -126,14 +127,14 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
       setIsCreating(false);
     } catch (err: any) {
       console.error("Failed to create booklist:", err);
-      alert("创建书单失败: " + (err?.message || "网络异常或权限配置生效中，请稍后重试"));
+      showAppToast("创建书单失败: " + (err?.message || "网络异常或权限配置生效中，请稍后重试"), "error");
     }
   };
 
   // Like / Unlike booklist
   const handleLikeBooklist = async (booklistId: string, currentLikers: string[] = []) => {
     if (!user) {
-      alert("请登录后再点赞推荐书单。");
+      showAppToast("请登录后再点赞推荐书单。", "warning");
       return;
     }
 
@@ -154,7 +155,7 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
       }
     } catch (err: any) {
       console.error("Failed to like booklist:", err);
-      alert("操作失败: " + (err?.message || "网络异常，请重试"));
+      showAppToast("操作失败: " + (err?.message || "网络异常，请重试"), "error");
     }
   };
 

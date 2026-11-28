@@ -1,4 +1,6 @@
 import { GoogleAuthProvider, signInWithPopup } from 'firebase/auth';
+import { Capacitor } from '@capacitor/core';
+import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import { auth } from '../firebase';
 import { Post } from '../types';
 
@@ -13,11 +15,63 @@ export function setDriveAccessToken(token: string | null) {
   driveAccessToken = token;
 }
 
+function isDriveAuthCancelled(err: any): boolean {
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === 'auth/popup-closed-by-user' ||
+    code === 'auth/cancelled-popup-request' ||
+    code === 'auth/user-cancelled' ||
+    msg.includes('canceled') ||
+    msg.includes('cancelled') ||
+    msg.includes('user_canceled') ||
+    msg.includes('16:') ||
+    msg.includes('12501')
+  );
+}
+
 /**
- * Initiates Google OAuth Popup specifically requesting the drive.file scope.
- * This will authorize this app to manage files and folders it creates in the user's Drive.
+ * Initiates Google OAuth specifically requesting the drive.file scope.
+ * Uses native Google OAuth on Capacitor Android APK (avoiding WebView 403 disallowed_useragent)
+ * and Firebase signInWithPopup on Web / PWA / Electron.
  */
 export async function connectGoogleDrive(): Promise<string> {
+  let isNative = false;
+  try {
+    isNative = Capacitor.isNativePlatform();
+  } catch {
+    isNative = false;
+  }
+
+  if (isNative) {
+    try {
+      // useCredentialManager: false ensures the Android plugin invokes GoogleAuthUtil.getToken
+      // for the requested drive.file scope instead of returning a null accessToken.
+      // skipNativeAuth: true avoids mutating the current native FirebaseAuth session.
+      const result = await FirebaseAuthentication.signInWithGoogle({
+        skipNativeAuth: true,
+        useCredentialManager: false,
+        scopes: ['https://www.googleapis.com/auth/drive.file'],
+      });
+      const token = result?.credential?.accessToken;
+      if (!token) {
+        throw new Error('未能从 Android 原生 Google 授权中获取到云端硬盘访问令牌，请确认已允许 Google Drive 权限并稍后重试。');
+      }
+      setDriveAccessToken(token);
+      return token;
+    } catch (error: any) {
+      console.error('Native Google Drive auth error:', error);
+      if (isDriveAuthCancelled(error)) {
+        throw new Error('您已取消 Google Drive 授权。');
+      }
+      const errText = `${error?.code || ''} ${error?.message || ''}`;
+      if (errText.includes('10:') || errText.includes('DEVELOPER_ERROR')) {
+        throw new Error('Android 原生 Google 授权签名不匹配，请核对 Firebase 包名（com.secret.reading）与 SHA-1 / SHA-256 指纹配置。');
+      }
+      throw error;
+    }
+  }
+
   const provider = new GoogleAuthProvider();
   provider.addScope('https://www.googleapis.com/auth/drive.file');
   provider.setCustomParameters({ prompt: 'select_account' });
@@ -35,6 +89,9 @@ export async function connectGoogleDrive(): Promise<string> {
     return token;
   } catch (error: any) {
     console.error('Google Drive auth error:', error);
+    if (isDriveAuthCancelled(error)) {
+      throw new Error('您已取消 Google Drive 授权。');
+    }
     throw error;
   }
 }

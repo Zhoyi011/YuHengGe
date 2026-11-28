@@ -5,6 +5,7 @@ import { AppUser, Post, Follow, Series } from '../types';
 import { ArrowLeft, User, Calendar, BookOpen, Clock, Shield, Heart, Eye, MessageSquare, Loader2, Bookmark, CheckCircle2, X, Sparkles, Trash2, Layers, AlertTriangle, ShieldAlert, Check, ChevronRight, Filter, AlertCircle } from 'lucide-react';
 import ImageWrapper from './ImageWrapper';
 import { motion, AnimatePresence } from 'motion/react';
+import { showAppToast } from '../utils/toast';
 
 interface AuthorProfileProps {
   authorId: string;
@@ -231,7 +232,7 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
       }
     } catch (err: any) {
       console.error("Failed to toggle follow:", err);
-      alert("操作失败：" + (err.message || String(err)));
+      showAppToast("操作失败：" + (err.message || String(err)), "error");
     } finally {
       setFollowingLoading(false);
     }
@@ -1101,7 +1102,7 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                         showToast("🗑️ 已彻底销毁该合集及旗下全部关联博文！");
                       } else if (deleteOption === 'manage') {
                         if (selectedChaptersToRemove.length === 0) {
-                          alert("请至少勾选一篇需要移出系列的博文章节");
+                          showAppToast("请至少勾选一篇需要移出系列的博文章节", "warning");
                           setIsDeletingSeries(false);
                           return;
                         }
@@ -1129,7 +1130,7 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                       setDeleteSeriesTarget(null);
                     } catch (err: any) {
                       console.error("Failed to delete series:", err);
-                      alert("操作失败：" + (err.message || String(err)));
+                      showAppToast("操作失败：" + (err.message || String(err)), "error");
                     } finally {
                       setIsDeletingSeries(false);
                     }

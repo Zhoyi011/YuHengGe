@@ -106,26 +106,25 @@ export default defineConfig(({ mode }) => {
       rollupOptions: {
         output: {
           manualChunks(id) {
-            if (id.includes('node_modules')) {
-              if (id.includes('react') || id.includes('react-dom')) {
-                return 'vendor-react';
-              }
-              if (id.includes('firebase')) {
-                return 'vendor-firebase';
-              }
-              if (id.includes('motion')) {
-                return 'vendor-motion';
-              }
-              if (id.includes('lucide-react')) {
-                return 'vendor-lucide';
-              }
-              if (id.includes('opencc-js')) {
-                return 'vendor-opencc';
-              }
-              if (id.includes('react-markdown')) {
-                return 'vendor-markdown';
-              }
-              return 'vendor-misc';
+            if (!id.includes('node_modules')) return;
+
+            if (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)) {
+              return 'vendor-react';
+            }
+            if (/[\\/]node_modules[\\/](@?firebase)[\\/]/.test(id)) {
+              return 'vendor-firebase';
+            }
+            if (/[\\/]node_modules[\\/](motion|framer-motion|motion-dom|motion-utils)[\\/]/.test(id)) {
+              return 'vendor-motion';
+            }
+            if (/[\\/]node_modules[\\/]lucide-react[\\/]/.test(id)) {
+              return 'vendor-lucide';
+            }
+            if (/[\\/]node_modules[\\/]opencc-js[\\/]/.test(id)) {
+              return 'vendor-opencc';
+            }
+            if (/[\\/]node_modules[\\/]react-markdown[\\/]/.test(id)) {
+              return 'vendor-markdown';
             }
           },
           chunkFileNames: 'assets/[name]-[hash].js',

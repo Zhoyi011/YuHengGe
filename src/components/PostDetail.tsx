@@ -10,7 +10,7 @@ import { ArrowLeft, Heart, Calendar, User, Trash2, Edit, Loader2, Sparkles, Aler
 import ImageWrapper, { isSaveDataEnabled } from './ImageWrapper';
 import { safeLocalStorage } from '../utils/safeStorage';
 import { getDriveAccessToken, connectGoogleDrive, searchOrCreateFolder, backupPostToDrive } from '../utils/googleDrive';
-import { getApiBaseUrl, postApiJson } from '../utils/apiClient';
+import { buildPostShareUrl, getApiBaseUrl, postApiJson } from '../utils/apiClient';
 import { Capacitor } from '@capacitor/core';
 import { motion, AnimatePresence } from 'motion/react';
 
@@ -1683,7 +1683,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
 
   const handleCopyLink = async () => {
     if (!post) return;
-    const shareUrl = `https://secret-reading.vercel.app/${encodeURIComponent(post.authorName)}/${post.shortId || ''}`;
+    const shareUrl = buildPostShareUrl(post.authorName, post.shortId);
     try {
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         await navigator.clipboard.writeText(shareUrl);

@@ -11,6 +11,7 @@ import { evaluateUserAchievements } from '../utils/readingTime';
 import { performDailyCheckIn, getLocalDateString } from '../utils/checkInHelper';
 import BooklistsSection from './BooklistsSection';
 import ConfirmModal from './ConfirmModal';
+import { showAppToast } from '../utils/toast';
 
 interface HomeProps {
   user: AppUser | null;
@@ -241,16 +242,16 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
   // Streak Check-In action
   const handleCheckIn = async () => {
     if (!user) {
-      alert("请先登录再参与每日阅读打卡。");
+      showAppToast("请先登录再参与每日阅读打卡。", "warning");
       return;
     }
     setCheckingIn(true);
     try {
       const res = await performDailyCheckIn(user);
-      alert(res.message);
+      showAppToast(res.message, "success");
     } catch (error: any) {
       console.error("Check-in failed:", error);
-      alert("打卡失败: " + (error?.message || "网络异常，请重试"));
+      showAppToast("打卡失败: " + (error?.message || "网络异常，请重试"), "error");
     } finally {
       setCheckingIn(false);
     }
@@ -292,7 +293,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
   // Handle CP Vote
   const handleVoteCP = async (candidateId: string) => {
     if (!user) {
-      alert("请先登录再参与投票。");
+      showAppToast("请先登录再参与投票。", "warning");
       return;
     }
     if (!cpPoll) return;
@@ -305,7 +306,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
 
       const hasVotedInDoc = cpPoll.candidates.some(cand => cand.voters && cand.voters.includes(user.firebaseUid));
       if (existingLogSnap.exists() || hasVotedInDoc) {
-        alert("您本月已经投过票啦！每个主题限投一票。💖");
+        showAppToast("您本月已经投过票啦！每个主题限投一票。💖", "warning");
         return;
       }
 
@@ -338,10 +339,10 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
         votedAt: new Date().toISOString()
       });
 
-      alert("投票成功！感谢您为您喜爱的同人CP助力！🎉");
+      showAppToast("投票成功！感谢您为您喜爱的同人CP助力！🎉", "success");
     } catch (err: any) {
       console.error("Voting failed:", err);
-      alert("投票失败: " + (err?.message || "网络异常，请重试"));
+      showAppToast("投票失败: " + (err?.message || "网络异常，请重试"), "error");
     } finally {
       setVotingId(null);
     }
@@ -380,12 +381,12 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
 
   const handleJoinCampaign = async (eventId: string, currentParticipants: string[] = []) => {
     if (!user) {
-      alert("请先登录再报名参与活动。");
+      showAppToast("请先登录再报名参与活动。", "warning");
       return;
     }
 
     if (currentParticipants.includes(user.firebaseUid)) {
-      alert("您已经报名参与这个活动啦！快行动起来吧 ✨");
+      showAppToast("您已经报名参与这个活动啦！快行动起来吧 ✨", "info");
       return;
     }
 
@@ -395,10 +396,10 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
         participants: arrayUnion(user.firebaseUid),
         participantCount: increment(1)
       });
-      alert("报名成功！快去更新博文或阅读打卡挑战自己吧！🎁");
+      showAppToast("报名成功！快去更新博文或阅读打卡挑战自己吧！🎁", "success");
     } catch (err: any) {
       console.error("Failed to register for campaign event:", err);
-      alert("报名失败: " + err.message);
+      showAppToast("报名失败: " + err.message, "error");
     }
   };
 
@@ -407,7 +408,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
     e.preventDefault();
     if (!user) return;
     if (!newBountyTitle.trim() || !newBountyDesc.trim()) {
-      alert("请输入求文主题与详细描述。");
+      showAppToast("请输入求文主题与详细描述。", "warning");
       return;
     }
 
@@ -431,10 +432,10 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
       setNewBountyDesc('');
       setNewBountyPoints(50);
       setShowBountyModal(false);
-      alert("发布求文悬赏成功！期待优秀的作者们接单~ 🎨");
+      showAppToast("发布求文悬赏成功！期待优秀的作者们接单~ 🎨", "success");
     } catch (err) {
       console.error("Failed to post bounty:", err);
-      alert("发布失败，请重试。");
+      showAppToast("发布失败，请重试。", "error");
     } finally {
       setBountySubmitting(false);
     }
@@ -445,7 +446,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
     e.preventDefault();
     if (!user || !claimingBountyId) return;
     if (!claimTitle.trim() || !claimComment.trim()) {
-      alert("请输入应征作品标题与简短自荐语。");
+      showAppToast("请输入应征作品标题与简短自荐语。", "warning");
       return;
     }
 
@@ -476,10 +477,10 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
       setClaimLink('');
       setClaimComment('');
       setClaimingBountyId(null);
-      alert("提交接单应征成功！已通知发布人进行审核评选。✨");
+      showAppToast("提交接单应征成功！已通知发布人进行审核评选。✨", "success");
     } catch (err) {
       console.error("Failed to submit claim:", err);
-      alert("接单失败，请重试。");
+      showAppToast("接单失败，请重试。", "error");
     } finally {
       setClaimSubmitting(false);
     }
@@ -492,7 +493,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
     if (!bounty) return;
 
     if (bounty.userId !== user.firebaseUid && user.role !== 'owner') {
-      alert("只有该悬赏的发布者可以选定中选作品。");
+      showAppToast("只有该悬赏的发布者可以选定中选作品。", "warning");
       return;
     }
 
@@ -510,10 +511,10 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
         status: 'claimed'
       });
 
-      alert("成功选定并揭榜！悬赏任务已圆满达成！🎉");
+      showAppToast("成功选定并揭榜！悬赏任务已圆满达成！🎉", "success");
     } catch (err) {
       console.error("Failed to accept claim:", err);
-      alert("操作失败，请重试。");
+      showAppToast("操作失败，请重试。", "error");
     }
   };
 
@@ -1580,7 +1581,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                 <button
                   onClick={() => {
                     if (!user) {
-                      alert("请先登录。");
+                      showAppToast("请先登录。", "warning");
                       return;
                     }
                     setShowBountyModal(true);
@@ -1720,7 +1721,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                         <button
                           onClick={() => {
                             if (!user) {
-                              alert("请先登录。");
+                              showAppToast("请先登录。", "warning");
                               return;
                             }
                             setClaimingBountyId(bounty.id);

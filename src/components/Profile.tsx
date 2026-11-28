@@ -9,6 +9,7 @@ import { performDailyCheckIn, getLocalDateString } from '../utils/checkInHelper'
 import { getDriveAccessToken, connectGoogleDrive, searchOrCreateFolder, backupPostToDrive } from '../utils/googleDrive';
 import { motion, AnimatePresence } from 'motion/react';
 import ConfirmModal from './ConfirmModal';
+import { showAppToast } from '../utils/toast';
 
 interface ProfileProps {
   user: AppUser | null;
@@ -68,9 +69,9 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
     setIsCheckingIn(true);
     try {
       const res = await performDailyCheckIn(user);
-      alert(res.message);
+      showAppToast(res.message, "success");
     } catch (err: any) {
-      alert("打卡失败: " + (err?.message || "网络异常"));
+      showAppToast("打卡失败: " + (err?.message || "网络异常"), "error");
     } finally {
       setIsCheckingIn(false);
     }
@@ -109,7 +110,7 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
     e.preventDefault();
     if (!user) return;
     if (!applyBio.trim()) {
-      alert("请输入申请理由");
+      showAppToast("请输入申请理由", "warning");
       return;
     }
     setIsSubmittingApp(true);
@@ -146,11 +147,11 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
       });
       await Promise.all(notifyPromises);
 
-      alert("申请提交成功！站长将会在24小时内为您审核。");
+      showAppToast("申请提交成功！站长将会在24小时内为您审核。", "success");
       setShowApplyModal(false);
     } catch (err: any) {
       console.error("Failed to submit application:", err);
-      alert("申请提交失败: " + err.message);
+      showAppToast("申请提交失败: " + err.message, "error");
     } finally {
       setIsSubmittingApp(false);
     }

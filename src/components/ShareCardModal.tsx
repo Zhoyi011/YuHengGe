@@ -1,6 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { X, Download, Copy, Check, Sparkles, Image as ImageIcon, Type, HelpCircle, ShieldAlert, Key } from 'lucide-react';
+import { buildPostShareUrl } from '../utils/apiClient';
+import { detectPlatformEnvironment } from '../utils/platform';
+import { showAppToast } from '../utils/toast';
 
 interface ShareCardModalProps {
   isOpen: boolean;
@@ -263,7 +266,7 @@ export default function ShareCardModal({ isOpen, onClose, post }: ShareCardModal
     ctx.font = 'bold 12px "Inter", "PingFang SC", system-ui, sans-serif';
     ctx.fillText('加入「私密阅读」获得高阶阅读权', 45, footerY);
 
-    const shareUrl = `${window.location.origin}/${encodeURIComponent(post.authorName)}/${post.shortId || ''}`;
+    const shareUrl = buildPostShareUrl(post.authorName, post.shortId);
     ctx.fillStyle = isDark ? '#64748b' : '#64748b';
     ctx.font = '9px "JetBrains Mono", monospace';
     
@@ -404,18 +407,60 @@ export default function ShareCardModal({ isOpen, onClose, post }: ShareCardModal
     return currentY + lineHeight;
   };
 
-  const handleDownload = () => {
+  const dataUrlToBlob = (dataUrl: string): Blob => {
+    const [header, base64] = dataUrl.split(',');
+    const mimeMatch = header.match(/data:([^;]+);/);
+    const mime = mimeMatch ? mimeMatch[1] : 'image/png';
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  };
+
+  const handleDownload = async () => {
     if (!previewUrl) return;
-    const link = document.createElement('a');
-    link.download = `${post.title || 'post'}_分享卡片.png`;
-    link.href = previewUrl;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    const filename = `${(post.title || 'post').replace(/[\/\\?%*:|"<>]/g, '_')}_分享卡片.png`;
+    const env = detectPlatformEnvironment();
+
+    try {
+      const blob = dataUrlToBlob(previewUrl);
+
+      if (env.isNativeApp) {
+        const file = new File([blob], filename, { type: 'image/png' });
+        if (
+          typeof navigator !== 'undefined' &&
+          typeof navigator.share === 'function' &&
+          navigator.canShare?.({ files: [file] })
+        ) {
+          await navigator.share({
+            files: [file],
+            title: post.title,
+            text: `${post.title} - 欲衡阁分享卡片`,
+          });
+          return;
+        }
+        showAppToast('已生成分享卡片，请长按左侧预览图片保存或系统截屏保存。', 'info');
+        return;
+      }
+
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.download = filename;
+      link.href = blobUrl;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return;
+      showAppToast('保存图片失败，请长按预览图片或右键另存为。', 'warning');
+    }
   };
 
   const handleCopyLink = async () => {
-    const shareUrl = `${window.location.origin}/${encodeURIComponent(post.authorName)}/${post.shortId || ''}`;
+    const shareUrl = buildPostShareUrl(post.authorName, post.shortId);
     try {
       await navigator.clipboard.writeText(shareUrl);
       setCopiedLink(true);
