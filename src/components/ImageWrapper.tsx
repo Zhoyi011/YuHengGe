@@ -251,11 +251,17 @@ export default function ImageWrapper({
           setIsExpanded(false);
         }
       };
+      const handleNativeBack = (e: Event) => {
+        e.preventDefault();
+        setIsExpanded(false);
+      };
       window.addEventListener('keydown', handleKeyDown);
+      window.addEventListener('yuhengge:back-button', handleNativeBack);
 
       return () => {
         document.body.style.overflow = originalOverflow;
         window.removeEventListener('keydown', handleKeyDown);
+        window.removeEventListener('yuhengge:back-button', handleNativeBack);
       };
     }
   }, [isExpanded]);

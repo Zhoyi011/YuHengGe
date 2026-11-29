@@ -1,9 +1,11 @@
 import express from "express";
+import http from "node:http";
 import path from "path";
 import dotenv from "dotenv";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
 import { applyApiCors } from "./api/_cors";
+import { sanitizeChangelogBatches, summarizeChangelogWithFallback } from "./api/_changelogAi";
 
 dotenv.config();
 
@@ -401,19 +403,83 @@ ${safeContent || "（正文尚未展开，请结合系列设定与原标题构�
   }
 });
 
+// AI Changelog Summarizer Endpoint (shares model fallback chain with Vercel)
+app.post("/api/changelog/summarize", async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({
+        error: "服务端尚未配置 GEMINI_API_KEY，当前以原始更新记录展示。",
+      });
+    }
+
+    const batches = sanitizeChangelogBatches(req.body?.batches);
+    if (batches.length === 0) {
+      return res.status(400).json({ error: "缺少可转换的版本更新记录。" });
+    }
+
+    const result = await summarizeChangelogWithFallback(process.env.GEMINI_API_KEY, batches);
+    return res.json(result);
+  } catch (error: any) {
+    console.error("AI Changelog Summarize Error:", error);
+    return res.status(502).json({
+      error: error?.message || "AI 转换更新日志暂时不可用，已自动切换为原始更新记录。",
+    });
+  }
+});
+
 // Ensure unknown /api/* requests return JSON instead of SPA index.html
 app.use("/api", (_req, res) => {
   res.status(404).json({ error: "API 接口不存在或后端尚未更新。" });
 });
 
 // Configure Vite middleware for development or Static Serving for production
-async function setupVite() {
+async function setupVite(httpServer: http.Server) {
   if (process.env.NODE_ENV !== "production") {
-    console.log("Starting server in DEVELOPMENT mode with Vite Middleware...");
+    const hmrDisabled = process.env.DISABLE_HMR === "true";
+    console.log(
+      `Starting server in DEVELOPMENT mode with Vite Middleware (HMR ${hmrDisabled ? "disabled" : "enabled"})...`
+    );
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: hmrDisabled ? false : { server: httpServer },
+      },
       appType: "spa",
     });
+
+    if (hmrDisabled) {
+      app.get("/@vite/client", async (_req, res, next) => {
+        try {
+          const transformed = await vite.transformRequest("/@vite/client");
+          if (transformed?.code) {
+            const startMarker = "const transport = normalizeModuleRunnerTransport(";
+            const endMarker = "let willUnload = false;";
+            const startIdx = transformed.code.indexOf(startMarker);
+            const endIdx = transformed.code.indexOf(endMarker);
+
+            let patched = transformed.code;
+            if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+              const noopTransport =
+                "const transport = normalizeModuleRunnerTransport({\n" +
+                "  async connect() {},\n" +
+                "  async disconnect() {},\n" +
+                "  send() {},\n" +
+                "});\n";
+              patched =
+                transformed.code.slice(0, startIdx) +
+                noopTransport +
+                transformed.code.slice(endIdx);
+            }
+            res.status(200).type("application/javascript; charset=utf-8").send(patched);
+            return;
+          }
+        } catch {
+          // Fall back to default Vite middleware on error
+        }
+        next();
+      });
+    }
+
     app.use(vite.middlewares);
   } else {
     console.log("Starting server in PRODUCTION mode serving built assets...");
@@ -434,8 +500,10 @@ async function setupVite() {
   }
 }
 
-setupVite().then(() => {
-  app.listen(PORT, "0.0.0.0", () => {
+const httpServer = http.createServer(app);
+
+setupVite(httpServer).then(() => {
+  httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(`[Full-Stack Server] Server running at http://localhost:${PORT}`);
   });
 });

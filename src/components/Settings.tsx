@@ -4,9 +4,10 @@ import { db, handleFirestoreError, OperationType } from '../firebase';
 import { AppUser } from '../types';
 import ImageUploader from './ImageUploader';
 import { mongoClient, MongoUserDoc } from '../lib/mongoClient';
-import { Save, User, Calendar, ShieldCheck, Check, ArrowLeft, Loader2, ExternalLink, Sparkles, Crop } from 'lucide-react';
+import { Save, User, Calendar, ShieldCheck, Check, ArrowLeft, Loader2, ExternalLink, Sparkles, Crop, History } from 'lucide-react';
 import { CURRENT_APP_VERSION, getGitHubReleasesPageUrl } from '../utils/appUpdater';
 import { detectPlatformEnvironment, openDownloadUrl } from '../utils/platform';
+import { safeLocalStorage } from '../utils/safeStorage';
 import DownloadCenterButton from './DownloadCenterButton';
 import { motion, AnimatePresence } from 'motion/react';
 import ImageCropper from './ImageCropper';
@@ -15,12 +16,14 @@ interface SettingsProps {
   user: AppUser | null;
   onBack: () => void;
   onOpenDownloads?: () => void;
+  onOpenChangelog?: () => void;
 }
 
 export default function Settings({
   user,
   onBack,
   onOpenDownloads,
+  onOpenChangelog,
 }: SettingsProps) {
   const [username, setUsername] = useState('');
   const [avatar, setAvatar] = useState('');
@@ -246,8 +249,8 @@ export default function Settings({
               <button
                 type="button"
                 onClick={() => {
-                  localStorage.removeItem('r18_warning_dismiss_date');
-                  localStorage.removeItem('r18_warning_dismiss_permanent');
+                  safeLocalStorage.removeItem('r18_warning_dismiss_date');
+                  safeLocalStorage.removeItem('r18_warning_dismiss_permanent');
                   setResetSuccess(true);
                   setTimeout(() => setResetSuccess(false), 2000);
                 }}
@@ -287,6 +290,16 @@ export default function Settings({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {onOpenChangelog && (
+                  <button
+                    type="button"
+                    onClick={onOpenChangelog}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-indigo-200 bg-indigo-50/60 hover:bg-indigo-100/70 text-indigo-700 text-[11px] font-bold rounded-lg transition-colors cursor-pointer"
+                  >
+                    <History className="h-3.5 w-3.5" />
+                    <span>查看历史更新</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => openDownloadUrl(getGitHubReleasesPageUrl())}

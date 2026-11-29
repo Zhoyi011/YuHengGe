@@ -151,7 +151,7 @@ export default function Onboarding({ user, onComplete }: OnboardingProps) {
                 <BookOpen className="h-5.5 w-5.5" />
               </div>
               <h2 className="text-2xl font-extrabold text-gray-900 tracking-tight font-display">
-                欢迎加入「私密阅读」专栏
+                欢迎加入「欲衡阁」专栏
               </h2>
               <p className="text-xs text-gray-500 font-medium font-sans">
                 这是一个专注提供全能排版、纯净阅读、及随笔发表的个人数字图书馆。

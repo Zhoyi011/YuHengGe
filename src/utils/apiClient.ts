@@ -1,8 +1,18 @@
+import { detectPlatformEnvironment } from './platform';
+
 export const DEFAULT_PUBLIC_WEB_ORIGIN = 'https://yuhengge.vercel.app';
 
 export function getApiBaseUrl(): string {
   const raw = import.meta.env.VITE_API_BASE_URL || '';
   return raw.trim().replace(/\/+$/, '');
+}
+
+export function isCloudBackendConfigured(): boolean {
+  if (getApiBaseUrl()) return true;
+  const env = detectPlatformEnvironment();
+  if (env.isNativeApp || env.isDesktopApp) return false;
+  if (typeof window !== 'undefined' && window.location.protocol === 'file:') return false;
+  return true;
 }
 
 export function getPublicWebOrigin(): string {

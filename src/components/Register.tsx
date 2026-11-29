@@ -164,9 +164,23 @@ export default function Register({ onNavigate, onSuccess }: RegisterProps) {
       safeLocalStorage.removeItem('local_mock_user');
 
       if (isNativePlatform) {
-        const nativeResult = await FirebaseAuthentication.signInWithGoogle({
-          skipNativeAuth: true,
-        });
+        let nativeResult;
+        try {
+          nativeResult = await FirebaseAuthentication.signInWithGoogle({
+            skipNativeAuth: true,
+            customParameters: [{ key: 'prompt', value: 'select_account' }],
+          });
+        } catch (primaryErr: any) {
+          if (isUserCancellationError(primaryErr)) {
+            throw primaryErr;
+          }
+          // Fallback to legacy Play Services GoogleSignIn intent on older Android devices
+          nativeResult = await FirebaseAuthentication.signInWithGoogle({
+            skipNativeAuth: true,
+            useCredentialManager: false,
+            customParameters: [{ key: 'prompt', value: 'select_account' }],
+          });
+        }
         const idToken = nativeResult?.credential?.idToken;
         if (!idToken) {
           throw new Error('未能从 Android 原生 Google 登录中获取到有效凭证 (idToken)，请确认已配置 google-services.json 与 SHA-1/SHA-256 指纹。');
@@ -282,7 +296,7 @@ export default function Register({ onNavigate, onSuccess }: RegisterProps) {
             <ArrowLeft className="h-4 w-4" /> 返回登录页
           </button>
 
-          <span className="text-[11px] text-gray-400">私密阅读专栏安全系统</span>
+          <span className="text-[11px] text-gray-400">欲衡阁专栏安全系统</span>
         </div>
       </motion.div>
     </div>

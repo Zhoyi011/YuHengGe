@@ -1,0 +1,62 @@
+name: CI & Web/PWA Build
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci-web-pwa:
+    name: Typecheck & Web/PWA Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Build Web, PWA & Server bundle
+        env:
+          VITE_GITHUB_REPO: ${{ github.repository }}
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY || vars.VITE_FIREBASE_API_KEY }}
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL }}
+          VITE_PUBLIC_WEB_ORIGIN: ${{ vars.VITE_PUBLIC_WEB_ORIGIN }}
+        run: |
+          if [ -z "$VITE_FIREBASE_API_KEY" ]; then
+            echo "::notice::VITE_FIREBASE_API_KEY is not set for this CI run; continuing build verification."
+          fi
+          npm run build
+          test -f dist/index.html
+          test -f dist/sw.js
+          test -f dist/manifest.webmanifest
+          test -f dist/version.json
+          test -f dist/server.cjs
+
+      - name: Upload Web/PWA build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-web-pwa-dist
+          path: dist/
+          retention-days: 7

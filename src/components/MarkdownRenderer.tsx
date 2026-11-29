@@ -1,6 +1,7 @@
 import React from 'react';
 import ReactMarkdown from 'react-markdown';
 import ImageWrapper from './ImageWrapper';
+import { detectPlatformEnvironment, isSafeHttpUrl, openExternalUrl } from '../utils/platform';
 
 interface MarkdownRendererProps {
   content: string;
@@ -58,11 +59,32 @@ export default function MarkdownRenderer({ content }: MarkdownRendererProps) {
               </table>
             </div>
           ),
-          a: ({ node, children, ...props }) => (
-            <a className="text-indigo-600 hover:text-indigo-700 underline font-medium break-all" target="_blank" rel="noopener noreferrer" {...props}>
-              {children}
-            </a>
-          )
+          a: ({ node, children, href, onClick, ...props }) => {
+            const safeHref = typeof href === 'string' && isSafeHttpUrl(href) ? href : undefined;
+            return (
+              <a
+                className="text-indigo-600 hover:text-indigo-700 underline font-medium break-all"
+                href={safeHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => {
+                  onClick?.(e);
+                  if (!safeHref) {
+                    e.preventDefault();
+                    return;
+                  }
+                  const env = detectPlatformEnvironment();
+                  if (env.isNativeApp || env.isDesktopApp) {
+                    e.preventDefault();
+                    void openExternalUrl(safeHref);
+                  }
+                }}
+                {...props}
+              >
+                {children}
+              </a>
+            );
+          }
         }}
       >
         {content}

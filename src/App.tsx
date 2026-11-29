@@ -1,9 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { Capacitor } from '@capacitor/core';
+import { App as CapacitorApp } from '@capacitor/app';
 import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import { doc, onSnapshot, getDoc, setDoc, collection, query, where, orderBy, limit, updateDoc, writeBatch, deleteDoc, getDocs } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import firebaseAppletConfig from '../firebase-applet-config.json';
 import { AppUser, Notification } from './types';
 import Login from './components/Login';
 import Register from './components/Register';
@@ -21,13 +23,27 @@ import CustomerService from './components/CustomerService';
 import BossKeyOverlay from './components/BossKeyOverlay';
 import DownloadCenterButton from './components/DownloadCenterButton';
 import DownloadCenterModal from './components/DownloadCenterModal';
+import ChangelogModal from './components/ChangelogModal';
 import ToastHost from './components/ToastHost';
 import { motion, AnimatePresence, MotionConfig } from 'motion/react';
-import { BookOpen, User, Shield, Compass, LogOut, Settings as SettingsIcon, Loader2, Bell, BellRing, Heart, UserPlus, Check, Trash2, Bookmark, MessageSquare, ShieldAlert, Menu, X, PenTool, Headphones, ExternalLink } from 'lucide-react';
+import { BookOpen, User, Shield, Compass, LogOut, Settings as SettingsIcon, Loader2, Bell, BellRing, Heart, UserPlus, Check, Trash2, Bookmark, MessageSquare, ShieldAlert, Menu, X, PenTool, Headphones, ExternalLink, History } from 'lucide-react';
 import { safeLocalStorage, safeSessionStorage } from './utils/safeStorage';
 import { CURRENT_APP_VERSION, getGitHubReleasesPageUrl } from './utils/appUpdater';
 import { detectPlatformEnvironment, openDownloadUrl } from './utils/platform';
 import { showAppToast } from './utils/toast';
+
+const FIRESTORE_PROJECT_ID =
+  (firebaseAppletConfig as Record<string, string>).projectId || 'omnige';
+const FIRESTORE_DATABASE_ID =
+  (firebaseAppletConfig as Record<string, string>).firestoreDatabaseId || '(default)';
+
+interface AppNavSnapshot {
+  route: string;
+  selectedPostId: string | null;
+  selectedAuthorId: string | null;
+  editingPostId: string | null;
+  activeMessageUserId: string | null;
+}
 
 export default function App() {
   const [user, setUser] = useState<AppUser | null>(() => {
@@ -51,6 +67,12 @@ export default function App() {
   const [isFocusMode, setIsFocusMode] = useState(false);
   const [isBossMode, setIsBossMode] = useState(false);
   const [showDownloadModal, setShowDownloadModal] = useState(false);
+  const [showChangelogModal, setShowChangelogModal] = useState(false);
+
+  const routeHistoryRef = React.useRef<AppNavSnapshot[]>([]);
+  const isHandlingPopStateRef = React.useRef(false);
+  const hasInitializedHistoryRef = React.useRef(false);
+  const lastBackPressAtRef = React.useRef(0);
 
   // Global Boss Key (老板键/防窥模式) hotkey listener (Alt + Shift + P) or Esc to close
   useEffect(() => {
@@ -450,26 +472,136 @@ export default function App() {
     handleUrlRoute();
   }, [authLoading, firebaseUser]);
 
-  // Sync state changes with the browser URL
+  // Sync state changes with browser history and support popstate (Back/Forward buttons)
   useEffect(() => {
+    const ROUTE_TO_PATH: Record<string, string> = {
+      home: '/',
+      bookshelf: '/bookshelf',
+      messages: '/messages',
+      'customer-service': '/customer-service',
+      profile: '/profile',
+      admin: '/admin',
+      settings: '/settings',
+    };
+
+    const currentSnapshot: AppNavSnapshot = {
+      route,
+      selectedPostId,
+      selectedAuthorId,
+      editingPostId,
+      activeMessageUserId,
+    };
+
+    const stack = routeHistoryRef.current;
+
+    if (isHandlingPopStateRef.current) {
+      isHandlingPopStateRef.current = false;
+      // If popstate stepped back to the previous in-app snapshot, trim top so Android back stays in sync
+      if (stack.length >= 2) {
+        const prev = stack[stack.length - 2];
+        if (
+          prev.route === currentSnapshot.route &&
+          prev.selectedPostId === currentSnapshot.selectedPostId &&
+          prev.selectedAuthorId === currentSnapshot.selectedAuthorId &&
+          prev.editingPostId === currentSnapshot.editingPostId
+        ) {
+          stack.pop();
+        }
+      }
+      return;
+    }
+
+    // Track in-app navigation stack for Android hardware back button
+    const top = stack[stack.length - 1];
+    const isSameTop =
+      top &&
+      top.route === currentSnapshot.route &&
+      top.selectedPostId === currentSnapshot.selectedPostId &&
+      top.selectedAuthorId === currentSnapshot.selectedAuthorId &&
+      top.editingPostId === currentSnapshot.editingPostId;
+    if (!isSameTop) {
+      stack.push(currentSnapshot);
+      if (stack.length > 30) {
+        stack.shift();
+      }
+    }
+
     try {
-      if (route === 'home') {
-        window.history.pushState(null, '', '/');
-      } else if (route === 'bookshelf') {
-        window.history.pushState(null, '', '/bookshelf');
-      } else if (route === 'messages') {
-        window.history.pushState(null, '', '/messages');
-      } else if (route === 'profile') {
-        window.history.pushState(null, '', '/profile');
-      } else if (route === 'admin') {
-        window.history.pushState(null, '', '/admin');
-      } else if (route === 'settings') {
-        window.history.pushState(null, '', '/settings');
+      const targetPath =
+        ROUTE_TO_PATH[route] ??
+        `${window.location.pathname || '/'}${window.location.search || ''}`;
+
+      if (!hasInitializedHistoryRef.current) {
+        hasInitializedHistoryRef.current = true;
+        window.history.replaceState(currentSnapshot, '', targetPath);
+        return;
+      }
+
+      const existingState = window.history.state as Partial<AppNavSnapshot> | null;
+      const isSameBrowserState =
+        existingState &&
+        existingState.route === currentSnapshot.route &&
+        existingState.selectedPostId === currentSnapshot.selectedPostId &&
+        existingState.selectedAuthorId === currentSnapshot.selectedAuthorId &&
+        existingState.editingPostId === currentSnapshot.editingPostId &&
+        window.location.pathname === (ROUTE_TO_PATH[route] ?? window.location.pathname);
+
+      if (!isSameBrowserState) {
+        window.history.pushState(currentSnapshot, '', targetPath);
       }
     } catch (e) {
       console.warn("History pushState is not supported or blocked in this environment:", e);
     }
-  }, [route]);
+  }, [route, selectedPostId, selectedAuthorId, editingPostId, activeMessageUserId]);
+
+  useEffect(() => {
+    const handlePopState = async (e: PopStateEvent) => {
+      const state = e.state as Partial<AppNavSnapshot> | null;
+      isHandlingPopStateRef.current = true;
+
+      if (state && typeof state.route === 'string') {
+        if (state.selectedPostId !== undefined) setSelectedPostId(state.selectedPostId);
+        if (state.selectedAuthorId !== undefined) setSelectedAuthorId(state.selectedAuthorId);
+        if (state.editingPostId !== undefined) setEditingPostId(state.editingPostId);
+        if (state.activeMessageUserId !== undefined) setActiveMessageUserId(state.activeMessageUserId);
+        setRoute(state.route);
+        return;
+      }
+
+      const pathParts = window.location.pathname.split('/').filter(Boolean);
+      const single = pathParts.length === 1 ? pathParts[0] : '';
+
+      if (single === 'bookshelf' || single === 'messages' || single === 'customer-service' || single === 'profile' || single === 'settings' || single === 'admin') {
+        setRoute(single);
+        return;
+      }
+
+      const maybeShortId =
+        pathParts.length === 2 && /^\d{6}$/.test(pathParts[1])
+          ? pathParts[1]
+          : pathParts.length === 1 && /^\d{6}$/.test(pathParts[0])
+            ? pathParts[0]
+            : null;
+
+      if (maybeShortId && firebaseUser) {
+        try {
+          const snap = await getDocs(query(collection(db, 'posts'), where('shortId', '==', maybeShortId)));
+          if (!snap.empty) {
+            setSelectedPostId(snap.docs[0].id);
+            setRoute('post-detail');
+            return;
+          }
+        } catch {
+          // Fall back to home below
+        }
+      }
+
+      setRoute(firebaseUser ? 'home' : 'login');
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [firebaseUser]);
 
   const handleSelectAuthor = (authorId: string) => {
     setPrevRoute(route);
@@ -551,6 +683,154 @@ export default function App() {
     setIsMobileMenuOpen(false);
   }, [route]);
 
+  const backButtonContextRef = React.useRef({
+    route,
+    prevRoute,
+    isBossMode,
+    showDownloadModal,
+    showChangelogModal,
+    showLogoutDialog,
+    showNotifications,
+    isMobileMenuOpen,
+    isFocusMode,
+    hasUser: Boolean(firebaseUser),
+  });
+
+  useEffect(() => {
+    backButtonContextRef.current = {
+      route,
+      prevRoute,
+      isBossMode,
+      showDownloadModal,
+      showChangelogModal,
+      showLogoutDialog,
+      showNotifications,
+      isMobileMenuOpen,
+      isFocusMode,
+      hasUser: Boolean(firebaseUser),
+    };
+  }, [
+    route,
+    prevRoute,
+    isBossMode,
+    showDownloadModal,
+    showChangelogModal,
+    showLogoutDialog,
+    showNotifications,
+    isMobileMenuOpen,
+    isFocusMode,
+    firebaseUser,
+  ]);
+
+  // Handle Capacitor Android hardware back button / gesture navigation
+  useEffect(() => {
+    let isNative = false;
+    try {
+      isNative = Capacitor.isNativePlatform();
+    } catch {
+      isNative = false;
+    }
+    if (!isNative) return;
+
+    let listenerHandle: { remove: () => Promise<void> } | null = null;
+    let disposed = false;
+
+    const registerBackButton = async () => {
+      try {
+        const handle = await CapacitorApp.addListener('backButton', () => {
+          const customEvt = new CustomEvent('yuhengge:back-button', { cancelable: true });
+          window.dispatchEvent(customEvt);
+          if (customEvt.defaultPrevented) {
+            return;
+          }
+
+          const ctx = backButtonContextRef.current;
+          if (ctx.isBossMode) {
+            setIsBossMode(false);
+            return;
+          }
+          if (ctx.showDownloadModal) {
+            setShowDownloadModal(false);
+            return;
+          }
+          if (ctx.showChangelogModal) {
+            setShowChangelogModal(false);
+            return;
+          }
+          if (ctx.showLogoutDialog) {
+            setShowLogoutDialog(false);
+            return;
+          }
+          if (ctx.showNotifications) {
+            setShowNotifications(false);
+            return;
+          }
+          if (ctx.isMobileMenuOpen) {
+            setIsMobileMenuOpen(false);
+            return;
+          }
+          if (ctx.isFocusMode) {
+            setIsFocusMode(false);
+            return;
+          }
+
+          if (ctx.route !== 'home' && ctx.route !== 'login') {
+            if (ctx.route === 'register') {
+              setRoute('login');
+              return;
+            }
+            if (ctx.route === 'author-profile') {
+              setRoute(ctx.prevRoute && ctx.prevRoute !== 'author-profile' ? ctx.prevRoute : 'home');
+              return;
+            }
+
+            const stack = routeHistoryRef.current;
+            // Remove current snapshot
+            if (stack.length > 0) {
+              stack.pop();
+            }
+            const previous = stack.pop();
+            if (previous && previous.route !== ctx.route) {
+              setSelectedPostId(previous.selectedPostId);
+              setSelectedAuthorId(previous.selectedAuthorId);
+              setEditingPostId(previous.editingPostId);
+              setActiveMessageUserId(previous.activeMessageUserId);
+              setRoute(previous.route);
+            } else {
+              setRoute(ctx.hasUser ? 'home' : 'login');
+            }
+            return;
+          }
+
+          const now = Date.now();
+          if (now - lastBackPressAtRef.current < 2000) {
+            void CapacitorApp.exitApp();
+          } else {
+            lastBackPressAtRef.current = now;
+            showAppToast('再按一次返回键退出欲衡阁', 'info');
+          }
+        });
+
+        if (disposed) {
+          void handle.remove();
+        } else {
+          listenerHandle = handle;
+        }
+      } catch (err) {
+        console.warn('Failed to register Capacitor backButton listener:', err);
+      }
+    };
+
+    void registerBackButton();
+
+    return () => {
+      disposed = true;
+      if (listenerHandle) {
+        void listenerHandle.remove();
+      }
+    };
+  }, []);
+
   const handleLogout = async () => {
     setAuthLoading(true);
     
@@ -591,8 +871,16 @@ export default function App() {
       } else if (window.indexedDB) {
         // Fallback for browsers or clients without window.indexedDB.databases support
         window.indexedDB.deleteDatabase('firebaseLocalStorageDb');
-        window.indexedDB.deleteDatabase('firestore/[DEFAULT]/secret-reading/main');
-        window.indexedDB.deleteDatabase('firestore/[DEFAULT]/secret-reading');
+        const candidateNames = Array.from(
+          new Set([
+            `firestore/[DEFAULT]/${FIRESTORE_PROJECT_ID}/${FIRESTORE_DATABASE_ID}`,
+            `firestore/[DEFAULT]/${FIRESTORE_PROJECT_ID}/main`,
+            `firestore/[DEFAULT]/${FIRESTORE_PROJECT_ID}`,
+          ])
+        );
+        for (const dbName of candidateNames) {
+          window.indexedDB.deleteDatabase(dbName);
+        }
       }
     } catch (idbErr) {
       console.error("Error purging IndexedDB databases:", idbErr);
@@ -649,7 +937,7 @@ export default function App() {
                 <ol className="list-decimal list-inside space-y-3 text-xs text-gray-500 font-medium">
                   <li>
                     <strong className="text-gray-800">确认已在 Firebase 项目中开通 Cloud Firestore：</strong><br />
-                    进入 <a href="https://console.firebase.google.com/" target="_blank" rel="noreferrer" className="text-indigo-600 hover:underline">Firebase Console</a> ➔ 选中您的项目 <span className="font-mono bg-zinc-100 px-1 py-0.5 rounded text-zinc-800 font-bold">secret-reading</span> ➔ 点击左侧“Firestore Database” ➔ 点击 “Create database” 创建数据库。数据库 ID 需为默认的 <span className="font-mono bg-zinc-100 px-1 py-0.5 rounded text-zinc-800 font-bold">(default)</span>。
+                    进入 <a href="https://console.firebase.google.com/" target="_blank" rel="noopener noreferrer" className="text-indigo-600 hover:underline">Firebase Console</a> ➔ 选中您的项目 <span className="font-mono bg-zinc-100 px-1 py-0.5 rounded text-zinc-800 font-bold">{FIRESTORE_PROJECT_ID}</span> ➔ 点击左侧“Firestore Database” ➔ 确认已创建并启用数据库 <span className="font-mono bg-zinc-100 px-1 py-0.5 rounded text-zinc-800 font-bold">{FIRESTORE_DATABASE_ID}</span>。
                   </li>
                   <li>
                     <strong className="text-gray-800">检查安全规则 (Rules) 是否处于拒绝状态：</strong><br />
@@ -719,7 +1007,7 @@ export default function App() {
       return (
         <div className="flex flex-col items-center justify-center min-h-[60vh] text-center p-6" id="app-loading-screen">
           <Loader2 className="h-9 w-9 animate-spin text-indigo-600 mb-4" />
-          <p className="text-sm font-medium text-gray-700">正在进入私密阅读专栏，请稍候...</p>
+          <p className="text-sm font-medium text-gray-700">正在进入欲衡阁专栏，请稍候...</p>
           <p className="text-xs text-gray-400 mt-2 max-w-xs">若加载时间较长，您可以点击下方按钮直接进入系统</p>
           <button
             onClick={() => {
@@ -835,6 +1123,7 @@ export default function App() {
             user={user}
             onBack={() => setRoute('home')}
             onOpenDownloads={() => setShowDownloadModal(true)}
+            onOpenChangelog={() => setShowChangelogModal(true)}
           />
         );
       case 'bookshelf':
@@ -868,7 +1157,7 @@ export default function App() {
               <div className="flex flex-col">
                 <div className="flex items-center gap-1.5">
                   <span className="block font-display font-extrabold text-sm text-gray-900 tracking-tight leading-none whitespace-nowrap">
-                    私密阅读
+                    欲衡阁
                   </span>
                 </div>
                 <span className="hidden sm:block font-sans text-[10px] text-gray-400 font-bold mt-1 uppercase tracking-wider leading-none whitespace-nowrap">
@@ -1326,6 +1615,14 @@ export default function App() {
               </span>
               <button
                 type="button"
+                onClick={() => setShowChangelogModal(true)}
+                className="inline-flex items-center gap-1 hover:text-indigo-600 hover:underline cursor-pointer"
+              >
+                <History className="h-3 w-3" />
+                <span>历史更新</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => openDownloadUrl(getGitHubReleasesPageUrl())}
                 className="inline-flex items-center gap-1 hover:text-indigo-600 hover:underline cursor-pointer"
               >
@@ -1395,6 +1692,12 @@ export default function App() {
       <DownloadCenterModal
         isOpen={showDownloadModal}
         onClose={() => setShowDownloadModal(false)}
+      />
+
+      {/* AI-Enhanced Historical Changelog Modal */}
+      <ChangelogModal
+        isOpen={showChangelogModal}
+        onClose={() => setShowChangelogModal(false)}
       />
 
       {/* Global Cross-Platform Toast Notifications */}

@@ -1,4 +1,5 @@
 import { Capacitor } from '@capacitor/core';
+import { Browser } from '@capacitor/browser';
 
 export type RuntimeEnvironment =
   | 'android-apk'
@@ -137,17 +138,52 @@ export function detectPlatformEnvironment(): PlatformDetectionResult {
   };
 }
 
-export function openDownloadUrl(url: string): void {
-  if (!url) return;
+export function isSafeHttpUrl(url: string): boolean {
+  if (!url || typeof url !== 'string') return false;
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!isSafeHttpUrl(url)) return;
+  const cleanUrl = url.trim();
+
   if (typeof window !== 'undefined' && window.yuhenggeDesktop?.openExternal) {
-    void window.yuhenggeDesktop.openExternal(url);
+    await window.yuhenggeDesktop.openExternal(cleanUrl);
     return;
   }
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.target = '_blank';
-  anchor.rel = 'noopener noreferrer';
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
+
+  let isNative = false;
+  try {
+    isNative = Capacitor.isNativePlatform();
+  } catch {
+    isNative = false;
+  }
+
+  if (isNative) {
+    try {
+      await Browser.open({ url: cleanUrl });
+      return;
+    } catch {
+      // Fallback to anchor click if Browser plugin fails
+    }
+  }
+
+  if (typeof document !== 'undefined') {
+    const anchor = document.createElement('a');
+    anchor.href = cleanUrl;
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  }
+}
+
+export function openDownloadUrl(url: string): void {
+  void openExternalUrl(url);
 }

@@ -54,6 +54,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { TAG_CATEGORIES, AVAILABLE_TAGS } from '../utils/tagConstants';
 import { IMAGE_ACCEPT_TYPES, isSupportedImageFile, normalizeImageUrl, processImageFileForWeb } from '../utils/imageUtils';
 import { postApiJson } from '../utils/apiClient';
+import { safeLocalStorage } from '../utils/safeStorage';
 
 // Chinese number parsing helper for chapter detection
 function chineseToNumber(str: string): number {
@@ -95,27 +96,6 @@ function countReadableWords(text: string): number {
   const nonCjkTokens = (stripped.replace(/[\u4e00-\u9fff\u3400-\u4dbf]/g, ' ').match(/[A-Za-z0-9_'-]+/g) || []).length;
   return cjk + nonCjkTokens;
 }
-
-// Safe localStorage implementation to handle Safari Private mode or sandbox environments
-const safeLocalStorage = {
-  getItem(key: string): string | null {
-    try {
-      return localStorage.getItem(key);
-    } catch (_) {
-      return null;
-    }
-  },
-  setItem(key: string, value: string): void {
-    try {
-      localStorage.setItem(key, value);
-    } catch (_) {}
-  },
-  removeItem(key: string): void {
-    try {
-      localStorage.removeItem(key);
-    } catch (_) {}
-  },
-};
 
 interface WriteProps {
   user: AppUser | null;

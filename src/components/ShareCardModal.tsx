@@ -4,6 +4,7 @@ import { X, Download, Copy, Check, Sparkles, Image as ImageIcon, Type, HelpCircl
 import { buildPostShareUrl } from '../utils/apiClient';
 import { detectPlatformEnvironment } from '../utils/platform';
 import { showAppToast } from '../utils/toast';
+import { copyTextToClipboard } from '../utils/clipboard';
 
 interface ShareCardModalProps {
   isOpen: boolean;
@@ -154,7 +155,7 @@ export default function ShareCardModal({ isOpen, onClose, post }: ShareCardModal
     ctx.textBaseline = 'top';
     ctx.fillStyle = isDark ? '#ffffff' : '#1e293b';
     ctx.font = 'bold 16px "Inter", "PingFang SC", system-ui, sans-serif';
-    ctx.fillText('私密阅读专栏', 96, 54);
+    ctx.fillText('欲衡阁专栏', 96, 54);
 
     ctx.fillStyle = isDark ? '#64748b' : '#64748b';
     ctx.font = 'bold 10px "JetBrains Mono", monospace';
@@ -264,7 +265,7 @@ export default function ShareCardModal({ isOpen, onClose, post }: ShareCardModal
     // Draw platform description text
     ctx.fillStyle = isDark ? '#ffffff' : '#1e293b';
     ctx.font = 'bold 12px "Inter", "PingFang SC", system-ui, sans-serif';
-    ctx.fillText('加入「私密阅读」获得高阶阅读权', 45, footerY);
+    ctx.fillText('加入「欲衡阁」获得高阶阅读权', 45, footerY);
 
     const shareUrl = buildPostShareUrl(post.authorName, post.shortId);
     ctx.fillStyle = isDark ? '#64748b' : '#64748b';
@@ -459,22 +460,31 @@ export default function ShareCardModal({ isOpen, onClose, post }: ShareCardModal
     }
   };
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    const handleNativeBack = (e: Event) => {
+      e.preventDefault();
+      onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('yuhengge:back-button', handleNativeBack);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('yuhengge:back-button', handleNativeBack);
+    };
+  }, [isOpen, onClose]);
+
   const handleCopyLink = async () => {
     const shareUrl = buildPostShareUrl(post.authorName, post.shortId);
-    try {
-      await navigator.clipboard.writeText(shareUrl);
+    const copied = await copyTextToClipboard(shareUrl);
+    if (copied) {
       setCopiedLink(true);
       setTimeout(() => setCopiedLink(false), 2000);
-    } catch {
-      // Fallback
-      const temp = document.createElement('textarea');
-      temp.value = shareUrl;
-      document.body.appendChild(temp);
-      temp.select();
-      document.execCommand('copy');
-      document.body.removeChild(temp);
-      setCopiedLink(true);
-      setTimeout(() => setCopiedLink(false), 2000);
+    } else {
+      showAppToast('复制分享链接失败，请手动长按或复制浏览器地址栏。', 'warning');
     }
   };
 

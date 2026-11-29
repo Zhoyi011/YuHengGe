@@ -32,8 +32,18 @@ export default function ConfirmModal({
         onCancel();
       }
     };
+    const handleNativeBack = (e: Event) => {
+      e.preventDefault();
+      if (!loading) {
+        onCancel();
+      }
+    };
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('yuhengge:back-button', handleNativeBack);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('yuhengge:back-button', handleNativeBack);
+    };
   }, [open, loading, onCancel]);
 
   const isDanger = variant === 'danger';

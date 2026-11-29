@@ -97,11 +97,11 @@ export async function connectGoogleDrive(): Promise<string> {
 }
 
 /**
- * Checks if the backup folder "私密阅读专栏备份" exists in the user's Google Drive.
+ * Checks if the backup folder "欲衡阁专栏备份" exists in the user's Google Drive.
  * If not, creates it. Returns the folder ID.
  */
 export async function searchOrCreateFolder(token: string): Promise<string> {
-  const folderName = '私密阅读专栏备份';
+  const folderName = '欲衡阁专栏备份';
   const query = `name = '${folderName}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
   const searchUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&fields=files(id)`;
 

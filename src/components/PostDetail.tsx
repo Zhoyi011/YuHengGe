@@ -10,8 +10,12 @@ import { ArrowLeft, Heart, Calendar, User, Trash2, Edit, Loader2, Sparkles, Aler
 import ImageWrapper, { isSaveDataEnabled } from './ImageWrapper';
 import { safeLocalStorage } from '../utils/safeStorage';
 import { getDriveAccessToken, connectGoogleDrive, searchOrCreateFolder, backupPostToDrive } from '../utils/googleDrive';
-import { buildPostShareUrl, getApiBaseUrl, postApiJson } from '../utils/apiClient';
-import { Capacitor } from '@capacitor/core';
+import {
+  buildPostShareUrl,
+  isCloudBackendConfigured as checkCloudBackendConfigured,
+  postApiJson,
+} from '../utils/apiClient';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { motion, AnimatePresence } from 'motion/react';
 
 interface PostDetailProps {
@@ -275,17 +279,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     }, duration);
   };
 
-  const isCloudBackendConfigured = () => {
-    if (getApiBaseUrl()) return true;
-    if (Capacitor.isNativePlatform()) return false;
-    if (typeof window !== 'undefined') {
-      const isDesktopStatic =
-        window.location.protocol === 'file:' ||
-        (window.location.hostname === '127.0.0.1' && window.location.port !== '3000');
-      if (isDesktopStatic) return false;
-    }
-    return true;
-  };
+  const isCloudBackendConfigured = () => checkCloudBackendConfigured();
 
   const splitSpeechChunks = (raw: string, maxLen = 140): string[] => {
     const cleaned = raw.replace(/[#*`_~[\]()]/g, '').trim();
@@ -937,7 +931,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
       await backupPostToDrive(token, post, folderId);
       setToastMessage({
         type: 'success',
-        text: `🎉 成功备份至 Google Drive！已保存在您的「私密阅读专栏备份」文件夹中。`
+        text: `🎉 成功备份至 Google Drive！已保存在您的「欲衡阁专栏备份」文件夹中。`
       });
     } catch (err: any) {
       console.error('Drive backup failed:', err);
@@ -1661,46 +1655,24 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
 
   const handleCopyTitle = async () => {
     if (!post) return;
-    try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(post.title);
-        setCopiedTitle(true);
-        setTimeout(() => setCopiedTitle(false), 2000);
-      } else {
-        const tempTextArea = document.createElement('textarea');
-        tempTextArea.value = post.title;
-        document.body.appendChild(tempTextArea);
-        tempTextArea.select();
-        document.execCommand('copy');
-        document.body.removeChild(tempTextArea);
-        setCopiedTitle(true);
-        setTimeout(() => setCopiedTitle(false), 2000);
-      }
-    } catch (err) {
-      console.error("Clipboard copy failed:", err);
+    const copied = await copyTextToClipboard(post.title);
+    if (copied) {
+      setCopiedTitle(true);
+      setTimeout(() => setCopiedTitle(false), 2000);
+    } else {
+      showTtsToast('error', '复制标题失败，请长按标题手动复制。', 3000);
     }
   };
 
   const handleCopyLink = async () => {
     if (!post) return;
     const shareUrl = buildPostShareUrl(post.authorName, post.shortId);
-    try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(shareUrl);
-        setCopiedLink(true);
-        setTimeout(() => setCopiedLink(false), 2000);
-      } else {
-        const tempTextArea = document.createElement('textarea');
-        tempTextArea.value = shareUrl;
-        document.body.appendChild(tempTextArea);
-        tempTextArea.select();
-        document.execCommand('copy');
-        document.body.removeChild(tempTextArea);
-        setCopiedLink(true);
-        setTimeout(() => setCopiedLink(false), 2000);
-      }
-    } catch (err) {
-      console.error("Clipboard copy failed:", err);
+    const copied = await copyTextToClipboard(shareUrl);
+    if (copied) {
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 2000);
+    } else {
+      showTtsToast('error', '复制分享链接失败，请长按链接手动复制。', 3000);
     }
   };
 
@@ -2149,11 +2121,13 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
               </button>
 
               <button
-                onClick={() => {
-                  if (post && post.content) {
-                    navigator.clipboard.writeText(post.content);
-                    setToastMessage({ type: 'success', text: '📋 文章内容已成功复制到剪贴板！' });
-                    setTimeout(() => setToastMessage(null), 2500);
+                onClick={async () => {
+                  if (!post?.content) return;
+                  const copied = await copyTextToClipboard(post.content);
+                  if (copied) {
+                    showTtsToast('success', '📋 文章内容已成功复制到剪贴板！', 2500);
+                  } else {
+                    showTtsToast('error', '复制失败：当前环境未授予剪贴板权限，请长按正文手动选择复制。', 3500);
                   }
                 }}
                 className="inline-flex items-center justify-center gap-1.5 h-8 px-3 rounded-xl border border-gray-150 bg-white text-gray-600 hover:bg-gray-50 hover:text-indigo-600 transition-all font-semibold text-xs shadow-3xs cursor-pointer shrink-0"
@@ -2485,7 +2459,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
                 <div className="space-y-1.5">
                   <h4 className="text-sm font-bold text-gray-900 font-display">🔒 精彩内容尚未结束，登录解锁完整作品</h4>
                   <p className="text-xs text-gray-500 leading-relaxed max-w-sm mx-auto">
-                    这是一个受版权保护的私密阅读专栏文章。非登录访客仅能试读博文开头、查看模糊图集和精选评论。
+                    这是一个受版权保护的欲衡阁专栏文章。非登录访客仅能试读博文开头、查看模糊图集和精选评论。
                   </p>
                 </div>
                 <div className="flex flex-wrap justify-center gap-3 pt-2">
@@ -3502,7 +3476,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
               </div>
             </div>
             <p className="text-xs sm:text-sm text-gray-600 leading-relaxed font-medium">
-              备份需要您授权连接自己的 Google 账户。应用将在您的云端硬盘中自动创建一个专属的 <span className="font-bold text-gray-900">「私密阅读专栏备份」</span> 文件夹，并将该作品以格式精美的 Markdown 文本文件安全备份。
+              备份需要您授权连接自己的 Google 账户。应用将在您的云端硬盘中自动创建一个专属的 <span className="font-bold text-gray-900">「欲衡阁专栏备份」</span> 文件夹，并将该作品以格式精美的 Markdown 文本文件安全备份。
             </p>
             <div className="bg-amber-50 border border-amber-100 rounded-2xl p-4 text-[11px] text-amber-800 leading-normal font-semibold">
               🔒 安全保障：本系统仅申请 <code className="bg-amber-100/60 px-1 py-0.5 rounded font-mono">drive.file</code> 最小功能权限，意味着系统只能对由其自身创建的文件拥有管理权限，绝对无法访问或修改您在云端硬盘中的其他任何私人文件。

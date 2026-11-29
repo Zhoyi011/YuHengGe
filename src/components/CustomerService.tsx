@@ -57,7 +57,7 @@ export default function CustomerService({ user, onNavigate, onStartChat }: Custo
     {
       id: 'welcome',
       role: 'assistant',
-      content: '您好！我是《私密阅读专栏》平台的 AI 智能客服。有什么我可以帮您的吗？您也可以点击下方的常见问题快速获取解答。',
+      content: '您好！我是《欲衡阁》专栏平台的 AI 智能客服。有什么我可以帮您的吗？您也可以点击下方的常见问题快速获取解答。',
       timestamp: new Date()
     }
   ]);

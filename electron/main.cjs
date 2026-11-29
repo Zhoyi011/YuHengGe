@@ -3,6 +3,49 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 
+function configureLinuxSandboxFallback() {
+  if (process.platform !== 'linux') return;
+
+  let shouldDisableSandbox =
+    Boolean(process.env.APPIMAGE) ||
+    process.env.YUHENGGE_NO_SANDBOX === '1';
+
+  if (!shouldDisableSandbox) {
+    try {
+      const apparmorRestrictPath = '/proc/sys/kernel/apparmor_restrict_unprivileged_userns';
+      if (fs.existsSync(apparmorRestrictPath)) {
+        const val = fs.readFileSync(apparmorRestrictPath, 'utf8').trim();
+        if (val === '1') {
+          shouldDisableSandbox = true;
+        }
+      }
+    } catch {
+      // Ignore proc read failures
+    }
+  }
+
+  if (!shouldDisableSandbox) {
+    try {
+      const usernsClonePath = '/proc/sys/kernel/unprivileged_userns_clone';
+      if (fs.existsSync(usernsClonePath)) {
+        const val = fs.readFileSync(usernsClonePath, 'utf8').trim();
+        if (val === '0') {
+          shouldDisableSandbox = true;
+        }
+      }
+    } catch {
+      // Ignore proc read failures
+    }
+  }
+
+  if (shouldDisableSandbox) {
+    app.commandLine.appendSwitch('no-sandbox');
+    app.commandLine.appendSwitch('disable-dev-shm-usage');
+  }
+}
+
+configureLinuxSandboxFallback();
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',

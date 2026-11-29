@@ -12,6 +12,9 @@ import { performDailyCheckIn, getLocalDateString } from '../utils/checkInHelper'
 import BooklistsSection from './BooklistsSection';
 import ConfirmModal from './ConfirmModal';
 import { showAppToast } from '../utils/toast';
+import { safeLocalStorage } from '../utils/safeStorage';
+import { detectPlatformEnvironment, isSafeHttpUrl, openExternalUrl } from '../utils/platform';
+import firebaseAppletConfig from '../../firebase-applet-config.json';
 
 interface HomeProps {
   user: AppUser | null;
@@ -138,8 +141,9 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
         const errorStr = (error.message || String(error)).toLowerCase();
         if (!useFallback && (errorStr.includes('index') || errorStr.includes('composite') || errorStr.includes('failed-precondition'))) {
           console.warn("Home component detected missing composite index. Falling back to client-side sorting gracefully...", error);
+          const currentProjectId = (firebaseAppletConfig as Record<string, string>)?.projectId || 'omnige';
           setIndexErrorLink(
-            `https://console.firebase.google.com/v1/r/project/secret-reading/firestore/indexes?create_composite=Ckxwcm9qZWN0cy9zZWNyZXQtcmVhZGluZy9kYXRhYmFzZXMvKGRlZmF1bHQpL2NvbGxlY3Rpb25Hcm91cHMvcG9zdHMvaW5kZXhlcy9fEAEaCgoGc3RhdHVzEAEaDQoJY3JlYXRlZEF0EAIaDAoIX19uYW1lX18QAg`
+            `https://console.firebase.google.com/project/${encodeURIComponent(currentProjectId)}/firestore/indexes`
           );
           startListener(true);
         } else {
@@ -176,7 +180,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
   // Listen to system announcements
   useEffect(() => {
     try {
-      const closed = localStorage.getItem('closed_announcements');
+      const closed = safeLocalStorage.getItem('closed_announcements');
       if (closed) {
         setClosedAnnouncementIds(JSON.parse(closed));
       }
@@ -205,7 +209,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
     const updated = [...closedAnnouncementIds, id];
     setClosedAnnouncementIds(updated);
     try {
-      localStorage.setItem('closed_announcements', JSON.stringify(updated));
+      safeLocalStorage.setItem('closed_announcements', JSON.stringify(updated));
     } catch (e) {
       console.error(e);
     }
@@ -732,9 +736,20 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
               </p>
               <div className="pt-1.5">
                 <a
-                  href={indexErrorLink}
+                  href={isSafeHttpUrl(indexErrorLink) ? indexErrorLink : '#'}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
+                  onClick={(e) => {
+                    if (!isSafeHttpUrl(indexErrorLink)) {
+                      e.preventDefault();
+                      return;
+                    }
+                    const env = detectPlatformEnvironment();
+                    if (env.isNativeApp || env.isDesktopApp) {
+                      e.preventDefault();
+                      void openExternalUrl(indexErrorLink);
+                    }
+                  }}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg text-[10px] transition-colors cursor-pointer"
                 >
                   ⚡ 点击创建复合索引
@@ -1700,8 +1715,20 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                                 <div className="space-y-1 text-left font-sans">
                                   <p className="text-gray-850">
                                     <span className="font-bold text-indigo-650">推荐/创作作品：</span>
-                                    {claim.storyLink ? (
-                                      <a href={claim.storyLink} target="_blank" rel="noreferrer" className="text-indigo-600 hover:underline font-bold">
+                                    {claim.storyLink && isSafeHttpUrl(claim.storyLink) ? (
+                                      <a
+                                        href={claim.storyLink}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        onClick={(e) => {
+                                          const env = detectPlatformEnvironment();
+                                          if (env.isNativeApp || env.isDesktopApp) {
+                                            e.preventDefault();
+                                            void openExternalUrl(claim.storyLink!);
+                                          }
+                                        }}
+                                        className="text-indigo-600 hover:underline font-bold"
+                                      >
                                         《{claim.storyTitle}》🔗
                                       </a>
                                     ) : (

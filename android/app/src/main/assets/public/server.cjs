@@ -26,7 +26,7 @@ var import_express = __toESM(require("express"), 1);
 var import_path = __toESM(require("path"), 1);
 var import_dotenv = __toESM(require("dotenv"), 1);
 var import_vite = require("vite");
-var import_genai = require("@google/genai");
+var import_genai2 = require("@google/genai");
 
 // api/_cors.ts
 var EXACT_ALLOWED_ORIGINS = /* @__PURE__ */ new Set([
@@ -81,6 +81,220 @@ function applyApiCors(req, res) {
   return false;
 }
 
+// api/_changelogAi.ts
+var import_genai = require("@google/genai");
+var DEFAULT_CHANGELOG_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
+  "gemini-3.6-flash",
+  "gemini-3.8-flash"
+];
+var SINGLE_MODEL_TIMEOUT_MS = 12e3;
+var RETRY_DELAY_MS = 1500;
+var MAX_ATTEMPTS_PER_MODEL = 2;
+var TOTAL_CHAIN_TIMEOUT_MS = 45e3;
+var RETIRED_MODEL_REGEX = /^(gemini-1\.|gemini-2\.0|gemini-pro$)/i;
+var NON_TEXT_MULTIMODAL_REGEX = /(image|tts|live|transcribe|translate|embedding|audio|omni|veo|lyria|genie)/i;
+function resolveChangelogModelChain(rawOverride) {
+  const source = typeof rawOverride === "string" && rawOverride.trim() ? rawOverride.split(",") : DEFAULT_CHANGELOG_MODELS;
+  const cleaned = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const item of source) {
+    const normalized = item.trim().replace(/^models\//i, "");
+    if (!normalized) continue;
+    if (RETIRED_MODEL_REGEX.test(normalized)) continue;
+    if (NON_TEXT_MULTIMODAL_REGEX.test(normalized)) continue;
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      cleaned.push(normalized);
+    }
+  }
+  return cleaned.length > 0 ? cleaned : [...DEFAULT_CHANGELOG_MODELS];
+}
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+async function withTimeout(promise, timeoutMs, label) {
+  let timerId = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timerId = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+  }
+}
+function isNonRetryableModelError(err) {
+  const status = Number(err?.status || err?.code || 0);
+  const msg = String(err?.message || "").toLowerCase();
+  return status === 404 || msg.includes("404") || msg.includes("not found") || msg.includes("not_found") || msg.includes("unsupported") || msg.includes("is not supported");
+}
+function isAuthInvalidError(err) {
+  const status = Number(err?.status || err?.code || 0);
+  const msg = String(err?.message || "").toLowerCase();
+  return status === 401 || status === 403 || msg.includes("api_key_invalid") || msg.includes("permission_denied") || msg.includes("api key not valid");
+}
+function normalizeStringArray(value) {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item) => typeof item === "string").map((item) => item.trim().replace(/^[•\-*]\s*/, "")).filter((item) => item.length > 0).slice(0, 12);
+}
+function sanitizeChangelogBatches(rawBatches) {
+  if (!Array.isArray(rawBatches)) return [];
+  return rawBatches.slice(0, 6).map((b, idx) => {
+    const batchId = typeof b?.batchId === "string" && b.batchId.trim() ? b.batchId.trim().slice(0, 120) : `batch-${idx}`;
+    const version = typeof b?.version === "string" && b.version.trim() ? b.version.trim().slice(0, 64) : "\u8FD1\u671F\u66F4\u65B0";
+    const date = typeof b?.date === "string" ? b.date.trim().slice(0, 40) : "";
+    const releaseNotes = typeof b?.releaseNotes === "string" ? b.releaseNotes.trim().slice(0, 3e3) : "";
+    const commits = Array.isArray(b?.commits) ? b.commits.filter((c) => c && typeof c.message === "string" && c.message.trim().length > 0).slice(0, 25).map((c) => ({
+      sha: typeof c.sha === "string" ? c.sha.trim().slice(0, 12) : "",
+      message: c.message.trim().slice(0, 300),
+      date: typeof c.date === "string" ? c.date.trim().slice(0, 30) : ""
+    })) : [];
+    return { batchId, version, date, releaseNotes, commits };
+  }).filter((b) => Boolean(b.releaseNotes) || b.commits.length > 0);
+}
+async function summarizeChangelogWithFallback(apiKey, batches, modelOverride = process.env.GEMINI_CHANGELOG_MODELS) {
+  const models = resolveChangelogModelChain(modelOverride);
+  const ai2 = new import_genai.GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build"
+      }
+    }
+  });
+  const formattedInput = batches.map((batch) => ({
+    batchId: batch.batchId,
+    version: batch.version,
+    date: batch.date || "",
+    releaseNotes: batch.releaseNotes || "",
+    commits: batch.commits.map((c) => `${c.sha ? `[${c.sha}] ` : ""}${c.message}`)
+  }));
+  const prompt = `\u4F60\u662F\u4E00\u4F4D\u9762\u5411\u7EC8\u7AEF\u9605\u8BFB\u7528\u6237\u7684\u300A\u6B32\u8861\u9601\u300B\u4EA7\u54C1\u66F4\u65B0\u65E5\u5FD7\u7F16\u8F91\u3002
+\u8BF7\u6839\u636E\u4E0B\u65B9\u63D0\u4F9B\u7684\u771F\u5B9E GitHub Releases \u4E0E Commits \u8BB0\u5F55\uFF0C\u4E3A\u6BCF\u4E2A\u7248\u672C\u6279\u6B21\uFF08batchId\uFF09\u64B0\u5199\u81EA\u7136\u3001\u901A\u4FD7\u3001\u514B\u5236\u4E14\u51C6\u786E\u7684\u4E00\u7EBF\u4E2D\u6587\u66F4\u65B0\u65E5\u5FD7\u3002
+
+\u4E25\u683C\u51C6\u5219\uFF1A
+1. \u53EA\u80FD\u4F9D\u636E\u63D0\u4F9B\u7684\u6570\u636E\u63D0\u70BC\u5185\u5BB9\uFF0C\u4E25\u7981\u7F16\u9020\u4EFB\u4F55\u672A\u5728\u539F\u59CB\u8BB0\u5F55\u4E2D\u51FA\u73B0\u7684\u529F\u80FD\u3001\u4FEE\u590D\u6216\u7248\u672C\u53F7\u3002
+2. \u5C06\u5F00\u53D1\u8005\u672F\u8BED\uFF08\u5982 commit \u524D\u7F00\u3001\u6280\u672F\u6808\u7EC6\u8282\u3001\u6587\u4EF6/\u53D8\u91CF\u540D\uFF09\u8F6C\u5316\u4E3A\u666E\u901A\u7528\u6237\u6613\u61C2\u7684\u4E2D\u6587\u63CF\u8FF0\uFF08\u4F8B\u5982\u533A\u5206\u300C\u65B0\u529F\u80FD\u300D\u3001\u300C\u4F53\u9A8C\u4F18\u5316\u300D\u3001\u300C\u95EE\u9898\u4FEE\u590D\u300D\uFF09\u3002
+3. \u5982\u679C\u67D0\u6279\u6B21\u8BB0\u5F55\u91CC\u6CA1\u6709\u5BF9\u5E94\u5206\u7C7B\u5185\u5BB9\uFF0C\u8BE5\u6570\u7EC4\u8FD4\u56DE\u7A7A\u6570\u7EC4 []\uFF0C\u4E0D\u8981\u5F3A\u884C\u51D1\u6761\u6570\u3002
+4. summary \u7528 1 \u53E5\u7CBE\u70BC\u81EA\u7136\u7684\u4E2D\u6587\u603B\u7ED3\u672C\u6B21\u7248\u672C\u6838\u5FC3\u53D8\u5316\uFF08\u4E0D\u8D85\u8FC7 45 \u5B57\uFF09\u3002
+5. \u5FC5\u987B\u4E25\u683C\u4FDD\u7559\u8F93\u5165\u4E2D\u7684 batchId \u4E00\u4E00\u5BF9\u5E94\u8FD4\u56DE\u3002
+
+\u5F85\u8F6C\u6362\u7684\u7248\u672C\u8BB0\u5F55\uFF1A
+${JSON.stringify(formattedInput, null, 2)}`;
+  const startedAt = Date.now();
+  let lastError = null;
+  for (const modelName of models) {
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS_PER_MODEL; attempt++) {
+      const elapsed = Date.now() - startedAt;
+      const remainingChainMs = TOTAL_CHAIN_TIMEOUT_MS - elapsed;
+      if (remainingChainMs <= 500) {
+        throw new Error(
+          lastError?.message || "AI \u8F6C\u6362\u66F4\u65B0\u65E5\u5FD7\u603B\u8017\u65F6\u5DF2\u8FBE\u4E0A\u9650\uFF0C\u5DF2\u5207\u6362\u81F3\u539F\u59CB\u66F4\u65B0\u8BB0\u5F55\u3002"
+        );
+      }
+      const requestTimeoutMs = Math.min(SINGLE_MODEL_TIMEOUT_MS, remainingChainMs);
+      try {
+        const response = await withTimeout(
+          ai2.models.generateContent({
+            model: modelName,
+            contents: prompt,
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: import_genai.Type.OBJECT,
+                properties: {
+                  items: {
+                    type: import_genai.Type.ARRAY,
+                    items: {
+                      type: import_genai.Type.OBJECT,
+                      properties: {
+                        batchId: { type: import_genai.Type.STRING },
+                        summary: { type: import_genai.Type.STRING },
+                        features: {
+                          type: import_genai.Type.ARRAY,
+                          items: { type: import_genai.Type.STRING }
+                        },
+                        improvements: {
+                          type: import_genai.Type.ARRAY,
+                          items: { type: import_genai.Type.STRING }
+                        },
+                        fixes: {
+                          type: import_genai.Type.ARRAY,
+                          items: { type: import_genai.Type.STRING }
+                        }
+                      },
+                      required: ["batchId", "summary", "features", "improvements", "fixes"]
+                    }
+                  }
+                },
+                required: ["items"]
+              }
+            }
+          }),
+          requestTimeoutMs,
+          `Model ${modelName}`
+        );
+        const rawText = (response.text || "").trim();
+        if (!rawText) {
+          throw new Error(`Model ${modelName} returned empty response`);
+        }
+        const parsed = JSON.parse(rawText);
+        const rawItems = Array.isArray(parsed?.items) ? parsed.items : [];
+        const byId = /* @__PURE__ */ new Map();
+        for (const item of rawItems) {
+          if (!item || typeof item.batchId !== "string") continue;
+          const summary = typeof item.summary === "string" ? item.summary.trim() : "";
+          const features = normalizeStringArray(item.features);
+          const improvements = normalizeStringArray(item.improvements);
+          const fixes = normalizeStringArray(item.fixes);
+          if (!summary && features.length === 0 && improvements.length === 0 && fixes.length === 0) {
+            continue;
+          }
+          byId.set(item.batchId, {
+            batchId: item.batchId,
+            summary: summary || "\u7248\u672C\u529F\u80FD\u4F18\u5316\u4E0E\u7A33\u5B9A\u6027\u66F4\u65B0\u3002",
+            features,
+            improvements,
+            fixes
+          });
+        }
+        if (byId.size === 0) {
+          throw new Error(`Model ${modelName} produced no valid changelog items`);
+        }
+        return {
+          modelUsed: modelName,
+          items: batches.map((b) => byId.get(b.batchId)).filter((item) => Boolean(item))
+        };
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+        if (isAuthInvalidError(err)) {
+          throw new Error("\u670D\u52A1\u7AEF GEMINI_API_KEY \u65E0\u6548\u6216\u6743\u9650\u53D7\u9650\uFF0C\u65E0\u6CD5\u8C03\u7528 AI \u8F6C\u6362\u3002");
+        }
+        if (isNonRetryableModelError(err)) {
+          break;
+        }
+        if (attempt < MAX_ATTEMPTS_PER_MODEL) {
+          const remainingAfterFail = TOTAL_CHAIN_TIMEOUT_MS - (Date.now() - startedAt);
+          if (remainingAfterFail > RETRY_DELAY_MS + 500) {
+            await sleep(RETRY_DELAY_MS);
+          } else {
+            break;
+          }
+        }
+      }
+    }
+  }
+  throw new Error(
+    lastError?.message || "\u6240\u6709 AI \u6A21\u578B\u5747\u6682\u65F6\u4E0D\u53EF\u7528\uFF0C\u5DF2\u5207\u6362\u4E3A\u539F\u59CB\u66F4\u65B0\u8BB0\u5F55\u3002"
+  );
+}
+
 // server.ts
 import_dotenv.default.config();
 var app = (0, import_express.default)();
@@ -90,7 +304,7 @@ app.use("/api", (req, res, next) => {
   next();
 });
 var PORT = 3e3;
-var ai = new import_genai.GoogleGenAI({
+var ai = new import_genai2.GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   httpOptions: {
     headers: {
@@ -282,16 +496,16 @@ ${safeFullContent || cleanSelected}
       config: {
         responseMimeType: "application/json",
         responseSchema: {
-          type: import_genai.Type.OBJECT,
+          type: import_genai2.Type.OBJECT,
           properties: {
             suggestions: {
-              type: import_genai.Type.ARRAY,
+              type: import_genai2.Type.ARRAY,
               items: {
-                type: import_genai.Type.OBJECT,
+                type: import_genai2.Type.OBJECT,
                 properties: {
-                  replacement: { type: import_genai.Type.STRING },
-                  styleTag: { type: import_genai.Type.STRING },
-                  reason: { type: import_genai.Type.STRING }
+                  replacement: { type: import_genai2.Type.STRING },
+                  styleTag: { type: import_genai2.Type.STRING },
+                  reason: { type: import_genai2.Type.STRING }
                 },
                 required: ["replacement", "styleTag", "reason"]
               }
@@ -368,16 +582,16 @@ ${safeContent || "\uFF08\u6B63\u6587\u5C1A\u672A\u5C55\u5F00\uFF0C\u8BF7\u7ED3\u
       config: {
         responseMimeType: "application/json",
         responseSchema: {
-          type: import_genai.Type.OBJECT,
+          type: import_genai2.Type.OBJECT,
           properties: {
             suggestions: {
-              type: import_genai.Type.ARRAY,
+              type: import_genai2.Type.ARRAY,
               items: {
-                type: import_genai.Type.OBJECT,
+                type: import_genai2.Type.OBJECT,
                 properties: {
-                  title: { type: import_genai.Type.STRING },
-                  styleTag: { type: import_genai.Type.STRING },
-                  reason: { type: import_genai.Type.STRING }
+                  title: { type: import_genai2.Type.STRING },
+                  styleTag: { type: import_genai2.Type.STRING },
+                  reason: { type: import_genai2.Type.STRING }
                 },
                 required: ["title", "styleTag", "reason"]
               }
@@ -400,6 +614,26 @@ ${safeContent || "\uFF08\u6B63\u6587\u5C1A\u672A\u5C55\u5F00\uFF0C\u8BF7\u7ED3\u
   } catch (error) {
     console.error("AI Polish Title Error:", error);
     res.status(500).json({ error: error?.message || "AI \u6807\u9898\u6DA6\u8272\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002" });
+  }
+});
+app.post("/api/changelog/summarize", async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({
+        error: "\u670D\u52A1\u7AEF\u5C1A\u672A\u914D\u7F6E GEMINI_API_KEY\uFF0C\u5F53\u524D\u4EE5\u539F\u59CB\u66F4\u65B0\u8BB0\u5F55\u5C55\u793A\u3002"
+      });
+    }
+    const batches = sanitizeChangelogBatches(req.body?.batches);
+    if (batches.length === 0) {
+      return res.status(400).json({ error: "\u7F3A\u5C11\u53EF\u8F6C\u6362\u7684\u7248\u672C\u66F4\u65B0\u8BB0\u5F55\u3002" });
+    }
+    const result = await summarizeChangelogWithFallback(process.env.GEMINI_API_KEY, batches);
+    return res.json(result);
+  } catch (error) {
+    console.error("AI Changelog Summarize Error:", error);
+    return res.status(502).json({
+      error: error?.message || "AI \u8F6C\u6362\u66F4\u65B0\u65E5\u5FD7\u6682\u65F6\u4E0D\u53EF\u7528\uFF0C\u5DF2\u81EA\u52A8\u5207\u6362\u4E3A\u539F\u59CB\u66F4\u65B0\u8BB0\u5F55\u3002"
+    });
   }
 });
 app.use("/api", (_req, res) => {
