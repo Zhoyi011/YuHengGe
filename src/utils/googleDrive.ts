@@ -1,11 +1,9 @@
-import { GoogleAuthProvider, signInWithPopup } from 'firebase/auth';
 import { Capacitor } from '@capacitor/core';
-import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
-import { auth } from '../firebase';
 import { Post } from '../types';
 
 // In-memory cache for Google Drive OAuth Access Token (per session)
 let driveAccessToken: string | null = null;
+let gisScriptPromise: Promise<void> | null = null;
 
 export function getDriveAccessToken(): string | null {
   return driveAccessToken;
@@ -15,25 +13,52 @@ export function setDriveAccessToken(token: string | null) {
   driveAccessToken = token;
 }
 
-function isDriveAuthCancelled(err: any): boolean {
-  const code = String(err?.code || '').toLowerCase();
-  const msg = String(err?.message || '').toLowerCase();
-  return (
-    code === 'auth/popup-closed-by-user' ||
-    code === 'auth/cancelled-popup-request' ||
-    code === 'auth/user-cancelled' ||
-    msg.includes('canceled') ||
-    msg.includes('cancelled') ||
-    msg.includes('user_canceled') ||
-    msg.includes('16:') ||
-    msg.includes('12501')
-  );
+function getGoogleDriveClientId(): string {
+  return (import.meta.env.VITE_GOOGLE_DRIVE_CLIENT_ID as string | undefined)?.trim() || '';
+}
+
+function loadGisScript(): Promise<void> {
+  if (typeof window === 'undefined') {
+    return Promise.reject(new Error('当前环境不支持浏览器授权窗口。'));
+  }
+  const win = window as any;
+  if (win.google?.accounts?.oauth2) {
+    return Promise.resolve();
+  }
+  if (gisScriptPromise) {
+    return gisScriptPromise;
+  }
+  gisScriptPromise = new Promise<void>((resolve, reject) => {
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[src="https://accounts.google.com/gsi/client"]'
+    );
+    if (existing) {
+      existing.addEventListener('load', () => resolve(), { once: true });
+      existing.addEventListener(
+        'error',
+        () => reject(new Error('无法加载 Google 身份授权脚本，请检查网络连接。')),
+        { once: true }
+      );
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.onload = () => resolve();
+    script.onerror = () => {
+      gisScriptPromise = null;
+      reject(new Error('无法加载 Google Identity Services，请检查网络或代理设置。'));
+    };
+    document.head.appendChild(script);
+  });
+  return gisScriptPromise;
 }
 
 /**
- * Initiates Google OAuth specifically requesting the drive.file scope.
- * Uses native Google OAuth on Capacitor Android APK (avoiding WebView 403 disallowed_useragent)
- * and Firebase signInWithPopup on Web / PWA / Electron.
+ * Initiates standalone Google OAuth via Google Identity Services (GIS)
+ * requesting ONLY the narrow https://www.googleapis.com/auth/drive.file scope.
+ * Keeps tokens in memory only and completely independent from Supabase Auth.
  */
 export async function connectGoogleDrive(): Promise<string> {
   let isNative = false;
@@ -44,56 +69,62 @@ export async function connectGoogleDrive(): Promise<string> {
   }
 
   if (isNative) {
+    throw new Error(
+      'Android 客户端当前请使用「下载 Markdown / TXT」导出本地备份，或通过网页端 / 桌面端连接 Google Drive 云端备份。'
+    );
+  }
+
+  const clientId = getGoogleDriveClientId();
+  if (!clientId) {
+    throw new Error(
+      '尚未配置 Google Drive OAuth Client ID（环境变量 VITE_GOOGLE_DRIVE_CLIENT_ID），暂无法连接 Google Drive；您可先使用本地导出 Markdown / TXT 备份。'
+    );
+  }
+
+  await loadGisScript();
+
+  const googleOauth2 = (window as any).google?.accounts?.oauth2;
+  if (!googleOauth2 || typeof googleOauth2.initTokenClient !== 'function') {
+    throw new Error('Google 授权组件初始化失败，请刷新页面后重试。');
+  }
+
+  return await new Promise<string>((resolve, reject) => {
     try {
-      // useCredentialManager: false ensures the Android plugin invokes GoogleAuthUtil.getToken
-      // for the requested drive.file scope instead of returning a null accessToken.
-      // skipNativeAuth: true avoids mutating the current native FirebaseAuth session.
-      const result = await FirebaseAuthentication.signInWithGoogle({
-        skipNativeAuth: true,
-        useCredentialManager: false,
-        scopes: ['https://www.googleapis.com/auth/drive.file'],
+      const tokenClient = googleOauth2.initTokenClient({
+        client_id: clientId,
+        scope: 'https://www.googleapis.com/auth/drive.file',
+        prompt: 'select_account',
+        callback: (response: { access_token?: string; error?: string; error_description?: string }) => {
+          if (response.error) {
+            if (response.error === 'popup_closed_by_user' || response.error === 'access_denied') {
+              reject(new Error('您已取消 Google Drive 授权。'));
+            } else {
+              reject(new Error(response.error_description || response.error));
+            }
+            return;
+          }
+          if (!response.access_token) {
+            reject(new Error('未能从 Google Drive 授权中获取访问令牌。'));
+            return;
+          }
+          setDriveAccessToken(response.access_token);
+          resolve(response.access_token);
+        },
+        error_callback: (err: { type?: string; message?: string }) => {
+          if (err?.type === 'popup_closed') {
+            reject(new Error('您已取消 Google Drive 授权。'));
+          } else if (err?.type === 'popup_failed_to_open') {
+            reject(new Error('浏览器拦截了 Google 授权弹窗，请允许弹出窗口后重试。'));
+          } else {
+            reject(new Error(err?.message || 'Google Drive 授权异常，请重试。'));
+          }
+        },
       });
-      const token = result?.credential?.accessToken;
-      if (!token) {
-        throw new Error('未能从 Android 原生 Google 授权中获取到云端硬盘访问令牌，请确认已允许 Google Drive 权限并稍后重试。');
-      }
-      setDriveAccessToken(token);
-      return token;
-    } catch (error: any) {
-      console.error('Native Google Drive auth error:', error);
-      if (isDriveAuthCancelled(error)) {
-        throw new Error('您已取消 Google Drive 授权。');
-      }
-      const errText = `${error?.code || ''} ${error?.message || ''}`;
-      if (errText.includes('10:') || errText.includes('DEVELOPER_ERROR')) {
-        throw new Error('Android 原生 Google 授权签名不匹配，请核对 Firebase 包名（com.secret.reading）与 SHA-1 / SHA-256 指纹配置。');
-      }
-      throw error;
+      tokenClient.requestAccessToken({ prompt: 'select_account' });
+    } catch (err) {
+      reject(err);
     }
-  }
-
-  const provider = new GoogleAuthProvider();
-  provider.addScope('https://www.googleapis.com/auth/drive.file');
-  provider.setCustomParameters({ prompt: 'select_account' });
-
-  try {
-    const result = await signInWithPopup(auth, provider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    const token = credential?.accessToken;
-
-    if (!token) {
-      throw new Error('无法从 Google 授权中获取访问令牌 (Access Token)');
-    }
-
-    setDriveAccessToken(token);
-    return token;
-  } catch (error: any) {
-    console.error('Google Drive auth error:', error);
-    if (isDriveAuthCancelled(error)) {
-      throw new Error('您已取消 Google Drive 授权。');
-    }
-    throw error;
-  }
+  });
 }
 
 /**
@@ -105,49 +136,43 @@ export async function searchOrCreateFolder(token: string): Promise<string> {
   const query = `name = '${folderName}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
   const searchUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&fields=files(id)`;
 
-  try {
-    const searchRes = await fetch(searchUrl, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-    });
+  const searchRes = await fetch(searchUrl, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
 
-    if (!searchRes.ok) {
-      if (searchRes.status === 401) {
-        setDriveAccessToken(null);
-        throw new Error('Google Drive 授权失效，请重新连接账号。');
-      }
-      throw new Error(`无法查询 Google Drive 目录，状态码: ${searchRes.status}`);
+  if (!searchRes.ok) {
+    if (searchRes.status === 401) {
+      setDriveAccessToken(null);
+      throw new Error('Google Drive 授权失效，请重新连接账号。');
     }
-
-    const data = await searchRes.json();
-    if (data.files && data.files.length > 0) {
-      return data.files[0].id;
-    }
-
-    // If not found, create it
-    const createRes = await fetch('https://www.googleapis.com/drive/v3/files', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        name: folderName,
-        mimeType: 'application/vnd.google-apps.folder',
-      }),
-    });
-
-    if (!createRes.ok) {
-      throw new Error(`无法创建 Google Drive 备份文件夹，状态码: ${createRes.status}`);
-    }
-
-    const folderData = await createRes.json();
-    return folderData.id;
-  } catch (error: any) {
-    console.error('Error finding/creating backup folder:', error);
-    throw error;
+    throw new Error(`无法查询 Google Drive 目录，状态码: ${searchRes.status}`);
   }
+
+  const data = await searchRes.json();
+  if (data.files && data.files.length > 0) {
+    return data.files[0].id;
+  }
+
+  const createRes = await fetch('https://www.googleapis.com/drive/v3/files', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      name: folderName,
+      mimeType: 'application/vnd.google-apps.folder',
+    }),
+  });
+
+  if (!createRes.ok) {
+    throw new Error(`无法创建 Google Drive 备份文件夹，状态码: ${createRes.status}`);
+  }
+
+  const folderData = await createRes.json();
+  return folderData.id;
 }
 
 /**
@@ -169,7 +194,6 @@ ${post.isR18 ? '> **注意**: 本文标注为 R-18 限制级内容\n' : ''}
 ${post.content}
 `;
 
-  // Multipart/related body boundary configuration
   const boundary = 'secret_reading_drive_backup_boundary';
   const delimiter = `\r\n--${boundary}\r\n`;
   const closeDelim = `\r\n--${boundary}--`;
@@ -180,7 +204,7 @@ ${post.content}
     parents: [folderId],
   };
 
-  const body = 
+  const body =
     delimiter +
     'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
     JSON.stringify(metadata) +
@@ -189,28 +213,24 @@ ${post.content}
     fileContent +
     closeDelim;
 
-  try {
-    const uploadUrl = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink';
-    const response = await fetch(uploadUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': `multipart/related; boundary=${boundary}`,
-      },
-      body: body,
-    });
+  const uploadUrl =
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink';
+  const response = await fetch(uploadUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': `multipart/related; boundary=${boundary}`,
+    },
+    body,
+  });
 
-    if (!response.ok) {
-      if (response.status === 401) {
-        setDriveAccessToken(null);
-        throw new Error('Google Drive 授权失效，请重新连接账号。');
-      }
-      throw new Error(`备份上传失败，状态码: ${response.status}`);
+  if (!response.ok) {
+    if (response.status === 401) {
+      setDriveAccessToken(null);
+      throw new Error('Google Drive 授权失效，请重新连接账号。');
     }
-
-    return await response.json();
-  } catch (error: any) {
-    console.error(`Failed to backup post "${post.title}" to Google Drive:`, error);
-    throw error;
+    throw new Error(`备份上传失败，状态码: ${response.status}`);
   }
+
+  return await response.json();
 }

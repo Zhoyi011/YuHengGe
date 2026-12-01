@@ -1,19 +1,9 @@
-import React, { useState, useEffect } from 'react';
-import {
-  signInWithPopup,
-  signInWithRedirect,
-  getRedirectResult,
-  signInWithCredential,
-  GoogleAuthProvider,
-  User,
-} from 'firebase/auth';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
+import React, { useState } from 'react';
 import { Capacitor } from '@capacitor/core';
-import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
-import { Loader2, BookOpen, ShieldCheck, ExternalLink, Info } from 'lucide-react';
-import { safeLocalStorage, safeSessionStorage } from '../utils/safeStorage';
+import { Loader2, BookOpen, ShieldCheck, Info } from 'lucide-react';
+import { safeLocalStorage } from '../utils/safeStorage';
 import { detectPlatformEnvironment } from '../utils/platform';
+import { claimOrCreateUserProfile, signInWithGoogleOAuth } from '../lib/supabase';
 import DownloadCenterButton from './DownloadCenterButton';
 import DownloadCenterModal from './DownloadCenterModal';
 import { motion } from 'motion/react';
@@ -23,33 +13,20 @@ interface LoginProps {
   onSuccess: () => void;
 }
 
-const IOS_PWA_REDIRECT_MARKER = 'yuhengge_ios_pwa_redirect_at';
-
-function createGoogleProvider(): GoogleAuthProvider {
-  const provider = new GoogleAuthProvider();
-  provider.setCustomParameters({ prompt: 'select_account' });
-  return provider;
-}
-
 function isUserCancellationError(err: any): boolean {
   const code = String(err?.code || '').toLowerCase();
   const msg = String(err?.message || '').toLowerCase();
   return (
-    code === 'auth/popup-closed-by-user' ||
-    code === 'auth/cancelled-popup-request' ||
-    code === 'auth/user-cancelled' ||
+    code === 'user_cancelled' ||
     msg.includes('canceled') ||
     msg.includes('cancelled') ||
-    msg.includes('user_canceled') ||
-    msg.includes('16:') ||
-    msg.includes('12501')
+    msg.includes('取消')
   );
 }
 
-export default function Login({ onNavigate, onSuccess }: LoginProps) {
+export default function Login({ onNavigate: _onNavigate, onSuccess }: LoginProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [showRedirectFallback, setShowRedirectFallback] = useState(false);
   const [showDownloadModal, setShowDownloadModal] = useState(false);
 
   const platformInfo = React.useMemo(() => detectPlatformEnvironment(), []);
@@ -63,212 +40,49 @@ export default function Login({ onNavigate, onSuccess }: LoginProps) {
   const isIOSStandalonePWA =
     !isNativePlatform && platformInfo.isPWAStandalone && platformInfo.visitorOS === 'ios';
 
-  const ensureUserProfile = React.useCallback(async (user: User) => {
-    const userRef = doc(db, 'users', user.uid);
-    const userDoc = await getDoc(userRef);
-
-    if (!userDoc.exists()) {
-      const emailVal = user.email || '';
-      const isBootstrapOwner = [
-        'zhoyilee@gmail.com',
-        'junyit.luee11@gmail.com',
-        'omnige.noreply@gmail.com',
-      ].includes(emailVal.toLowerCase().trim());
-      const initialRole = isBootstrapOwner ? 'owner' : 'reader';
-
-      const payload = {
-        firebaseUid: user.uid,
-        email: emailVal.toLowerCase().trim(),
-        username: user.displayName || `读者_${user.uid.slice(0, 6)}`,
-        birthday: '',
-        avatar:
-          user.photoURL ||
-          'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80',
-        role: initialRole,
-        createdAt: new Date().toISOString(),
-        onboarded: false,
-      };
-
-      try {
-        await setDoc(userRef, payload);
-      } catch (fError) {
-        handleFirestoreError(fError, OperationType.WRITE, `users/${user.uid}`);
-      }
-    }
-  }, []);
-
   const formatAuthError = React.useCallback(
     (err: any): string => {
       const errorCode = String(err?.code || '');
       const errorMsg = String(err?.message || '');
-      const errorStr = `${errorCode} ${errorMsg}`;
+      const errorStr = `${errorCode} ${errorMsg}`.toLowerCase();
 
-      if (errorStr.includes('auth/unauthorized-domain') || errorStr.includes('unauthorized-domain')) {
-        const currentDomain = window.location.hostname || 'localhost';
-        return `【网域授权未配置】\n当前访问域名（${currentDomain}）尚未加入 Firebase Authentication 授权网域。\n\n请前往 Firebase Console 控制台：\n1. 进入 Authentication ➔ Settings ➔ Authorized domains\n2. 确认已添加以下域名：\n👉 ${currentDomain}\n👉 yuhengge.vercel.app\n👉 localhost\n\n配置后刷新页面即可完成 Google 登录。`;
+      if (
+        errorStr.includes('redirect_uri') ||
+        errorStr.includes('redirect url') ||
+        errorStr.includes('requested path is invalid')
+      ) {
+        const currentOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://yuhengge.vercel.app';
+        return `【OAuth 回调地址未授权】\n请在 Supabase Dashboard ➔ Authentication ➔ URL Configuration 中把当前地址加入 Redirect URLs：\n👉 ${currentOrigin}/**\n\n并确认 Google Cloud Console OAuth 客户端的 Authorized redirect URIs 已配置：\n👉 https://orvyeueymeohrpubdmdu.supabase.co/auth/v1/callback`;
       }
-      if (errorStr.includes('the client is offline') || errorStr.includes('offline')) {
-        return '【数据库连接异常】\n已完成 Google 账号验证，但读取 Cloud Firestore 时处于离线或连接受阻状态，请检查网络或刷新重试。';
+      if (errorStr.includes('provider is not enabled') || errorStr.includes('unsupported provider')) {
+        return 'Google 登录方式在 Supabase 控制台尚未启用，请前往 Authentication ➔ Providers 中开启 Google 并填入 Client ID 与 Client Secret。';
       }
-      if (errorCode === 'auth/operation-not-allowed') {
-        return 'Google 登录方式在 Firebase 控制台尚未启用，请前往 Sign-in method 中开启 Google 登录。';
-      }
-      if (errorCode === 'auth/popup-blocked') {
-        return '登录弹窗被浏览器拦截，请允许弹窗或点击下方「改用页面跳转登录」。';
+      if (errorStr.includes('failed to fetch') || errorStr.includes('offline') || errorStr.includes('network')) {
+        return '【云端连接异常】\n无法连接 Supabase 身份网关或数据库，请检查网络连接或稍后重试。';
       }
       if (isUserCancellationError(err)) {
         return isNativePlatform
           ? '您已取消 Google 账号选择，未能完成登录。'
           : '您已关闭登录窗口，未能完成登录。';
       }
-      if (errorStr.includes('10:') || errorStr.includes('DEVELOPER_ERROR')) {
-        return 'Android 原生 Google 登录签名配置不匹配（DEVELOPER_ERROR / 10），请核对 Firebase 控制台中的包名（com.secret.reading）与当前 APK 的 SHA-1 / SHA-256 指纹是否一致，并重新同步 google-services.json。';
-      }
       return errorMsg || '谷歌登录失败，请稍后重试。';
     },
     [isNativePlatform]
   );
 
-  // Handle redirect-based Google sign-in completion (Web / iOS PWA fallback)
-  useEffect(() => {
-    if (isNativePlatform) return;
-
-    let active = true;
-    const checkRedirectSignIn = async () => {
-      const pendingRedirectAt = safeSessionStorage.getItem(IOS_PWA_REDIRECT_MARKER);
-      try {
-        const redirectResult = await getRedirectResult(auth);
-        if (!active) return;
-
-        if (redirectResult?.user) {
-          safeSessionStorage.removeItem(IOS_PWA_REDIRECT_MARKER);
-          setLoading(true);
-          await ensureUserProfile(redirectResult.user);
-          if (active) {
-            onSuccess();
-          }
-          return;
-        }
-
-        if (isIOSStandalonePWA && pendingRedirectAt) {
-          safeSessionStorage.removeItem(IOS_PWA_REDIRECT_MARKER);
-          setShowRedirectFallback(true);
-          setError(
-            '检测到 iOS 主屏幕 PWA 环境在跳转回调后未能保留登录会话（这是 iOS WebKit 的独立存储隔离限制）。建议您：\n1. 点击下方「在页面中跳转登录」重试；或\n2. 在 Safari 浏览器打开本站点完成登录，或关闭「跨站跟踪限制」后重试。'
-          );
-        }
-      } catch (err: any) {
-        if (!active) return;
-        safeSessionStorage.removeItem(IOS_PWA_REDIRECT_MARKER);
-        console.error('Redirect Google sign in check failed:', err);
-        setShowRedirectFallback(true);
-        setError(formatAuthError(err));
-      } finally {
-        if (active) {
-          setLoading(false);
-        }
-      }
-    };
-
-    void checkRedirectSignIn();
-    return () => {
-      active = false;
-    };
-  }, [isNativePlatform, isIOSStandalonePWA, ensureUserProfile, onSuccess, formatAuthError]);
-
-  const handleNativeGoogleSignIn = async () => {
-    let nativeResult;
-    try {
-      nativeResult = await FirebaseAuthentication.signInWithGoogle({
-        skipNativeAuth: true,
-        customParameters: [{ key: 'prompt', value: 'select_account' }],
-      });
-    } catch (primaryErr: any) {
-      if (isUserCancellationError(primaryErr)) {
-        throw primaryErr;
-      }
-      // Fallback to legacy Play Services GoogleSignIn intent on older Android devices
-      // where Android Credential Manager is unavailable or throws provider errors.
-      nativeResult = await FirebaseAuthentication.signInWithGoogle({
-        skipNativeAuth: true,
-        useCredentialManager: false,
-        customParameters: [{ key: 'prompt', value: 'select_account' }],
-      });
-    }
-
-    const idToken = nativeResult?.credential?.idToken;
-    if (!idToken) {
-      throw new Error('未能从 Android 原生 Google 服务获取身份令牌（idToken），请核对 google-services.json 配置。');
-    }
-
-    const credential = GoogleAuthProvider.credential(idToken);
-    const result = await signInWithCredential(auth, credential);
-    await ensureUserProfile(result.user);
-    onSuccess();
-  };
-
-  const handleRedirectSignIn = async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      safeLocalStorage.removeItem('local_mock_user');
-      if (isIOSStandalonePWA) {
-        safeSessionStorage.setItem(IOS_PWA_REDIRECT_MARKER, String(Date.now()));
-      }
-      await signInWithRedirect(auth, createGoogleProvider());
-    } catch (err: any) {
-      safeSessionStorage.removeItem(IOS_PWA_REDIRECT_MARKER);
-      console.error('Google redirect sign in failed:', err);
-      setError(formatAuthError(err));
-      setLoading(false);
-    }
-  };
-
   const handleGoogleSignIn = async () => {
     setLoading(true);
     setError(null);
-    setShowRedirectFallback(false);
 
     try {
       safeLocalStorage.removeItem('local_mock_user');
-
-      if (isNativePlatform) {
-        await handleNativeGoogleSignIn();
-        return;
-      }
-
-      const provider = createGoogleProvider();
-      try {
-        const result = await signInWithPopup(auth, provider);
-        await ensureUserProfile(result.user);
+      const session = await signInWithGoogleOAuth();
+      if (session) {
+        await claimOrCreateUserProfile();
         onSuccess();
-      } catch (popupErr: any) {
-        const code = String(popupErr?.code || '');
-        const shouldAutoRedirect =
-          code === 'auth/popup-blocked' ||
-          code === 'auth/operation-not-supported-in-this-environment' ||
-          (isIOSStandalonePWA && !isUserCancellationError(popupErr));
-
-        if (shouldAutoRedirect) {
-          if (isIOSStandalonePWA) {
-            safeSessionStorage.setItem(IOS_PWA_REDIRECT_MARKER, String(Date.now()));
-          }
-          await signInWithRedirect(auth, createGoogleProvider());
-          return;
-        }
-        throw popupErr;
       }
     } catch (err: any) {
       console.error('Google sign in failed:', err);
-      const code = String(err?.code || '');
-      if (
-        !isNativePlatform &&
-        (code === 'auth/popup-blocked' ||
-          code === 'auth/popup-closed-by-user' ||
-          isIOSStandalonePWA)
-      ) {
-        setShowRedirectFallback(true);
-      }
       setError(formatAuthError(err));
     } finally {
       setLoading(false);
@@ -342,23 +156,11 @@ export default function Login({ onNavigate, onSuccess }: LoginProps) {
             )}
           </button>
 
-          {!isNativePlatform && (showRedirectFallback || isIOSStandalonePWA) && (
-            <button
-              type="button"
-              onClick={handleRedirectSignIn}
-              disabled={loading}
-              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-gray-200 bg-gray-50/80 hover:bg-gray-100 text-xs font-semibold text-gray-700 transition-colors disabled:opacity-50 cursor-pointer"
-            >
-              <ExternalLink className="h-3.5 w-3.5 text-indigo-600" />
-              <span>弹窗受阻或 iOS 主屏幕应用异常？改用页面跳转登录</span>
-            </button>
-          )}
-
           {isIOSStandalonePWA && (
             <div className="flex items-start gap-2 rounded-xl bg-amber-50/70 border border-amber-100 p-3 text-[11px] text-amber-800 leading-relaxed font-medium">
               <Info className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
               <span>
-                iOS 主屏幕 PWA 提示：系统会对主屏幕应用与 Safari 做存储隔离。若登录后未自动进入，请尝试改用跳转登录或先在 Safari 浏览器打开本页面登录。
+                iOS 主屏幕 PWA 提示：系统会对主屏幕应用与 Safari 做存储隔离。若登录后未自动进入，请先在 Safari 浏览器打开本页面完成登录。
               </span>
             </div>
           )}
@@ -367,7 +169,7 @@ export default function Login({ onNavigate, onSuccess }: LoginProps) {
             <ShieldCheck className="h-4.5 w-4.5 text-indigo-600 shrink-0" />
             <span>
               {isNativePlatform
-                ? '已启用 Android 原生 Google 凭证登录，无需跳转外置浏览器'
+                ? '将通过系统安全浏览器标签页完成 Google 授权并自动回跳应用'
                 : '采用 Google SSO 原生单点登录，不保存任何第三方明文密码'}
             </span>
           </div>

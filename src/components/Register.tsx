@@ -1,18 +1,12 @@
 import React from 'react';
-import {
-  GoogleAuthProvider,
-  signInWithPopup,
-  signInWithRedirect,
-  getRedirectResult,
-  signInWithCredential,
-  User,
-} from 'firebase/auth';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { Capacitor } from '@capacitor/core';
-import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import {
+  supabase,
+  signInWithGoogleOAuth,
+  claimOrCreateUserProfile,
+} from '../lib/supabase';
 import { BookOpen, ShieldCheck, ArrowLeft } from 'lucide-react';
-import { safeLocalStorage, safeSessionStorage } from '../utils/safeStorage';
+import { safeLocalStorage } from '../utils/safeStorage';
 import { detectPlatformEnvironment } from '../utils/platform';
 import { motion } from 'motion/react';
 
@@ -20,8 +14,6 @@ interface RegisterProps {
   onNavigate: (route: string) => void;
   onSuccess: () => void;
 }
-
-const IOS_PWA_REGISTER_REDIRECT_MARKER = 'yuhengge_ios_pwa_register_redirect_at';
 
 function isUserCancellationError(err: any): boolean {
   const code = String(err?.code || '').toLowerCase();
@@ -33,8 +25,7 @@ function isUserCancellationError(err: any): boolean {
     msg.includes('canceled') ||
     msg.includes('cancelled') ||
     msg.includes('user_canceled') ||
-    msg.includes('16:') ||
-    msg.includes('12501')
+    msg.includes('closed')
   );
 }
 
@@ -50,60 +41,17 @@ export default function Register({ onNavigate, onSuccess }: RegisterProps) {
       return platformInfo.isNativeApp;
     }
   }, [platformInfo.isNativeApp]);
-  const isIOSStandalonePWA =
-    !isNativePlatform && platformInfo.isPWAStandalone && platformInfo.visitorOS === 'ios';
-
-  const ensureUserProfile = React.useCallback(async (user: User) => {
-    const userRef = doc(db, 'users', user.uid);
-    const userDoc = await getDoc(userRef);
-
-    if (!userDoc.exists()) {
-      const emailVal = user.email || '';
-      const isBootstrapOwner = [
-        'zhoyilee@gmail.com',
-        'junyit.luee11@gmail.com',
-        'omnige.noreply@gmail.com',
-      ].includes(emailVal.toLowerCase().trim());
-      const initialRole = isBootstrapOwner ? 'owner' : 'reader';
-
-      const payload = {
-        firebaseUid: user.uid,
-        email: emailVal.toLowerCase().trim(),
-        username: user.displayName || `读者_${user.uid.slice(0, 6)}`,
-        birthday: '',
-        avatar:
-          user.photoURL ||
-          'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80',
-        role: initialRole,
-        createdAt: new Date().toISOString(),
-        onboarded: false,
-      };
-
-      try {
-        await setDoc(userRef, payload);
-      } catch (fError) {
-        handleFirestoreError(fError, OperationType.WRITE, `users/${user.uid}`);
-      }
-    }
-  }, []);
 
   const formatRegisterError = React.useCallback(
     (err: any): string => {
-      const errorCode = String(err?.code || '');
       const errorMsg = String(err?.message || '');
-      const errorStr = `${errorCode} ${errorMsg}`;
+      const lower = errorMsg.toLowerCase();
 
-      if (errorStr.includes('auth/unauthorized-domain') || errorStr.includes('unauthorized-domain')) {
-        const currentDomain = window.location.hostname || 'localhost';
-        return `【网域授权未配置】\n当前访问域名（${currentDomain}）尚未加入 Firebase Authentication 授权网域。\n\n请前往 Firebase Console 控制台：\n1. 进入 Authentication ➔ Settings ➔ Authorized domains\n2. 确认已添加以下域名：\n👉 ${currentDomain}\n👉 yuhengge.vercel.app\n👉 localhost\n\n添加完成后刷新此页面即可完成 Google 注册。`;
+      if (lower.includes('redirect_uri_mismatch') || lower.includes('invalid redirect')) {
+        const currentDomain = window.location.origin;
+        return `【OAuth 回调地址未授权】\n当前访问地址（${currentDomain}）尚未加入 Supabase Authentication Redirect URLs 白名单。\n\n请前往 Supabase Dashboard ➔ Authentication ➔ URL Configuration：\n添加 ${currentDomain}/** 与 https://yuhengge.vercel.app/** 后重试。`;
       }
-      if (errorStr.includes('the client is offline') || errorStr.includes('offline')) {
-        return '【数据库连接异常】\n已连接 Google 账号认证，但读取 Cloud Firestore 时处于离线或连接受阻状态，请检查网络或刷新重试。';
-      }
-      if (errorCode === 'auth/operation-not-allowed') {
-        return 'Google 登录方式在 Firebase 控制台尚未启用，请前往 Sign-in method 中开启 Google 登录。';
-      }
-      if (errorCode === 'auth/popup-blocked') {
+      if (lower.includes('popup') && lower.includes('blocked')) {
         return '注册窗口被浏览器拦截，请允许弹窗或重新点击授权。';
       }
       if (isUserCancellationError(err)) {
@@ -111,105 +59,42 @@ export default function Register({ onNavigate, onSuccess }: RegisterProps) {
           ? '您已取消 Google 账号选择，未能完成注册。'
           : '您已关闭授权窗口，未能完成注册。';
       }
-      if (errorStr.includes('10:') || errorStr.includes('DEVELOPER_ERROR')) {
-        return 'Android 原生 Google 登录签名配置不匹配（DEVELOPER_ERROR / 10），请核对 Firebase 包名（com.secret.reading）与 SHA-1 / SHA-256 指纹配置。';
-      }
       return errorMsg || '注册失败，请返回并重试。';
     },
     [isNativePlatform]
   );
 
   React.useEffect(() => {
-    if (isNativePlatform) return;
-    let active = true;
-
-    (async () => {
-      try {
-        const redirectResult = await getRedirectResult(auth);
-        if (!active) return;
-
-        if (redirectResult?.user) {
-          safeSessionStorage.removeItem(IOS_PWA_REGISTER_REDIRECT_MARKER);
-          setLoading(true);
-          await ensureUserProfile(redirectResult.user);
-          if (active) onSuccess();
-          return;
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange(async (event, session) => {
+      if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') && session?.user) {
+        try {
+          await claimOrCreateUserProfile();
+          onSuccess();
+        } catch (err: any) {
+          console.warn('Register post-auth profile claim error:', err);
         }
-
-        const marker = safeSessionStorage.getItem(IOS_PWA_REGISTER_REDIRECT_MARKER);
-        if (marker && isIOSStandalonePWA && !auth.currentUser) {
-          safeSessionStorage.removeItem(IOS_PWA_REGISTER_REDIRECT_MARKER);
-          setError(
-            '检测到从 iOS 独立桌面应用发起跳转后状态未回传。请在 Safari 浏览器打开 yuhengge.vercel.app 完成登录/注册，或在主屏应用内直接允许弹窗登录。'
-          );
-        }
-      } catch (err: any) {
-        if (!active) return;
-        safeSessionStorage.removeItem(IOS_PWA_REGISTER_REDIRECT_MARKER);
-        setError(formatRegisterError(err));
-      } finally {
-        if (active) setLoading(false);
       }
-    })();
+    });
 
     return () => {
-      active = false;
+      subscription.unsubscribe();
     };
-  }, [ensureUserProfile, formatRegisterError, isIOSStandalonePWA, isNativePlatform, onSuccess]);
+  }, [onSuccess]);
 
   const handleGoogleSignUp = async () => {
     setLoading(true);
     setError(null);
     try {
       safeLocalStorage.removeItem('local_mock_user');
-
-      if (isNativePlatform) {
-        let nativeResult;
-        try {
-          nativeResult = await FirebaseAuthentication.signInWithGoogle({
-            skipNativeAuth: true,
-            customParameters: [{ key: 'prompt', value: 'select_account' }],
-          });
-        } catch (primaryErr: any) {
-          if (isUserCancellationError(primaryErr)) {
-            throw primaryErr;
-          }
-          // Fallback to legacy Play Services GoogleSignIn intent on older Android devices
-          nativeResult = await FirebaseAuthentication.signInWithGoogle({
-            skipNativeAuth: true,
-            useCredentialManager: false,
-            customParameters: [{ key: 'prompt', value: 'select_account' }],
-          });
-        }
-        const idToken = nativeResult?.credential?.idToken;
-        if (!idToken) {
-          throw new Error('未能从 Android 原生 Google 登录中获取到有效凭证 (idToken)，请确认已配置 google-services.json 与 SHA-1/SHA-256 指纹。');
-        }
-        const credential = GoogleAuthProvider.credential(idToken);
-        const userCredential = await signInWithCredential(auth, credential);
-        await ensureUserProfile(userCredential.user);
+      const result = await signInWithGoogleOAuth();
+      if (result?.user) {
+        await claimOrCreateUserProfile();
         onSuccess();
         return;
       }
-
-      const provider = new GoogleAuthProvider();
-      provider.setCustomParameters({ prompt: 'select_account' });
-      try {
-        const result = await signInWithPopup(auth, provider);
-        await ensureUserProfile(result.user);
-        onSuccess();
-      } catch (popupErr: any) {
-        const code = String(popupErr?.code || '');
-        if (
-          isIOSStandalonePWA &&
-          (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment')
-        ) {
-          safeSessionStorage.setItem(IOS_PWA_REGISTER_REDIRECT_MARKER, String(Date.now()));
-          await signInWithRedirect(auth, provider);
-          return;
-        }
-        throw popupErr;
-      }
+      // Redirect or native browser flow will complete via callback/appUrlOpen listener
     } catch (err: any) {
       console.error('Google sign up failed:', err);
       setError(formatRegisterError(err));

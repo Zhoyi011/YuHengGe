@@ -1,8 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { collection, query, where, orderBy, limit, onSnapshot, doc, getDoc, setDoc, addDoc, updateDoc, deleteDoc, arrayUnion, increment } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import * as supabaseDb from '../lib/supabaseDb';
 import { Post, AppUser, Announcement, StoryBounty, CPVoteTheme, UserStreak, BountyClaim } from '../types';
-import { Search, PenTool, LayoutGrid, List, Heart, Calendar, User as UserIcon, BookOpen, AlertCircle, Eye, Bookmark, Tag, SlidersHorizontal, Check, X, Megaphone, Sparkles, Star, Flame, Trophy, TrendingUp, Plus, ChevronRight, HelpCircle, Send, Award, Gift, Clock, Ban, ShieldCheck } from 'lucide-react';
+import { Search, PenTool, LayoutGrid, List, Heart, Calendar, User as UserIcon, BookOpen, AlertCircle, Eye, EyeOff, Bookmark, Tag, SlidersHorizontal, Check, X, Megaphone, Sparkles, Star, Flame, Trophy, TrendingUp, Plus, ChevronRight, HelpCircle, Send, Award, Gift, Clock, Ban, ShieldCheck, RefreshCw } from 'lucide-react';
 import { searchMatches } from '../utils/chineseConverter';
 import ImageWrapper from './ImageWrapper';
 import { motion, AnimatePresence } from 'motion/react';
@@ -14,27 +13,49 @@ import ConfirmModal from './ConfirmModal';
 import { showAppToast } from '../utils/toast';
 import { safeLocalStorage } from '../utils/safeStorage';
 import { detectPlatformEnvironment, isSafeHttpUrl, openExternalUrl } from '../utils/platform';
-import firebaseAppletConfig from '../../firebase-applet-config.json';
+import { useR18Privacy } from '../utils/r18Privacy';
+import {
+  getCachedActiveCampaignEvents,
+  getCachedActiveCpPoll,
+  getCachedAnnouncements,
+  getCachedFollowingIds,
+  getCachedHomePosts,
+  getCachedStoryBounties,
+  getCachedTopFans,
+  getCachedUserStreak,
+  getHomePostsCacheVersion,
+  setCachedActiveCampaignEvents,
+  setCachedActiveCpPoll,
+  setCachedStoryBounties,
+  setCachedUserStreak,
+} from '../utils/dataCache';
+
+export type QueryWithCacheFn = <T>(
+  cacheKey: string,
+  conditions: Record<string, unknown>,
+  fetcher: () => Promise<T>,
+  options?: { ttlMs?: number; forceRefresh?: boolean }
+) => Promise<T>;
 
 interface HomeProps {
   user: AppUser | null;
   onNavigate: (route: string) => void;
   onSelectPost: (postId: string) => void;
   onSelectAuthor?: (authorId: string) => void;
+  queryWithCache?: QueryWithCacheFn;
 }
 
 import { TAG_CATEGORIES, AVAILABLE_TAGS } from '../utils/tagConstants';
 
 type SortOption = 'latest' | 'non-r18' | 'r18' | 'following' | 'hottest' | 'likes' | 'collects';
 
-export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }: HomeProps) {
+export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor, queryWithCache }: HomeProps) {
   const [posts, setPosts] = useState<Post[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [feedLimit, setFeedLimit] = useState(15);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
-  const [indexErrorLink, setIndexErrorLink] = useState<string | null>(null);
 
   // 400ms search input debounce to eliminate unnecessary calculation/queries
   useEffect(() => {
@@ -91,93 +112,76 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
 
   // 5. Campaign & Official Events
   const [campaignEvents, setCampaignEvents] = useState<any[]>([]);
+  const [refreshingPosts, setRefreshingPosts] = useState(false);
+  const [postsRefreshTick, setPostsRefreshTick] = useState(0);
 
+  // Load bounded published posts via shared TTL cache (eliminates per-remount onSnapshot)
   useEffect(() => {
-    setLoading(true);
+    let cancelled = false;
+    const isManualRefresh = postsRefreshTick > 0;
+    if (isManualRefresh) {
+      setRefreshingPosts(true);
+    } else if (posts.length === 0) {
+      setLoading(true);
+    }
 
-    const safetyTimer = setTimeout(() => {
-      setLoading(false);
-    }, 2500);
+    const loadPostsPromise = queryWithCache
+      ? queryWithCache(
+          'home_posts',
+          {
+            collection: 'posts',
+            status: 'published',
+            orderBy: 'createdAt',
+            feedLimit,
+            cacheVersion: getHomePostsCacheVersion(),
+          },
+          () => getCachedHomePosts(feedLimit, isManualRefresh),
+          { ttlMs: 3 * 60 * 1000, forceRefresh: isManualRefresh }
+        )
+      : getCachedHomePosts(feedLimit, isManualRefresh);
 
-    const postsRef = collection(db, 'posts');
-    
-    // Proper indexed query with limit(15)
-    const qProper = query(
-      postsRef,
-      where('status', '==', 'published'),
-      orderBy('createdAt', 'desc'),
-      limit(feedLimit)
-    );
-
-    // Unsorted fallback query with limit(15)
-    const qFallback = query(
-      postsRef,
-      where('status', '==', 'published'),
-      limit(feedLimit)
-    );
-
-    let unsubscribe: () => void = () => {};
-
-    const startListener = (useFallback: boolean) => {
-      if (unsubscribe) unsubscribe();
-
-      const qToUse = useFallback ? qFallback : qProper;
-
-      unsubscribe = onSnapshot(qToUse, (snapshot) => {
-        clearTimeout(safetyTimer);
-        const loadedPosts = snapshot.docs.map((d) => ({
-          id: d.id,
-          ...d.data(),
-        })) as Post[];
-
-        if (useFallback) {
-          // Default sorting client-side
-          loadedPosts.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-        }
+    loadPostsPromise
+      .then(({ posts: loadedPosts }) => {
+        if (cancelled) return;
         setPosts(loadedPosts);
-        setLoading(false);
-      }, (error) => {
-        clearTimeout(safetyTimer);
-        const errorStr = (error.message || String(error)).toLowerCase();
-        if (!useFallback && (errorStr.includes('index') || errorStr.includes('composite') || errorStr.includes('failed-precondition'))) {
-          console.warn("Home component detected missing composite index. Falling back to client-side sorting gracefully...", error);
-          const currentProjectId = (firebaseAppletConfig as Record<string, string>)?.projectId || 'omnige';
-          setIndexErrorLink(
-            `https://console.firebase.google.com/project/${encodeURIComponent(currentProjectId)}/firestore/indexes`
-          );
-          startListener(true);
-        } else {
-          console.warn("Firestore loading posts failed:", error);
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          console.warn("Failed loading posts:", error);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
           setLoading(false);
+          setRefreshingPosts(false);
         }
       });
-    };
-
-    startListener(false);
 
     return () => {
-      clearTimeout(safetyTimer);
-      if (unsubscribe) unsubscribe();
+      cancelled = true;
     };
-  }, [feedLimit]);
+  }, [feedLimit, postsRefreshTick]);
 
-  // Listen to authors followed by current user
+  // Lazy-fetch followed author IDs only when user chooses "关注作者优先" sort
   useEffect(() => {
-    if (!user) {
-      setFollowingIds([]);
+    if (!user?.uid || sortBy !== 'following') {
+      if (!user) setFollowingIds([]);
       return;
     }
-    const q = query(collection(db, 'follows'), where('followerId', '==', user.firebaseUid));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const ids = snapshot.docs.map(doc => doc.data().followingId) as string[];
-      setFollowingIds(ids);
-    }, (error) => {
-      console.error("Failed to load following in Home:", error);
-    });
-    return () => unsubscribe();
-  }, [user]);
+    let cancelled = false;
+    getCachedFollowingIds(user.uid)
+      .then((ids) => {
+        if (!cancelled) setFollowingIds(ids);
+      })
+      .catch((error) => {
+        console.error("Failed to load following in Home:", error);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid, sortBy]);
 
-  // Listen to system announcements
+  // Fetch cached active system announcements (5-min TTL)
   useEffect(() => {
     try {
       const closed = safeLocalStorage.getItem('closed_announcements');
@@ -188,21 +192,17 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
       console.error(e);
     }
 
-    const q = query(
-      collection(db, 'announcements'),
-      where('active', '==', true)
-    );
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const loaded = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data()
-      })) as Announcement[];
-      loaded.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-      setAnnouncements(loaded);
-    }, (error) => {
-      console.error("Failed to load announcements in Home:", error);
-    });
-    return () => unsubscribe();
+    let cancelled = false;
+    getCachedAnnouncements()
+      .then((loaded) => {
+        if (!cancelled) setAnnouncements(loaded);
+      })
+      .catch((error) => {
+        console.error("Failed to load announcements in Home:", error);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleCloseAnnouncement = (id: string) => {
@@ -217,31 +217,33 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
 
   // ==========================================
   // COMMUNITY HUB & INTERACTIVE ENGINE LOGIC
-  // ========================================  // 1. Listen to User Streak
+  // ==========================================
+  // 1. Lazy-load User Streak only when Community tab is open (5-min cache)
   useEffect(() => {
-    if (!user) {
+    if (!user?.uid) {
       setStreakInfo(null);
       return;
     }
-    const streakDocRef = doc(db, 'user_streaks', user.firebaseUid);
-    const unsubscribe = onSnapshot(streakDocRef, (snap) => {
-      if (snap.exists()) {
-        setStreakInfo(snap.data() as UserStreak);
-      } else {
-        setStreakInfo(null);
-      }
-    }, (error) => {
-      console.error("Failed to load streakInfo:", error);
-    });
-    return () => unsubscribe();
-  }, [user]);
+    if (homeTab !== 'community') return;
+    let cancelled = false;
+    getCachedUserStreak(user.uid)
+      .then((streak) => {
+        if (!cancelled) setStreakInfo(streak);
+      })
+      .catch((error) => {
+        console.error("Failed to load streakInfo:", error);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid, homeTab]);
 
-  // Synchronize achievement badges when user loads or switches tabs
+  // Synchronize achievement badges once per 12h persisted cooldown
   useEffect(() => {
-    if (!user) return;
-    evaluateUserAchievements(user.firebaseUid, user.username)
-      .catch(err => console.warn("Failed syncing achievements on mount/community-switch:", err));
-  }, [user?.firebaseUid, homeTab]);
+    if (!user?.uid) return;
+    evaluateUserAchievements(user.uid, user.username)
+      .catch(err => console.warn("Failed syncing achievements on mount:", err));
+  }, [user?.uid]);
 
   // Streak Check-In action
   const handleCheckIn = async () => {
@@ -252,7 +254,22 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
     setCheckingIn(true);
     try {
       const res = await performDailyCheckIn(user);
-      showAppToast(res.message, "success");
+      if (res.success) {
+        const todayStr = getLocalDateString(0);
+        const updatedStreak: UserStreak = {
+          id: user.uid,
+          userId: user.uid,
+          username: user.username,
+          streakCount: res.streakDays,
+          lastCheckedIn: todayStr,
+          history: Array.from(new Set([...(streakInfo?.history || []), todayStr])),
+          badges: res.badges,
+          updatedAt: new Date().toISOString(),
+        };
+        setStreakInfo(updatedStreak);
+        setCachedUserStreak(user.uid, updatedStreak);
+      }
+      showAppToast(res.message, res.success ? "success" : "info");
     } catch (error: any) {
       console.error("Check-in failed:", error);
       showAppToast("打卡失败: " + (error?.message || "网络异常，请重试"), "error");
@@ -261,38 +278,50 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
     }
   };
 
-  // 2. Listen to CP Poll
+  // 2. Cached CP Poll (lazy-loaded only when community tab is active)
+  const pollSeedAttemptedRef = React.useRef(false);
   useEffect(() => {
-    const q = query(collection(db, 'cp_polls'), where('isActive', '==', true));
-    const unsubscribe = onSnapshot(q, async (snap) => {
-      if (!snap.empty) {
-        const firstDoc = snap.docs[0];
-        setCpPoll({ id: firstDoc.id, ...firstDoc.data() } as CPVoteTheme);
-      } else {
-        console.log("CP Polls empty; seeding default monthly theme...");
-        const defaultPollId = 'monthly_theme_june_2026';
-        const defaultPoll: Omit<CPVoteTheme, 'id'> = {
-          title: '本月最虐CP Pick榜 💔',
-          description: '本月主题：宿命对立与爱恨纠葛。谁才是你心中最意难平的同人CP？快为你心爱的CP投上宝贵的一票，前两名将获得全站特别推荐位！',
-          isActive: true,
-          candidates: [
-            { id: 'cand_1', title: '【魔尊 × 仙尊】 苍溟 & 叶清歌', name: '【魔尊 × 仙尊】 苍溟 & 叶清歌', subTitle: '高冷仙尊为苍生断念，偏执魔尊囚爱百年：“若毁这诸天能换你回头，吾愿万劫不复。”', description: '高冷仙尊为苍生断念，偏执魔尊囚爱百年：“若毁这诸天能换你回头，吾愿万劫不复。”', votes: 124, votesCount: 124, voters: [] },
-            { id: 'cand_2', title: '【双向卧底】 萧凛 & 陆言安', name: '【双向卧底】 萧凛 & 陆言安', subTitle: '身处深渊，心向微光。他们在刀刃上跳舞，在黑夜中紧拥：“下辈子，我们干干净净地相爱。”', description: '身处深渊，心向微光。他们在刀刃上跳舞，在黑夜中紧拥：“下辈子，我们干干净净地相爱。”', votes: 98, votesCount: 98, voters: [] },
-            { id: 'cand_3', title: '【病娇年下】 顾小野 & 傅廷深', name: '【病娇年下】 顾小野 & 傅廷深', subTitle: '“傅先生，既然不能做你唯一的玫瑰，那就做刺入你骨血的荆棘吧。”', description: '“傅先生，既然不能做你唯一的玫瑰，那就做刺入你骨血的荆棘吧。”', votes: 145, votesCount: 145, voters: [] }
-          ],
-          createdAt: new Date().toISOString()
-        };
-        try {
-          await setDoc(doc(db, 'cp_polls', defaultPollId), defaultPoll);
-        } catch (err) {
-          console.error("Failed to seed CP poll:", err);
+    if (homeTab !== 'community') return;
+    let cancelled = false;
+
+    getCachedActiveCpPoll()
+      .then(async (activePoll) => {
+        if (cancelled) return;
+        if (activePoll) {
+          setCpPoll(activePoll);
+        } else if (!pollSeedAttemptedRef.current && user?.role === 'owner') {
+          pollSeedAttemptedRef.current = true;
+          const defaultPollId = 'monthly_theme_june_2026';
+          const defaultPoll: Omit<CPVoteTheme, 'id'> = {
+            title: '本月最虐CP Pick榜 💔',
+            description: '本月主题：宿命对立与爱恨纠葛。谁才是你心中最意难平的同人CP？快为你心爱的CP投上宝贵的一票，前两名将获得全站特别推荐位！',
+            isActive: true,
+            candidates: [
+              { id: 'cand_1', title: '【魔尊 × 仙尊】 苍溟 & 叶清歌', name: '【魔尊 × 仙尊】 苍溟 & 叶清歌', subTitle: '高冷仙尊为苍生断念，偏执魔尊囚爱百年：“若毁这诸天能换你回头，吾愿万劫不复。”', description: '高冷仙尊为苍生断念，偏执魔尊囚爱百年：“若毁这诸天能换你回头，吾愿万劫不复。”', votes: 124, votesCount: 124, voters: [] },
+              { id: 'cand_2', title: '【双向卧底】 萧凛 & 陆言安', name: '【双向卧底】 萧凛 & 陆言安', subTitle: '身处深渊，心向微光。他们在刀刃上跳舞，在黑夜中紧拥：“下辈子，我们干干净净地相爱。”', description: '身处深渊，心向微光。他们在刀刃上跳舞，在黑夜中紧拥：“下辈子，我们干干净净地相爱。”', votes: 98, votesCount: 98, voters: [] },
+              { id: 'cand_3', title: '【病娇年下】 顾小野 & 傅廷深', name: '【病娇年下】 顾小野 & 傅廷深', subTitle: '“傅先生，既然不能做你唯一的玫瑰，那就做刺入你骨血的荆棘吧。”', description: '“傅先生，既然不能做你唯一的玫瑰，那就做刺入你骨血的荆棘吧。”', votes: 145, votesCount: 145, voters: [] }
+            ],
+            createdAt: new Date().toISOString()
+          };
+          try {
+            const seededPoll = await supabaseDb.upsertCpPoll({ id: defaultPollId, ...defaultPoll });
+            if (!cancelled) {
+              setCpPoll(seededPoll);
+            }
+            setCachedActiveCpPoll(seededPoll);
+          } catch (err) {
+            console.error("Failed to seed CP poll:", err);
+          }
         }
-      }
-    }, (error) => {
-      console.error("Failed to load CP Polls:", error);
-    });
-    return () => unsubscribe();
-  }, []);
+      })
+      .catch((error) => {
+        console.error("Failed to load CP Polls:", error);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [homeTab, user?.role]);
 
   // Handle CP Vote
   const handleVoteCP = async (candidateId: string) => {
@@ -302,46 +331,25 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
     }
     if (!cpPoll) return;
 
-    // Check if user already voted in cp_voter_logs
     try {
-      const userLogId = `${cpPoll.id}_${user.firebaseUid}`;
-      const voterLogRef = doc(db, 'cp_voter_logs', userLogId);
-      const existingLogSnap = await getDoc(voterLogRef);
+      const hasVotedInDoc = cpPoll.candidates.some(cand => cand.voters && cand.voters.includes(user.uid));
+      if (hasVotedInDoc) {
+        showAppToast("您本月已经投过票啦！每个主题限投一票。💖", "warning");
+        return;
+      }
 
-      const hasVotedInDoc = cpPoll.candidates.some(cand => cand.voters && cand.voters.includes(user.firebaseUid));
-      if (existingLogSnap.exists() || hasVotedInDoc) {
+      const alreadyVoted = await supabaseDb.hasVotedInCpPoll(cpPoll.id, user.uid);
+      if (alreadyVoted) {
         showAppToast("您本月已经投过票啦！每个主题限投一票。💖", "warning");
         return;
       }
 
       setVotingId(candidateId);
 
-      const updatedCandidates = cpPoll.candidates.map(cand => {
-        if (cand.id === candidateId) {
-          const currentVotes = typeof cand.votesCount === 'number' ? cand.votesCount : (cand.votes || 0);
-          return {
-            ...cand,
-            votes: currentVotes + 1,
-            votesCount: currentVotes + 1,
-            voters: Array.from(new Set([...(cand.voters || []), user.firebaseUid]))
-          };
-        }
-        return cand;
-      });
-
-      const pollRef = doc(db, 'cp_polls', cpPoll.id);
-      await updateDoc(pollRef, {
-        candidates: updatedCandidates
-      });
-
-      // Write voter log record
-      await setDoc(voterLogRef, {
-        candidateId,
-        pollId: cpPoll.id,
-        userId: user.firebaseUid,
-        username: user.username,
-        votedAt: new Date().toISOString()
-      });
+      const updatedCandidates = await supabaseDb.castCpVoteRpc(cpPoll.id, candidateId, user.username);
+      const nextPoll: CPVoteTheme = { ...cpPoll, candidates: updatedCandidates };
+      setCpPoll(nextPoll);
+      setCachedActiveCpPoll(nextPoll);
 
       showAppToast("投票成功！感谢您为您喜爱的同人CP助力！🎉", "success");
     } catch (err: any) {
@@ -352,36 +360,37 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
     }
   };
 
-  // 3. Listen to Story Bounties
+  // 3. Cached Story Bounties (lazy-loaded when community tab is active)
   useEffect(() => {
-    const q = query(collection(db, 'story_bounties'), orderBy('createdAt', 'desc'));
-    const unsubscribe = onSnapshot(q, (snap) => {
-      const loaded: StoryBounty[] = [];
-      snap.forEach(d => {
-        loaded.push({ id: d.id, ...d.data() } as StoryBounty);
+    if (homeTab !== 'community') return;
+    let cancelled = false;
+    getCachedStoryBounties()
+      .then((loaded) => {
+        if (!cancelled) setBounties(loaded);
+      })
+      .catch((error) => {
+        console.error("Failed to load story bounties:", error);
       });
-      setBounties(loaded);
-    }, (error) => {
-      console.error("Failed to load story bounties:", error);
-    });
-    return () => unsubscribe();
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [homeTab]);
 
-  // 5. Listen to Active Campaign Events
+  // 5. Cached Active Campaign Events (lazy-loaded when community tab is active)
   useEffect(() => {
-    const q = query(collection(db, 'campaign_events'), where('isActive', '==', true));
-    const unsubscribe = onSnapshot(q, (snap) => {
-      const loaded: any[] = [];
-      snap.forEach(d => {
-        loaded.push({ id: d.id, ...d.data() });
+    if (homeTab !== 'community') return;
+    let cancelled = false;
+    getCachedActiveCampaignEvents()
+      .then((loaded) => {
+        if (!cancelled) setCampaignEvents(loaded);
+      })
+      .catch((error) => {
+        console.warn("Failed to load campaign events:", error);
       });
-      loaded.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-      setCampaignEvents(loaded);
-    }, (error) => {
-      console.warn("Failed to load campaign events:", error);
-    });
-    return () => unsubscribe();
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [homeTab]);
 
   const handleJoinCampaign = async (eventId: string, currentParticipants: string[] = []) => {
     if (!user) {
@@ -389,16 +398,25 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
       return;
     }
 
-    if (currentParticipants.includes(user.firebaseUid)) {
+    if (currentParticipants.includes(user.uid)) {
       showAppToast("您已经报名参与这个活动啦！快行动起来吧 ✨", "info");
       return;
     }
 
     try {
-      const docRef = doc(db, 'campaign_events', eventId);
-      await updateDoc(docRef, {
-        participants: arrayUnion(user.firebaseUid),
-        participantCount: increment(1)
+      const res = await supabaseDb.joinCampaignEventRpc(eventId);
+      setCampaignEvents((prev) => {
+        const next = prev.map((evt) =>
+          evt.id === eventId
+            ? {
+                ...evt,
+                participants: res.participants,
+                participantCount: res.participantCount,
+              }
+            : evt
+        );
+        setCachedActiveCampaignEvents(next);
+        return next;
       });
       showAppToast("报名成功！快去更新博文或阅读打卡挑战自己吧！🎁", "success");
     } catch (err: any) {
@@ -419,7 +437,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
     setBountySubmitting(true);
     try {
       const bountyData: Omit<StoryBounty, 'id'> = {
-        userId: user.firebaseUid,
+        userId: user.uid,
         username: user.username,
         avatar: user.avatar,
         title: newBountyTitle,
@@ -430,8 +448,13 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
         createdAt: new Date().toISOString()
       };
 
-      await addDoc(collection(db, 'story_bounties'), bountyData);
-      
+      const created = await supabaseDb.createStoryBounty(bountyData);
+      setBounties((prev) => {
+        const next = [created, ...prev];
+        setCachedStoryBounties(next);
+        return next;
+      });
+
       setNewBountyTitle('');
       setNewBountyDesc('');
       setNewBountyPoints(50);
@@ -456,13 +479,12 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
 
     setClaimSubmitting(true);
     try {
-      const bountyRef = doc(db, 'story_bounties', claimingBountyId);
       const targetBounty = bounties.find(b => b.id === claimingBountyId);
       if (!targetBounty) return;
 
       const newClaim: BountyClaim = {
         id: `claim_${Date.now()}`,
-        userId: user.firebaseUid,
+        userId: user.uid,
         username: user.username,
         avatar: user.avatar,
         storyTitle: claimTitle,
@@ -473,8 +495,14 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
       };
 
       const updatedClaims = [...(targetBounty.claims || []), newClaim];
-      await updateDoc(bountyRef, {
+      await supabaseDb.updateStoryBounty(claimingBountyId, {
         claims: updatedClaims
+      });
+
+      setBounties((prev) => {
+        const next = prev.map((b) => (b.id === claimingBountyId ? { ...b, claims: updatedClaims } : b));
+        setCachedStoryBounties(next);
+        return next;
       });
 
       setClaimTitle('');
@@ -496,7 +524,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
     const bounty = bounties.find(b => b.id === bountyId);
     if (!bounty) return;
 
-    if (bounty.userId !== user.firebaseUid && user.role !== 'owner') {
+    if (bounty.userId !== user.uid && user.role !== 'owner') {
       showAppToast("只有该悬赏的发布者可以选定中选作品。", "warning");
       return;
     }
@@ -509,10 +537,17 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
         return c;
       });
 
-      const bountyRef = doc(db, 'story_bounties', bountyId);
-      await updateDoc(bountyRef, {
+      await supabaseDb.updateStoryBounty(bountyId, {
         claims: updatedClaims,
         status: 'claimed'
+      });
+
+      setBounties((prev) => {
+        const next = prev.map((b) =>
+          b.id === bountyId ? { ...b, claims: updatedClaims, status: 'claimed' as const } : b
+        );
+        setCachedStoryBounties(next);
+        return next;
       });
 
       showAppToast("成功选定并揭榜！悬赏任务已圆满达成！🎉", "success");
@@ -530,9 +565,15 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
 
   const confirmDeleteBounty = async () => {
     if (!user || !pendingDeleteBountyId) return;
+    const targetId = pendingDeleteBountyId;
     setDeletingBounty(true);
     try {
-      await deleteDoc(doc(db, 'story_bounties', pendingDeleteBountyId));
+      await supabaseDb.deleteStoryBounty(targetId);
+      setBounties((prev) => {
+        const next = prev.filter((b) => b.id !== targetId);
+        setCachedStoryBounties(next);
+        return next;
+      });
       setPendingDeleteBountyId(null);
     } catch (err) {
       console.error("Failed to delete bounty:", err);
@@ -541,39 +582,23 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
     }
   };
 
-  // 4. Live reader engagement / fans aggregator
+  // 4. Cached Top Fans leaderboard (lazy-fetched once per 5-min TTL when community tab opens, instead of unbounded comments onSnapshot)
   useEffect(() => {
-    const q = query(collection(db, 'comments'), orderBy('createdAt', 'desc'));
-    const unsubscribe = onSnapshot(q, (snap) => {
-      const counts: Record<string, { username: string; avatar: string; score: number }> = {};
-      
-      snap.forEach(d => {
-        const comment = d.data();
-        const uid = comment.userId;
-        if (!uid) return;
-        
-        if (!counts[uid]) {
-          counts[uid] = {
-            username: comment.username || '匿名读者',
-            avatar: comment.avatar || '',
-            score: 0
-          };
+    if (homeTab !== 'community') return;
+    let cancelled = false;
+    getCachedTopFans()
+      .then((list) => {
+        if (!cancelled) {
+          setTopFansList(list);
         }
-        counts[uid].score += 10;
+      })
+      .catch((error) => {
+        console.error("Failed to compile fan leaderboard:", error);
       });
-
-      const compiled = Object.entries(counts).map(([uid, data]) => ({
-        userId: uid,
-        ...data
-      }));
-
-      compiled.sort((a, b) => b.score - a.score);
-      setTopFansList(compiled.slice(0, 5));
-    }, (error) => {
-      console.error("Failed to compile fan leaderboard:", error);
-    });
-    return () => unsubscribe();
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [homeTab]);
 
   const getGreeting = () => {
     const hour = new Date().getHours();
@@ -584,6 +609,13 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
   };
 
   const filterR18Active = user?.filterR18 !== false; // defaults to true
+  const { autoBlurR18, setAutoBlurR18 } = useR18Privacy();
+
+  useEffect(() => {
+    if (filterR18Active && sortBy === 'r18') {
+      setSortBy('latest');
+    }
+  }, [filterR18Active, sortBy]);
 
   // Recommended posts (within the last 48 hours, respecting R18 filtering)
   const recommendedPosts = posts.filter((post) => {
@@ -625,7 +657,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
       if (post.publishAt) {
         const isFuture = new Date(post.publishAt) > new Date();
         if (isFuture) {
-          const isPostAuthor = user && post.authorId === user.firebaseUid;
+          const isPostAuthor = user && post.authorId === user.uid;
           const isSiteAdmin = user && user.role === 'owner';
           if (!isPostAuthor && !isSiteAdmin) {
             return false;
@@ -725,41 +757,6 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
       ))}
       </AnimatePresence>
 
-      {indexErrorLink && (
-        <div className="mb-6 p-4 bg-amber-50 rounded-2xl border border-amber-200 shadow-sm" id="composite-index-tip">
-          <div className="flex gap-3">
-            <AlertCircle className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
-            <div className="space-y-1">
-              <h4 className="text-sm font-bold text-gray-900 font-display">发现索引降级处理中</h4>
-              <p className="text-xs text-gray-600 leading-relaxed font-sans">
-                应用当前已自动降级为“本地多维组合排序算法”，完全不影响正常业务的使用。您也可以一键点此在您的 Firebase Console 生成此复合索引。
-              </p>
-              <div className="pt-1.5">
-                <a
-                  href={isSafeHttpUrl(indexErrorLink) ? indexErrorLink : '#'}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={(e) => {
-                    if (!isSafeHttpUrl(indexErrorLink)) {
-                      e.preventDefault();
-                      return;
-                    }
-                    const env = detectPlatformEnvironment();
-                    if (env.isNativeApp || env.isDesktopApp) {
-                      e.preventDefault();
-                      void openExternalUrl(indexErrorLink);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg text-[10px] transition-colors cursor-pointer"
-                >
-                  ⚡ 点击创建复合索引
-                </a>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Greetings area */}
       <motion.div
         initial={{ opacity: 0, y: 10 }}
@@ -843,7 +840,9 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                         alt={post.title}
                         width={200}
                         isR18={post.isR18}
-                        className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
+                        blurVariant="compact"
+                        enableLightbox={false}
+                        className="h-full w-full object-cover object-center transition-transform duration-500 group-hover:scale-105"
                         placeholderClassName="w-full h-full"
                       />
                     </div>
@@ -1094,7 +1093,41 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                 </select>
               </div>
 
-              <div className="h-4 w-px bg-gray-200"></div>
+              {!filterR18Active && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !autoBlurR18;
+                    setAutoBlurR18(next);
+                    showAppToast(
+                      next ? '已开启 R18 封面自动模糊保护' : '已关闭 R18 封面自动模糊',
+                      'info'
+                    );
+                  }}
+                  title={autoBlurR18 ? '点击关闭 R18 封面自动模糊' : '点击开启 R18 封面自动模糊'}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                    autoBlurR18
+                      ? 'bg-rose-50 text-rose-700 border-rose-200/80 hover:bg-rose-100/80'
+                      : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                  }`}
+                >
+                  {autoBlurR18 ? <EyeOff className="h-3.5 w-3.5 shrink-0" /> : <Eye className="h-3.5 w-3.5 shrink-0" />}
+                  <span>{autoBlurR18 ? 'R18封面模糊：开' : 'R18封面模糊：关'}</span>
+                </button>
+              )}
+
+              <div className="h-4 w-px bg-gray-200 hidden sm:block"></div>
+
+              <button
+                type="button"
+                disabled={refreshingPosts}
+                onClick={() => setPostsRefreshTick((prev) => prev + 1)}
+                title="刷新最新博文列表"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-xs font-semibold text-gray-600 hover:text-indigo-600 hover:border-indigo-200 transition-all cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${refreshingPosts ? 'animate-spin text-indigo-600' : ''}`} />
+                <span className="hidden sm:inline">刷新</span>
+              </button>
 
               <div className="flex items-center gap-1.5 bg-gray-100 p-1 rounded-xl shadow-inner">
                 <button
@@ -1161,21 +1194,22 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                     transition={{ duration: 0.22, delay: Math.min(idx, 8) * 0.025, ease: [0.16, 1, 0.3, 1] }}
                     whileHover={{ y: -2 }}
                     onClick={() => onSelectPost(post.id)}
-                    className={`group bg-white rounded-2xl overflow-hidden border border-gray-100 cursor-pointer shadow-2xs hover:shadow-sm transition-shadow duration-200 flex ${viewMode === 'grid' ? 'flex-col' : 'flex-col sm:flex-row h-auto sm:h-40'}`}
+                    className={`group bg-white rounded-2xl overflow-hidden border border-gray-100 cursor-pointer shadow-2xs hover:shadow-sm transition-shadow duration-200 flex ${viewMode === 'grid' ? 'flex-col' : 'flex-col sm:flex-row h-auto sm:min-h-[164px]'}`}
                   >
                     {/* Image Section */}
-                    <div className={`relative overflow-hidden shrink-0 ${viewMode === 'grid' ? 'aspect-video w-full' : 'w-full sm:w-1/3 md:w-1/4 h-48 sm:h-full'}`}>
+                    <div className={`relative overflow-hidden shrink-0 ${viewMode === 'grid' ? 'aspect-video w-full' : 'aspect-video w-full sm:w-64 md:w-72 sm:aspect-auto sm:self-stretch'}`}>
                       <ImageWrapper
                         src={coverImage}
                         alt={post.title}
                         width={500}
                         isR18={post.isR18}
-                        className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-102"
+                        enableLightbox={false}
+                        className="w-full h-full object-cover object-center transition-transform duration-500 group-hover:scale-102"
                         placeholderClassName="w-full h-full"
                       />
                       
                       {/* Status badges */}
-                      <div className="absolute top-2 left-2 flex flex-col gap-1.5">
+                      <div className="absolute top-2 left-2 z-20 flex flex-col gap-1.5 pointer-events-none">
                         {post.status === 'draft' && (
                           <span className="bg-amber-400 text-amber-950 text-[9px] px-2 py-0.5 rounded-full font-bold shadow-sm">
                             草稿
@@ -1320,7 +1354,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
 
                 <div className="space-y-3 pt-1">
                   {campaignEvents.map((evt) => {
-                    const isJoined = user && evt.participants?.includes(user.firebaseUid);
+                    const isJoined = user && evt.participants?.includes(user.uid);
                     return (
                       <div
                         key={evt.id}
@@ -1516,8 +1550,8 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                         return sum + v;
                       }, 0) || 1;
                       const percentage = Math.round((candVotes / totalVotes) * 100);
-                      const hasVotedThisPoll = cpPoll.candidates.some(c => c.voters && c.voters.includes(user?.firebaseUid || ''));
-                      const userVotedThisCand = cand.voters && cand.voters.includes(user?.firebaseUid || '');
+                      const hasVotedThisPoll = cpPoll.candidates.some(c => c.voters && c.voters.includes(user?.uid || ''));
+                      const userVotedThisCand = cand.voters && cand.voters.includes(user?.uid || '');
                       const candName = cand.title || cand.name || 'CP 组合';
                       const candDesc = cand.subTitle || cand.quote || cand.description || '';
 
@@ -1651,7 +1685,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                           }`}>
                             {bounty.status === 'open' ? '招募中' : '已结单'}
                           </span>
-                          {(bounty.userId === user?.firebaseUid || user?.role === 'owner') && (
+                          {(bounty.userId === user?.uid || user?.role === 'owner') && (
                             <button
                               onClick={() => handleDeleteBounty(bounty.id)}
                               className="p-1 hover:bg-gray-100 text-gray-400 hover:text-rose-600 rounded-md transition-colors"
@@ -1702,7 +1736,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor }:
                                     <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[9px] font-bold">
                                       🏆 已中选
                                     </span>
-                                  ) : bounty.status === 'open' && (bounty.userId === user?.firebaseUid || user?.role === 'owner') ? (
+                                  ) : bounty.status === 'open' && (bounty.userId === user?.uid || user?.role === 'owner') ? (
                                     <button
                                       onClick={() => handleAcceptClaim(bounty.id, claim.id)}
                                       className="px-2.5 py-1 bg-amber-500 hover:bg-amber-600 text-white rounded text-[9px] font-bold transition-all cursor-pointer"

@@ -1,8 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { collection, query, where, getDocs } from 'firebase/firestore';
-import { db } from '../firebase';
 import { AppUser } from '../types';
-import { Search, Sparkles, User, BookOpen, Shield, Clock, ChevronRight, Filter } from 'lucide-react';
+import { Search, Sparkles, Clock, ChevronRight } from 'lucide-react';
+import { getCachedAuthorsDirectory } from '../utils/dataCache';
 
 interface AuthorDirectoryProps {
   currentUser: AppUser | null;
@@ -18,46 +17,25 @@ export default function AuthorDirectory({ currentUser, onSelectAuthor }: AuthorD
   const [levelFilter, setLevelFilter] = useState<LevelFilter>('all');
 
   useEffect(() => {
-    const fetchAuthors = async () => {
-      setLoading(true);
-      try {
-        // Query users collection for authors and owners
-        const usersRef = collection(db, 'users');
-        const querySnapshot = await getDocs(usersRef);
-        const usersList: AppUser[] = [];
-        
-        querySnapshot.forEach((doc) => {
-          const u = doc.data() as AppUser;
-          // Filter to show only authors and owners
-          if (u.role === 'author' || u.role === 'owner') {
-            usersList.push({
-              ...u,
-              firebaseUid: doc.id
-            });
-          }
-        });
-        
-        // Sort: owner first, then vip, then signed, then normal
-        usersList.sort((a, b) => {
-          if (a.role === 'owner') return -1;
-          if (b.role === 'owner') return 1;
-          
-          const aLevel = a.level || 'normal';
-          const bLevel = b.level || 'normal';
-          
-          const levelWeight = { vip: 3, signed: 2, normal: 1 };
-          return (levelWeight[bLevel] || 0) - (levelWeight[aLevel] || 0);
-        });
-
-        setAuthors(usersList);
-      } catch (err) {
+    let cancelled = false;
+    setLoading(true);
+    getCachedAuthorsDirectory()
+      .then((usersList) => {
+        if (!cancelled) {
+          setAuthors(usersList);
+        }
+      })
+      .catch((err) => {
         console.error("Error fetching authors list:", err);
-      } finally {
-        setLoading(false);
-      }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
     };
-
-    fetchAuthors();
   }, []);
 
   // Filter list based on search and level selection
@@ -219,7 +197,7 @@ export default function AuthorDirectory({ currentUser, onSelectAuthor }: AuthorD
             }
 
             return (
-              <div key={author.firebaseUid} className={cardClass}>
+              <div key={author.uid} className={cardClass}>
                 {sparklesElement}
                 
                 {/* Card Main Header Area */}
@@ -262,7 +240,7 @@ export default function AuthorDirectory({ currentUser, onSelectAuthor }: AuthorD
                 {/* Footer Buttons CTA */}
                 <div className="pt-3">
                   <button
-                    onClick={() => onSelectAuthor(author.firebaseUid)}
+                    onClick={() => onSelectAuthor(author.uid)}
                     className={`w-full py-2 px-3 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1 ${
                       isOwner
                         ? 'bg-purple-900/40 hover:bg-purple-900/60 text-purple-200 border border-purple-500/20 hover:border-purple-550'

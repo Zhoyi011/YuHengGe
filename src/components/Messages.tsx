@@ -1,29 +1,16 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { collection, query, where, getDocs, addDoc, onSnapshot, orderBy, doc, getDoc, updateDoc } from 'firebase/firestore';
-import { db } from '../firebase';
-import { AppUser } from '../types';
-import { ArrowLeft, Loader2, Send, MessageSquare, User as UserIcon, CheckCircle2, ShieldAlert, BellOff } from 'lucide-react';
+import { mapRowToMessage, supabase } from '../lib/supabase';
+import * as supabaseDb from '../lib/supabaseDb';
+import { AppUser, Message } from '../types';
+import { ArrowLeft, Loader2, Send, MessageSquare, BellOff } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { showAppToast } from '../utils/toast';
+import { getCachedUserProfilesByIds, getCachedUsersForMessaging } from '../utils/dataCache';
 
 interface MessagesProps {
   user: AppUser | null;
   onNavigate: (route: string) => void;
   recipientId?: string | null; // Pre-select chat recipient from other pages
-}
-
-interface Message {
-  id: string;
-  senderId: string;
-  senderName: string;
-  senderAvatar: string;
-  recipientId: string;
-  recipientName: string;
-  recipientAvatar: string;
-  body: string;
-  createdAt: string;
-  read: boolean;
-  isSilent?: boolean;
 }
 
 interface ChatThread {
@@ -49,61 +36,124 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
   const [newChatSearch, setNewChatSearch] = useState('');
 
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
+  const markingReadSendersRef = useRef<Set<string>>(new Set());
+  const receivedMapRef = useRef<Map<string, Message>>(new Map());
+  const sentMapRef = useRef<Map<string, Message>>(new Map());
 
-  // 1. Fetch available users for initiating new chats
+  const syncMergedMessages = () => {
+    const merged = new Map<string, Message>([...receivedMapRef.current, ...sentMapRef.current]);
+    const myMsgs = Array.from(merged.values());
+    myMsgs.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+    setMessages(myMsgs);
+  };
+
+  // 1. Fetch cached bounded users list for initiating new chats
   useEffect(() => {
-    const fetchUsers = async () => {
-      if (!user) return;
-      try {
-        const usersRef = collection(db, 'users');
-        const snap = await getDocs(usersRef);
-        const list = snap.docs
-          .map(d => d.data() as AppUser)
-          .filter(u => u.firebaseUid !== user.firebaseUid);
-        setAvailableUsers(list);
-      } catch (err) {
+    const uid = user?.uid;
+    if (!uid) return;
+    let cancelled = false;
+    getCachedUsersForMessaging(uid)
+      .then((list) => {
+        if (!cancelled) {
+          setAvailableUsers(list);
+        }
+      })
+      .catch((err) => {
         console.error("Failed to load users for messaging:", err);
-      }
+      });
+    return () => {
+      cancelled = true;
     };
-    fetchUsers();
-  }, [user]);
+  }, [user?.uid]);
 
-  // 2. Realtime listener for messages where user is sender or recipient
+  // 2. Scoped initial fetch + lightweight Supabase Realtime ONLY for messages involving current user
   useEffect(() => {
-    if (!user) {
+    const uid = user?.uid;
+    if (!uid) {
+      receivedMapRef.current.clear();
+      sentMapRef.current.clear();
+      setMessages([]);
       setLoading(false);
       return;
     }
 
+    let cancelled = false;
     setLoading(true);
-    const messagesRef = collection(db, 'messages');
-    
-    // Listen to all messages in the application and filter in memory to avoid index requirements
-    const unsubscribe = onSnapshot(messagesRef, (snapshot) => {
-      const allMsgs = snapshot.docs.map(docSnap => ({
-        id: docSnap.id,
-        ...docSnap.data()
-      })) as Message[];
+    receivedMapRef.current.clear();
+    sentMapRef.current.clear();
 
-      // Filter messages related to the current user
-      const myMsgs = allMsgs.filter(m => m.senderId === user.firebaseUid || m.recipientId === user.firebaseUid);
-      
-      // Sort chronologically
-      myMsgs.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-      
-      setMessages(myMsgs);
-      setLoading(false);
-    }, (error) => {
-      console.error("Failed to listen to messages:", error);
-      setLoading(false);
-    });
+    Promise.all([
+      supabaseDb.getInboxMessages(uid, 100),
+      supabaseDb.getSentMessages(uid, 100),
+    ])
+      .then(([inbox, sent]) => {
+        if (cancelled) return;
+        inbox.forEach((m) => receivedMapRef.current.set(m.id, m));
+        sent.forEach((m) => sentMapRef.current.set(m.id, m));
+        syncMergedMessages();
+      })
+      .catch((err) => {
+        console.error("Failed to load messages:", err);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
 
-    return () => unsubscribe();
-  }, [user]);
+    const channel = supabase
+      .channel(`messages_user_${uid}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'messages',
+          filter: `recipient_id=eq.${uid}`,
+        },
+        (payload) => {
+          if (cancelled) return;
+          if (payload.eventType === 'DELETE') {
+            const oldId = String((payload.old as any)?.id || '');
+            if (oldId) receivedMapRef.current.delete(oldId);
+          } else if (payload.new) {
+            const msg = mapRowToMessage(payload.new as Record<string, any>);
+            receivedMapRef.current.set(msg.id, msg);
+          }
+          syncMergedMessages();
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'messages',
+          filter: `sender_id=eq.${uid}`,
+        },
+        (payload) => {
+          if (cancelled) return;
+          if (payload.eventType === 'DELETE') {
+            const oldId = String((payload.old as any)?.id || '');
+            if (oldId) sentMapRef.current.delete(oldId);
+          } else if (payload.new) {
+            const msg = mapRowToMessage(payload.new as Record<string, any>);
+            sentMapRef.current.set(msg.id, msg);
+          }
+          syncMergedMessages();
+        }
+      )
+      .subscribe();
+
+    return () => {
+      cancelled = true;
+      void supabase.removeChannel(channel);
+    };
+  }, [user?.uid]);
 
   // 3. Aggregate messages into chat threads
   useEffect(() => {
-    if (!user || messages.length === 0) {
+    if (!user) {
       setThreads([]);
       return;
     }
@@ -111,7 +161,7 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
     const threadMap: { [key: string]: Message[] } = {};
 
     messages.forEach((msg) => {
-      const otherId = msg.senderId === user.firebaseUid ? msg.recipientId : msg.senderId;
+      const otherId = msg.senderId === user.uid ? msg.recipientId : msg.senderId;
       if (!threadMap[otherId]) {
         threadMap[otherId] = [];
       }
@@ -121,15 +171,14 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
     const list: ChatThread[] = Object.keys(threadMap).map((otherId) => {
       const msgs = threadMap[otherId];
       const lastMsg = msgs[msgs.length - 1];
-      const isSender = lastMsg.senderId === user.firebaseUid;
-      
-      const unreadCount = msgs.filter(m => m.recipientId === user.firebaseUid && !m.read).length;
+      const isSender = lastMsg.senderId === user.uid;
+      const unreadCount = msgs.filter(m => m.recipientId === user.uid && !m.read).length;
 
       return {
         otherUserId: otherId,
         otherUserName: isSender ? lastMsg.recipientName : lastMsg.senderName,
-        otherUserAvatar: isSender ? lastMsg.recipientAvatar : lastMsg.senderAvatar,
-        lastMessageText: lastMsg.body,
+        otherUserAvatar: isSender ? (lastMsg.recipientAvatar || '') : (lastMsg.senderAvatar || ''),
+        lastMessageText: lastMsg.body || lastMsg.content || '',
         lastMessageTime: lastMsg.createdAt,
         unreadCount
       };
@@ -149,50 +198,59 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
           avatar: matchedThread.otherUserAvatar
         });
       } else {
-        // Fetch custom user profile info from firestore
         const fetchTargetUser = async () => {
           try {
-            const userSnap = await getDoc(doc(db, 'users', activeThreadUserId));
-            if (userSnap.exists()) {
-              const uData = userSnap.data() as AppUser;
+            const profiles = await getCachedUserProfilesByIds([activeThreadUserId]);
+            const profile = profiles[activeThreadUserId];
+            if (profile) {
               setActiveThreadUser({
-                id: uData.firebaseUid,
-                name: uData.username,
-                avatar: uData.avatar || ''
+                id: activeThreadUserId,
+                name: profile.username,
+                avatar: profile.avatar || ''
               });
             }
           } catch (e) {
             console.error("Failed to load chat target info:", e);
           }
         };
-        fetchTargetUser();
+        void fetchTargetUser();
       }
     }
-  }, [messages, activeThreadUserId, user]);
+  }, [messages, activeThreadUserId, activeThreadUser, user]);
 
-  // Mark active chat messages as Read
+  // Mark active chat messages as Read via atomic Supabase RPC
   useEffect(() => {
-    if (!user || !activeThreadUserId) return;
+    const uid = user?.uid;
+    if (!uid || !activeThreadUserId) return;
 
-    const unreadMsgs = messages.filter(
-      m => m.senderId === activeThreadUserId && m.recipientId === user.firebaseUid && !m.read
+    const hasUnread = messages.some(
+      m => m.senderId === activeThreadUserId && m.recipientId === uid && !m.read
     );
 
-    if (unreadMsgs.length > 0) {
-      unreadMsgs.forEach(async (msg) => {
-        try {
-          await updateDoc(doc(db, 'messages', msg.id), { read: true });
-        } catch (e) {
-          console.error("Failed to mark message as read:", e);
-        }
-      });
+    if (hasUnread && !markingReadSendersRef.current.has(activeThreadUserId)) {
+      markingReadSendersRef.current.add(activeThreadUserId);
+      supabaseDb
+        .markMessagesReadFromSender(activeThreadUserId)
+        .then(() => {
+          receivedMapRef.current.forEach((msg, id) => {
+            if (msg.senderId === activeThreadUserId && msg.recipientId === uid && !msg.read) {
+              receivedMapRef.current.set(id, { ...msg, read: true });
+            }
+          });
+          syncMergedMessages();
+        })
+        .catch((e) => {
+          console.error("Failed to mark messages as read:", e);
+        })
+        .finally(() => {
+          markingReadSendersRef.current.delete(activeThreadUserId);
+        });
     }
 
-    // Scroll to bottom
     setTimeout(() => {
       chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
     }, 100);
-  }, [activeThreadUserId, messages, user]);
+  }, [activeThreadUserId, messages, user?.uid]);
 
   const handleSelectThread = (thread: ChatThread) => {
     setActiveThreadUserId(thread.otherUserId);
@@ -204,9 +262,9 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
   };
 
   const handleStartChatWithUser = (target: AppUser) => {
-    setActiveThreadUserId(target.firebaseUid);
+    setActiveThreadUserId(target.uid);
     setActiveThreadUser({
-      id: target.firebaseUid,
+      id: target.uid,
       name: target.username,
       avatar: target.avatar || ''
     });
@@ -224,42 +282,39 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
 
     setIsSending(true);
     try {
-      const payload: any = {
-        senderId: user.firebaseUid,
+      const created = await supabaseDb.sendMessage({
+        senderId: user.uid,
         senderName: user.username,
         senderAvatar: user.avatar || '',
         recipientId: activeThreadUser.id,
         recipientName: activeThreadUser.name,
         recipientAvatar: activeThreadUser.avatar,
         body: text.trim(),
-        createdAt: new Date().toISOString(),
         read: false,
-        isSilent: isSilent
-      };
+        isSilent: isSilent,
+      });
 
-      await addDoc(collection(db, 'messages'), payload);
+      sentMapRef.current.set(created.id, created);
+      syncMergedMessages();
       setText('');
-      
-      // If it's a silent/temporary message, do NOT create a document in notifications collection
+
       if (!isSilent) {
         try {
-          await addDoc(collection(db, 'notifications'), {
+          await supabaseDb.createNotification({
             recipientId: activeThreadUser.id,
-            senderId: user.firebaseUid,
+            senderId: user.uid,
             senderName: user.username,
             senderAvatar: user.avatar || '',
             type: 'private_message',
             title: '收到新的私人来信',
-            body: `用户「${user.username}」给您发了一条私信: "${payload.body.slice(0, 30)}..."`,
+            body: `用户「${user.username}」给您发了一条私信: "${(created.body || '').slice(0, 30)}..."`,
             read: false,
-            createdAt: new Date().toISOString()
+            createdAt: new Date().toISOString(),
           });
         } catch (_) {}
       } else {
-        // Reset the silent checkbox after a silent message is successfully sent
         setIsSilent(false);
       }
-
     } catch (err) {
       console.error("Failed to send message:", err);
       showAppToast("发送失败，请稍后重试", "error");
@@ -269,8 +324,8 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
   };
 
   const activeMessages = messages.filter(
-    m => (m.senderId === user?.firebaseUid && m.recipientId === activeThreadUserId) ||
-         (m.senderId === activeThreadUserId && m.recipientId === user?.firebaseUid)
+    m => (m.senderId === user?.uid && m.recipientId === activeThreadUserId) ||
+         (m.senderId === activeThreadUserId && m.recipientId === user?.uid)
   );
 
   return (
@@ -350,7 +405,7 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
                     }
                     return matched.map((u) => (
                       <button
-                        key={u.firebaseUid}
+                        key={u.uid}
                         onClick={() => {
                           handleStartChatWithUser(u);
                           setShowNewChatDropdown(false);
@@ -477,7 +532,7 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
                   </div>
                 ) : (
                   activeMessages.map((msg) => {
-                    const isMyMsg = msg.senderId === user?.firebaseUid;
+                    const isMyMsg = msg.senderId === user?.uid;
                     return (
                       <motion.div
                         key={msg.id}

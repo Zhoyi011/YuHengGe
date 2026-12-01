@@ -40,12 +40,14 @@ jobs:
       - name: Build Web, PWA & Server bundle
         env:
           VITE_GITHUB_REPO: ${{ github.repository }}
-          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY || vars.VITE_FIREBASE_API_KEY }}
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.VITE_SUPABASE_PUBLISHABLE_KEY || vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
+          VITE_GOOGLE_DRIVE_CLIENT_ID: ${{ secrets.VITE_GOOGLE_DRIVE_CLIENT_ID || vars.VITE_GOOGLE_DRIVE_CLIENT_ID }}
           VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL }}
           VITE_PUBLIC_WEB_ORIGIN: ${{ vars.VITE_PUBLIC_WEB_ORIGIN }}
         run: |
-          if [ -z "$VITE_FIREBASE_API_KEY" ]; then
-            echo "::notice::VITE_FIREBASE_API_KEY is not set for this CI run; continuing build verification."
+          if [ -z "$VITE_SUPABASE_URL" ] || [ -z "$VITE_SUPABASE_PUBLISHABLE_KEY" ]; then
+            echo "::notice::VITE_SUPABASE_URL or VITE_SUPABASE_PUBLISHABLE_KEY is not set in repository vars/secrets; using built-in public fallback if configured."
           fi
           npm run build
           test -f dist/index.html

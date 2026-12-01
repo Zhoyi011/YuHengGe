@@ -1,5 +1,3 @@
-/// <reference types="@capacitor-firebase/authentication" />
-
 import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
@@ -13,12 +11,6 @@ const config: CapacitorConfig = {
     allowMixedContent: false,
     captureInput: true,
     webContentsDebuggingEnabled: false,
-  },
-  plugins: {
-    FirebaseAuthentication: {
-      skipNativeAuth: true,
-      providers: ['google.com'],
-    },
   },
 };
 

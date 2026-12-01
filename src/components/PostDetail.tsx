@@ -1,11 +1,42 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { doc, getDoc, updateDoc, deleteDoc, setDoc, addDoc, collection, onSnapshot, query, where, getDocs } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
-import { Post, AppUser, Bookmark, Comment, CommentReply, ShortReview, AuthorQuestion } from '../types';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import * as supabaseDb from '../lib/supabaseDb';
+import { Post, AppUser, Comment, CommentReply, ShortReview, AuthorQuestion } from '../types';
 import MarkdownRenderer from './MarkdownRenderer';
 import SeriesDirectory from './SeriesDirectory';
 import ShareCardModal from './ShareCardModal';
-import { incrementReadingTime, calculateReaderLevel } from '../utils/readingTime';
+import { bufferReadingMinute, flushReadingTime, calculateReaderLevel } from '../utils/readingTime';
+import {
+  getCachedAuthorPosts,
+  getCachedHistoryProgress,
+  getCachedIsFollowing,
+  getCachedPostBookmarkState,
+  getCachedPostByIdFresh,
+  getCachedPostComments,
+  getCachedPostQuestions,
+  getCachedPostReviews,
+  getCachedPublishedPostsPool,
+  getCachedReadingMinutes,
+  getCachedSeriesChapters,
+  getCachedUserHistory,
+  hasCountedPostView,
+  invalidateHomePostsCache,
+  isQuotaPaused,
+  isRateLimitOrTransientError,
+  markPostHistoryTouched,
+  markPostViewCounted,
+  markQuotaPaused,
+  removeCachedPost,
+  removeCachedUserBookmark,
+  setCachedHistoryProgress,
+  setCachedPostComments,
+  setCachedPostQuestions,
+  setCachedPostReviews,
+  shouldTouchPostHistory,
+  updateCachedFollowStatus,
+  upsertCachedPost,
+  upsertCachedUserBookmark,
+  upsertCachedUserHistory,
+} from '../utils/dataCache';
 import { ArrowLeft, Heart, Calendar, User, Trash2, Edit, Loader2, Sparkles, AlertTriangle, CheckCircle, X, Copy, UserPlus, UserCheck, MessageSquare, Bookmark as BookmarkIcon, Check, AlertCircle, ChevronDown, Download, Star, BookOpen, Wifi, WifiOff, Smartphone, Cloud, Play, Pause, Square, Volume2, Headphones, Settings, ChevronRight, ChevronLeft, Award } from 'lucide-react';
 import ImageWrapper, { isSaveDataEnabled } from './ImageWrapper';
 import { safeLocalStorage } from '../utils/safeStorage';
@@ -17,6 +48,7 @@ import {
 } from '../utils/apiClient';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { motion, AnimatePresence } from 'motion/react';
+import { useR18Privacy } from '../utils/r18Privacy';
 
 interface PostDetailProps {
   postId: string;
@@ -29,32 +61,35 @@ interface PostDetailProps {
   onSelectAuthor?: (authorId: string) => void;
   isFocusMode?: boolean;
   onToggleFocusMode?: (focused: boolean) => void;
+  onPostLoaded?: (postMeta: { id: string; isR18?: boolean } | null) => void;
 }
 
-export default function PostDetail({ postId, user, onNavigate, onEditPost, onBack, onSelectPost, onStartChat, onSelectAuthor, isFocusMode = false, onToggleFocusMode }: PostDetailProps) {
+export default function PostDetail({ postId, user, onNavigate, onEditPost, onBack, onSelectPost, onStartChat, onSelectAuthor, isFocusMode = false, onToggleFocusMode, onPostLoaded }: PostDetailProps) {
   const [post, setPost] = useState<Post | null>(null);
   const [loading, setLoading] = useState(true);
   const [totalReadingMinutes, setTotalReadingMinutes] = useState(0);
 
-  // Fetch user reading time stats to dynamically compute their reader level
+  // Fetch user reading time stats once per cache TTL (instead of permanent onSnapshot per post view)
   useEffect(() => {
-    if (!user) {
+    const uid = user?.uid;
+    if (!uid) {
       setTotalReadingMinutes(0);
       return;
     }
-    const statsRef = doc(db, 'reading_time_stats', user.firebaseUid);
-    const unsubscribe = onSnapshot(statsRef, (snap) => {
-      if (snap.exists()) {
-        const data = snap.data();
-        setTotalReadingMinutes(data.totalMinutes || 0);
-      } else {
-        setTotalReadingMinutes(0);
-      }
-    }, (error) => {
-      console.warn("Failed fetching reading stats in PostDetail:", error);
-    });
-    return () => unsubscribe();
-  }, [user?.firebaseUid]);
+    let cancelled = false;
+    getCachedReadingMinutes(uid)
+      .then((mins) => {
+        if (!cancelled) {
+          setTotalReadingMinutes(mins);
+        }
+      })
+      .catch((error) => {
+        console.warn("Failed fetching reading stats in PostDetail:", error);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid]);
 
   // --- Interaction Hub State ---
   const [activeTab, setActiveTab] = useState<'recommendations' | 'reviews' | 'qa' | 'comments'>('recommendations');
@@ -196,18 +231,38 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     safeLocalStorage.setItem('tts_speech_pitch', speechPitch.toString());
   }, [speechPitch]);
 
-  // Active reading time tracker (increments every 60 seconds)
+  // Active reading time tracker (buffers locally every 60s, flushes every 5 mins or on hide/unmount)
   useEffect(() => {
-    if (!user || !postId) return;
-    
-    // Set an interval to run every 1 minute
+    const uid = user?.uid;
+    const uname = user?.username || '';
+    if (!uid || !postId) return;
+
     const interval = setInterval(() => {
-      incrementReadingTime(user.firebaseUid, user.username, 1)
-        .catch(err => console.warn("Failed tracking reading minute:", err));
+      setTotalReadingMinutes((prev) => prev + 1);
+      bufferReadingMinute(uid, uname, 1)
+        .catch(err => console.warn("Failed buffering reading minute:", err));
     }, 60000);
 
-    return () => clearInterval(interval);
-  }, [user?.firebaseUid, postId]);
+    const handleVisibilityOrHide = () => {
+      if (document.visibilityState === 'hidden') {
+        void flushReadingTime(uid, uname);
+      }
+    };
+
+    const handlePageHide = () => {
+      void flushReadingTime(uid, uname);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityOrHide);
+    window.addEventListener('pagehide', handlePageHide);
+
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibilityOrHide);
+      window.removeEventListener('pagehide', handlePageHide);
+      void flushReadingTime(uid, uname);
+    };
+  }, [user?.uid, postId]);
 
   // Reset prefetched audio when settings change
   useEffect(() => {
@@ -955,7 +1010,6 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     if (!post || !user || user.role !== 'owner' || recommending) return;
     setRecommending(true);
     try {
-      const postRef = doc(db, 'posts', post.id);
       const currentlyRecommended = !!post.isRecommended;
       const isStillValid = currentlyRecommended && post.recommendedAt && (new Date().getTime() - new Date(post.recommendedAt).getTime() < 48 * 60 * 60 * 1000);
       
@@ -965,8 +1019,10 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
         recommendedAt: newRecommendedState ? new Date().toISOString() : null,
       };
       
-      await updateDoc(postRef, payload);
-      setPost(prev => prev ? { ...prev, ...payload } : null);
+      await supabaseDb.updatePost(post.id, payload as any);
+      const updatedPost = { ...post, ...payload };
+      setPost(updatedPost);
+      upsertCachedPost(updatedPost);
       setToastMessage({
         type: 'success',
         text: newRecommendedState ? '该作品已被站长亲自推荐，将在首页置顶展示48小时！' : '已取消站长推荐。',
@@ -987,6 +1043,25 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
   const [showR18Warning, setShowR18Warning] = useState(false);
   const [dismissToday, setDismissToday] = useState(false);
   const [dismissPermanent, setDismissPermanent] = useState(false);
+  const { safeModeEpoch } = useR18Privacy();
+
+  useEffect(() => {
+    if (safeModeEpoch > 0 && post?.isR18) {
+      setIsR18Expanded(false);
+    }
+  }, [safeModeEpoch, post?.isR18]);
+
+  useEffect(() => {
+    if (onPostLoaded) {
+      onPostLoaded(post ? { id: post.id, isR18: Boolean(post.isR18) } : null);
+    }
+  }, [post?.id, post?.isR18, onPostLoaded]);
+
+  useEffect(() => {
+    return () => {
+      onPostLoaded?.(null);
+    };
+  }, [onPostLoaded]);
 
   // Check if R18 warning is dismissed (today or permanently)
   const shouldShowR18Warning = () => {
@@ -1019,11 +1094,8 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
   const [submittingReport, setSubmittingReport] = useState(false);
   const [reasonDropdownOpen, setReasonDropdownOpen] = useState(false);
 
-  // Recommendations
-  const [relatedPosts, setRelatedPosts] = useState<Post[]>([]);
-  const [authorPosts, setAuthorPosts] = useState<Post[]>([]);
-  const [tagMatchedPosts, setTagMatchedPosts] = useState<Post[]>([]);
-  const [guessYouLikePosts, setGuessYouLikePosts] = useState<Post[]>([]);
+  // Recommendations (raw pool cached once per post, R18 filtered synchronously in memory)
+  const [recommendationPool, setRecommendationPool] = useState<Post[]>([]);
   const [loadingRecommendations, setLoadingRecommendations] = useState(true);
 
   // Reader Short Reviews (读后感) states
@@ -1046,58 +1118,54 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
   const [seriesChapters, setSeriesChapters] = useState<Post[]>([]);
   const [userProgressMap, setUserProgressMap] = useState<Record<string, number>>({});
 
-  // Fetch series chapters when post.seriesId is present
+  // Fetch cached series chapters when post.seriesId is present
   useEffect(() => {
-    if (!post || !post.seriesId) {
+    if (!post?.seriesId) {
       setSeriesChapters([]);
       return;
     }
 
-    const fetchChapters = async () => {
-      try {
-        const q = query(
-          collection(db, 'posts'),
-          where('seriesId', '==', post.seriesId),
-          where('status', '==', 'published')
-        );
-        const snap = await getDocs(q);
-        const docsList = snap.docs.map(d => ({ id: d.id, ...d.data() }) as Post);
-        docsList.sort((a, b) => (a.seriesOrder || 0) - (b.seriesOrder || 0));
-        setSeriesChapters(docsList);
-      } catch (err) {
+    let cancelled = false;
+    getCachedSeriesChapters(post.seriesId)
+      .then((docsList) => {
+        if (!cancelled) setSeriesChapters(docsList);
+      })
+      .catch((err) => {
         console.error("Failed to fetch series chapters:", err);
-      }
-    };
+      });
 
-    fetchChapters();
+    return () => {
+      cancelled = true;
+    };
   }, [post?.seriesId]);
 
-  // Fetch reading history for each of these chapters to map reading progress
+  // Fetch cached reading history to map series chapter progress (shared with Bookshelf)
   useEffect(() => {
-    if (!user || !post || !post.seriesId) {
+    if (!user?.uid || !post?.seriesId) {
       setUserProgressMap({});
       return;
     }
 
-    const fetchProgress = async () => {
-      try {
-        const q = query(collection(db, 'history'), where('userId', '==', user.firebaseUid));
-        const snap = await getDocs(q);
+    let cancelled = false;
+    getCachedUserHistory(user.uid)
+      .then((items) => {
+        if (cancelled) return;
         const progMap: Record<string, number> = {};
-        snap.docs.forEach(docSnap => {
-          const data = docSnap.data();
+        items.forEach((data) => {
           if (data.postId) {
             progMap[data.postId] = data.progress || 0;
           }
         });
         setUserProgressMap(progMap);
-      } catch (err) {
+      })
+      .catch((err) => {
         console.warn("Failed to fetch user reading progress for series:", err);
-      }
-    };
+      });
 
-    fetchProgress();
-  }, [user, post?.seriesId]);
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid, post?.seriesId]);
 
   // Monitor scroll progress
   useEffect(() => {
@@ -1159,35 +1227,37 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     return () => {
       window.removeEventListener('scroll', handleScroll);
     };
-  }, [loading, post]);
+  }, [loading, post?.id]);
 
-  // Load post details and increment mock views
+  // Load post details via fresh cache (0 reads when coming from Home/AuthorProfile/Series)
   useEffect(() => {
+    let cancelled = false;
     const fetchPost = async () => {
       setLoading(true);
 
       try {
-        const postRef = doc(db, 'posts', postId);
-        const postSnap = await getDoc(postRef);
+        const loadedPost = await getCachedPostByIdFresh(postId, 3 * 60 * 1000);
+        if (cancelled) return;
 
-        if (postSnap.exists()) {
-          const loadedData = postSnap.data() as Post;
-          let currentShortId = loadedData.shortId;
+        if (loadedPost) {
+          let currentShortId = loadedPost.shortId;
           if (!currentShortId) {
             currentShortId = Math.floor(100000 + Math.random() * 900000).toString();
-            if (user) {
-              updateDoc(postRef, { shortId: currentShortId }).catch(err => console.warn("Failed to update shortId:", err));
+            if (user && !isQuotaPaused()) {
+              supabaseDb.updatePost(postId, { shortId: currentShortId }).catch((err) => {
+                if (isRateLimitOrTransientError(err)) markQuotaPaused(false);
+                else console.warn("Failed to update shortId:", err);
+              });
             }
-            loadedData.shortId = currentShortId;
           }
           const fullPost: Post = {
-            id: postSnap.id,
-            ...loadedData,
+            ...loadedPost,
             shortId: currentShortId,
           };
+          upsertCachedPost(fullPost);
           setPost(fullPost);
 
-          if (loadedData.isR18) {
+          if (fullPost.isR18) {
             const warningNeeded = shouldShowR18Warning();
             if (warningNeeded) {
               setShowR18Warning(true);
@@ -1198,13 +1268,18 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
             }
           }
 
-          // Sync the window path to /authorName/shortId for independent-page feeling!
-          window.history.pushState(null, '', `/${encodeURIComponent(loadedData.authorName)}/${currentShortId}`);
+          window.history.pushState(null, '', `/${encodeURIComponent(fullPost.authorName)}/${currentShortId}`);
 
-          // Increment views count in firestore (non-blocking) if logged in
-          if (user) {
-            const updatedViews = (loadedData.views || 0) + 1;
-            updateDoc(postRef, { views: updatedViews }).catch(err => console.warn("Failed to update views count:", err));
+          // Increment views count once per day (skip author's own views & paused quota)
+          if (user && user.uid !== fullPost.authorId && !hasCountedPostView(postId) && !isQuotaPaused()) {
+            markPostViewCounted(postId);
+            const nextViews = (fullPost.views || 0) + 1;
+            const postWithView = { ...fullPost, views: nextViews };
+            upsertCachedPost(postWithView);
+            supabaseDb.incrementPostView(postId).catch((err) => {
+              if (isRateLimitOrTransientError(err)) markQuotaPaused(false);
+              else console.warn("Failed to update views count:", err);
+            });
           }
 
           // Auto-update offline cache if it was already marked for offline
@@ -1221,7 +1296,6 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
           }
         } else {
           console.error("No such article post available");
-          // Try to load from offline cache as fallback!
           const cached = safeLocalStorage.getItem(`offline_post_${postId}`);
           if (cached) {
             try {
@@ -1246,7 +1320,6 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
         }
       } catch (err) {
         console.error("Failed to load post detail:", err);
-        // Try to load from offline cache as fallback!
         const cached = safeLocalStorage.getItem(`offline_post_${postId}`);
         if (cached) {
           try {
@@ -1269,216 +1342,249 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
           }
         }
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
 
     fetchPost();
+    return () => {
+      cancelled = true;
+    };
   }, [postId]);
 
-  // Record access in history immediately when post is set
+  // Record access in history with 10-min cooldown + local/shared history cache
   useEffect(() => {
-    if (!user || !post) return;
-    
+    const uid = user?.uid;
+    if (!uid || !post) return;
+    if (isQuotaPaused() || !shouldTouchPostHistory(uid, post.id)) return;
+    markPostHistoryTouched(uid, post.id);
+
     const recordAccess = async () => {
       try {
-        const historyRef = doc(db, 'history', `${user.firebaseUid}_${post.id}`);
-        // Fetch existing first to avoid resetting any previously saved higher scroll progress
-        const docSnap = await getDoc(historyRef);
-        let existingProgress = 0;
-        if (docSnap.exists()) {
-          existingProgress = docSnap.data().progress || 0;
+        let existingProgress = getCachedHistoryProgress(uid, post.id);
+        if (existingProgress === null) {
+          const cachedHistory = await getCachedUserHistory(uid);
+          const matched = cachedHistory.find((h) => h.postId === post.id);
+          existingProgress = matched?.progress || 0;
+          setCachedHistoryProgress(uid, post.id, existingProgress);
         }
-        await setDoc(historyRef, {
-          id: `${user.firebaseUid}_${post.id}`,
-          userId: user.firebaseUid,
+        const nowIso = new Date().toISOString();
+        const historyItem = {
+          id: `${uid}_${post.id}`,
+          userId: uid,
           postId: post.id,
           postTitle: post.title,
           authorName: post.authorName,
           coverImage: post.coverImage || post.images?.[0] || '',
+          isR18: Boolean(post.isR18),
           progress: existingProgress,
-          updatedAt: new Date().toISOString()
-        }, { merge: true });
+          updatedAt: nowIso
+        };
+        await supabaseDb.upsertHistory(historyItem);
+        upsertCachedUserHistory(uid, historyItem);
       } catch (err) {
-        console.warn("Failed to record access in history:", err);
+        if (isRateLimitOrTransientError(err)) {
+          markQuotaPaused(false);
+        } else {
+          console.warn("Failed to record access in history:", err);
+        }
       }
     };
-    
-    recordAccess();
-  }, [post?.id, user?.firebaseUid]);
 
-  // Listen to follow status
+    recordAccess();
+  }, [post?.id, user?.uid]);
+
+  // Load cached follow status
   useEffect(() => {
-    if (!user || !post || user.firebaseUid === post.authorId) {
+    const uid = user?.uid;
+    if (!uid || !post?.authorId || uid === post.authorId) {
+      setIsFollowing(false);
       setFollowingLoading(false);
       return;
     }
 
-    const followDocId = `${user.firebaseUid}_${post.authorId}`;
-    const followRef = doc(db, 'follows', followDocId);
-
-    const unsub = onSnapshot(followRef, (snapshot) => {
-      setIsFollowing(snapshot.exists());
-      setFollowingLoading(false);
-    }, (err) => {
-      console.error("Failed to listen to follow status:", err);
-      setFollowingLoading(false);
-    });
-
-    return () => unsub();
-  }, [user, post?.authorId]);
-
-  // Listen to bookmark / bookshelf state
-  useEffect(() => {
-    if (!user || !postId) return;
-
-    const bookmarkRef = doc(db, 'bookmarks', `${user.firebaseUid}_${postId}`);
-    const unsub = onSnapshot(bookmarkRef, (snapshot) => {
-      if (snapshot.exists()) {
-        const bData = snapshot.data() as Bookmark;
-        setBookmarkState(bData.state);
-      } else {
-        setBookmarkState('none');
-      }
-    }, (err) => {
-      console.warn("Failed to listen to bookmark state:", err);
-    });
-
-    return () => unsub();
-  }, [user, postId]);
-
-  // Listen to comments
-  useEffect(() => {
-    if (!postId || !user) return;
-
-    const commentsRef = collection(db, 'comments');
-    const q = query(commentsRef, where('postId', '==', postId));
-
-    const unsub = onSnapshot(q, (snapshot) => {
-      const loaded = snapshot.docs.map((d) => ({
-        id: d.id,
-        ...d.data(),
-      })) as Comment[];
-      // Sort comments descending by creation timestamp
-      loaded.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-      setComments(loaded);
-    }, (err) => {
-      console.error("Failed to subscribe to comments:", err);
-    });
-
-    return () => unsub();
-  }, [postId, user]);
-
-  // Load related posts and multi-way recommendations
-  useEffect(() => {
-    const fetchRecommendations = async () => {
-      if (!post) return;
-      setLoadingRecommendations(true);
-      try {
-        const postsRef = collection(db, 'posts');
-        const snap = await getDocs(query(postsRef, where('status', '==', 'published')));
-        const loaded = snap.docs.map(d => ({ id: d.id, ...d.data() }) as Post);
-        const filterR18Active = user?.filterR18 !== false;
-        
-        // Exclude current post and respect R18 filters
-        const eligiblePosts = loaded.filter(p => {
-          if (p.id === post.id) return false;
-          if (filterR18Active && p.isR18) return false;
-          return true;
-        });
-
-        // 1. 同作者更多作品
-        const sameAuthor = eligiblePosts
-          .filter(p => p.authorId === post.authorId)
-          .sort((a, b) => (b.views || 0) - (a.views || 0))
-          .slice(0, 3);
-        setAuthorPosts(sameAuthor);
-
-        // 2. 看过这篇的人也看了 (Overlap tags)
-        const matchedTags = eligiblePosts
-          .filter(p => p.authorId !== post.authorId) // different author
-          .map(p => {
-            const overlapCount = (p.tags || []).filter(t => (post.tags || []).includes(t)).length;
-            return { post: p, overlapCount };
-          })
-          .filter(item => item.overlapCount > 0)
-          .sort((a, b) => b.overlapCount - a.overlapCount || (b.post.likes || 0) - (a.post.likes || 0))
-          .map(item => item.post)
-          .slice(0, 3);
-        setTagMatchedPosts(matchedTags);
-
-        // 3. 猜你喜欢 (Overall top engaging, prioritizing shared tags with reader interests/history)
-        const guess = eligiblePosts
-          .filter(p => !sameAuthor.some(sa => sa.id === p.id) && !matchedTags.some(mt => mt.id === p.id))
-          .sort((a, b) => {
-            const scoreA = (a.likes || 0) * 3 + (a.views || 0) + (a.collects || 0) * 5;
-            const scoreB = (b.likes || 0) * 3 + (b.views || 0) + (b.collects || 0) * 5;
-            return scoreB - scoreA;
-          })
-          .slice(0, 3);
-        setGuessYouLikePosts(guess);
-
-        // Fallback for legacy relatedPosts state (keep it working so no compilation/prop bugs)
-        setRelatedPosts(eligiblePosts.slice(0, 3));
-      } catch (err) {
-        console.warn("Failed to fetch recommendations:", err);
-      } finally {
-        setLoadingRecommendations(false);
-      }
-    };
-
-    fetchRecommendations();
-  }, [post, user?.filterR18]);
-
-  // Reader Short Reviews (读后感) real-time listener
-  useEffect(() => {
-    if (!postId) return;
-    const q = query(collection(db, 'short_reviews'), where('postId', '==', postId));
-    const unsub = onSnapshot(q, (snap) => {
-      const loaded: ShortReview[] = [];
-      snap.forEach((d) => {
-        loaded.push({ id: d.id, ...d.data() } as ShortReview);
-      });
-      // Sort: Featured first, then newest first
-      loaded.sort((a, b) => {
-        if (a.isFeatured !== b.isFeatured) {
-          return a.isFeatured ? -1 : 1;
+    let cancelled = false;
+    getCachedIsFollowing(uid, post.authorId)
+      .then((following) => {
+        if (!cancelled) {
+          setIsFollowing(following);
+          setFollowingLoading(false);
         }
-        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      })
+      .catch((err) => {
+        console.error("Failed to check follow status:", err);
+        if (!cancelled) setFollowingLoading(false);
       });
-      setShortReviews(loaded);
-    }, (err) => {
-      console.error("Failed to load short reviews:", err);
-    });
-    return () => unsub();
-  }, [postId]);
 
-  // Author Questions (问作者) real-time listener
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid, post?.authorId]);
+
+  // Load cached bookmark state
+  useEffect(() => {
+    const uid = user?.uid;
+    if (!uid || !postId) {
+      setBookmarkState('none');
+      return;
+    }
+
+    let cancelled = false;
+    getCachedPostBookmarkState(uid, postId)
+      .then((st) => {
+        if (!cancelled) setBookmarkState(st);
+      })
+      .catch((err) => {
+        console.warn("Failed to load bookmark state:", err);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid, postId]);
+
+  // Load cached comments (bounded to 60)
+  useEffect(() => {
+    const uid = user?.uid;
+    if (!postId || !uid) return;
+
+    let cancelled = false;
+    getCachedPostComments(postId)
+      .then((loaded) => {
+        if (!cancelled) setComments(loaded);
+      })
+      .catch((err) => {
+        console.error("Failed to fetch comments:", err);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [postId, user?.uid]);
+
+  // Load bounded recommendation pool once per post using shared client cache
+  useEffect(() => {
+    if (!post?.id) return;
+    let cancelled = false;
+    setLoadingRecommendations(true);
+
+    getCachedPublishedPostsPool()
+      .then((pool) => {
+        if (!cancelled) {
+          setRecommendationPool(pool);
+        }
+      })
+      .catch((err) => {
+        console.warn("Failed to fetch recommendations:", err);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingRecommendations(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [post?.id]);
+
+  // Compute recommendation lists & R18 filtering synchronously in memory (0 Firestore reads on R18/Safe Mode toggle)
+  const { authorPosts, tagMatchedPosts, guessYouLikePosts, relatedPosts } = useMemo(() => {
+    if (!post) {
+      return {
+        authorPosts: [] as Post[],
+        tagMatchedPosts: [] as Post[],
+        guessYouLikePosts: [] as Post[],
+        relatedPosts: [] as Post[],
+      };
+    }
+
+    const filterR18Active = user?.filterR18 !== false;
+    const eligiblePosts = recommendationPool.filter((p) => {
+      if (p.id === post.id) return false;
+      if (filterR18Active && p.isR18) return false;
+      return true;
+    });
+
+    const sameAuthor = eligiblePosts
+      .filter((p) => p.authorId === post.authorId)
+      .sort((a, b) => (b.views || 0) - (a.views || 0))
+      .slice(0, 3);
+
+    const matchedTags = eligiblePosts
+      .filter((p) => p.authorId !== post.authorId)
+      .map((p) => {
+        const overlapCount = (p.tags || []).filter((t) => (post.tags || []).includes(t)).length;
+        return { post: p, overlapCount };
+      })
+      .filter((item) => item.overlapCount > 0)
+      .sort((a, b) => b.overlapCount - a.overlapCount || (b.post.likes || 0) - (a.post.likes || 0))
+      .map((item) => item.post)
+      .slice(0, 3);
+
+    const guess = eligiblePosts
+      .filter((p) => !sameAuthor.some((sa) => sa.id === p.id) && !matchedTags.some((mt) => mt.id === p.id))
+      .sort((a, b) => {
+        const scoreA = (a.likes || 0) * 3 + (a.views || 0) + (a.collects || 0) * 5;
+        const scoreB = (b.likes || 0) * 3 + (b.views || 0) + (b.collects || 0) * 5;
+        return scoreB - scoreA;
+      })
+      .slice(0, 3);
+
+    return {
+      authorPosts: sameAuthor,
+      tagMatchedPosts: matchedTags,
+      guessYouLikePosts: guess,
+      relatedPosts: eligiblePosts.slice(0, 3),
+    };
+  }, [recommendationPool, post?.id, post?.authorId, post?.tags, user?.filterR18]);
+
+  // Reader Short Reviews (读后感) cached fetch (bounded to 30)
   useEffect(() => {
     if (!postId) return;
-    const q = query(collection(db, 'questions'), where('postId', '==', postId));
-    const unsub = onSnapshot(q, (snap) => {
-      const loaded: AuthorQuestion[] = [];
-      snap.forEach((d) => {
-        loaded.push({ id: d.id, ...d.data() } as AuthorQuestion);
+    let cancelled = false;
+    getCachedPostReviews(postId)
+      .then((loaded) => {
+        if (!cancelled) setShortReviews(loaded);
+      })
+      .catch((err) => {
+        console.error("Failed to load short reviews:", err);
       });
-      // Sort: Newest first
-      loaded.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-      setAuthorQuestions(loaded);
-    }, (err) => {
-      console.error("Failed to load author questions:", err);
-    });
-    return () => unsub();
+    return () => {
+      cancelled = true;
+    };
   }, [postId]);
 
-  // Fetch author posts to calculate growth level
+  // Author Questions (问作者) cached fetch (bounded to 30)
+  useEffect(() => {
+    if (!postId) return;
+    let cancelled = false;
+    getCachedPostQuestions(postId)
+      .then((loaded) => {
+        if (!cancelled) setAuthorQuestions(loaded);
+      })
+      .catch((err) => {
+        console.error("Failed to load author questions:", err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [postId]);
+
+  // Fetch cached author posts to calculate growth level (5-min TTL)
   useEffect(() => {
     if (!post?.authorId) return;
-    const q = query(collection(db, 'posts'), where('authorId', '==', post.authorId), where('status', '==', 'published'));
-    getDocs(q).then(snap => {
-      const loaded = snap.docs.map(d => ({ id: d.id, ...d.data() }) as Post);
-      setAuthorAllPosts(loaded);
-    }).catch(err => console.error("Failed to load author all posts for level:", err));
+    let cancelled = false;
+    getCachedAuthorPosts(post.authorId)
+      .then((loaded) => {
+        if (!cancelled) {
+          setAuthorAllPosts(loaded);
+        }
+      })
+      .catch(err => console.error("Failed to load author all posts for level:", err));
+    return () => {
+      cancelled = true;
+    };
   }, [post?.authorId]);
 
   // Helper functions for short reviews and questions
@@ -1492,14 +1598,22 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     if (!user || !postId || !newReview.trim() || reviewSubmitting) return;
     setReviewSubmitting(true);
     try {
-      await addDoc(collection(db, 'short_reviews'), {
+      const created = await supabaseDb.createShortReview({
         postId,
-        userId: user.firebaseUid,
+        userId: user.uid,
         username: user.username,
         avatar: user.avatar || '',
         content: newReview.trim(),
         isFeatured: false,
         createdAt: new Date().toISOString()
+      });
+      setShortReviews((prev) => {
+        const next = [...prev, created].sort((a, b) => {
+          if (a.isFeatured !== b.isFeatured) return a.isFeatured ? -1 : 1;
+          return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+        });
+        setCachedPostReviews(postId, next);
+        return next;
       });
       setNewReview('');
       setToastMessage({ type: 'success', text: '发布短评成功！欢迎作者精选推荐。' });
@@ -1517,10 +1631,19 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
       setTimeout(() => setToastMessage(null), 3000);
       return;
     }
-    if (!user || !post || user.firebaseUid !== post.authorId) return;
+    if (!user || !post || user.uid !== post.authorId) return;
     try {
-      const reviewRef = doc(db, 'short_reviews', reviewId);
-      await updateDoc(reviewRef, { isFeatured: !currentFeatured });
+      await supabaseDb.toggleShortReviewFeatured(reviewId, !currentFeatured);
+      setShortReviews((prev) => {
+        const next = prev
+          .map((r) => (r.id === reviewId ? { ...r, isFeatured: !currentFeatured } : r))
+          .sort((a, b) => {
+            if (a.isFeatured !== b.isFeatured) return a.isFeatured ? -1 : 1;
+            return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+          });
+        setCachedPostReviews(postId, next);
+        return next;
+      });
       setToastMessage({ type: 'success', text: !currentFeatured ? '已设为精选短评！将在顶部优先展示。' : '已取消精选。' });
     } catch (err) {
       console.error("Failed to toggle feature review:", err);
@@ -1537,13 +1660,18 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     if (!user || !postId || !newQuestion.trim() || questionSubmitting) return;
     setQuestionSubmitting(true);
     try {
-      await addDoc(collection(db, 'questions'), {
+      const created = await supabaseDb.createQuestion({
         postId,
-        userId: user.firebaseUid,
+        userId: user.uid,
         username: user.username,
         avatar: user.avatar || '',
         question: newQuestion.trim(),
         createdAt: new Date().toISOString()
+      });
+      setAuthorQuestions((prev) => {
+        const next = [created, ...prev];
+        setCachedPostQuestions(postId, next);
+        return next;
       });
       setNewQuestion('');
       setToastMessage({ type: 'success', text: '提问成功！请耐心等待作者回复。' });
@@ -1556,13 +1684,17 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
   };
 
   const handleAnswerQuestion = async (questionId: string) => {
-    if (!user || !post || user.firebaseUid !== post.authorId || !newAnswer.trim() || answerSubmitting) return;
+    if (!user || !post || user.uid !== post.authorId || !newAnswer.trim() || answerSubmitting) return;
     setAnswerSubmitting(true);
     try {
-      const questionRef = doc(db, 'questions', questionId);
-      await updateDoc(questionRef, {
-        answer: newAnswer.trim(),
-        answeredAt: new Date().toISOString()
+      const trimmedAnswer = newAnswer.trim();
+      const answeredAt = await supabaseDb.answerQuestion(questionId, trimmedAnswer);
+      setAuthorQuestions((prev) => {
+        const next = prev.map((q) =>
+          q.id === questionId ? { ...q, answer: trimmedAnswer, answeredAt } : q
+        );
+        setCachedPostQuestions(postId, next);
+        return next;
       });
       setNewAnswer('');
       setAnsweringQuestionId(null);
@@ -1616,42 +1748,122 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     return { level, nextLevel, points, nextPoints, percent, badgeColor, icon };
   }, [authorAllPosts]);
 
-  // Throttled Reading progress & History tracking
-  useEffect(() => {
-    if (!user || !post || scrollProgress === 0) return;
+  // Throttled & coalesced reading progress sync:
+  // Only writes when progress jumps >= 20% after >= 45s (or hits >= 95%), or delta >= 5% on unmount/pagehide.
+  const lastFlushedProgressRef = useRef<{ postId: string; progress: number; time: number }>({
+    postId: '',
+    progress: -1,
+    time: 0,
+  });
+  const latestProgressContextRef = useRef<{
+    uid: string;
+    post: Post | null;
+    progress: number;
+    bookmarkState: string;
+  }>({ uid: '', post: null, progress: 0, bookmarkState: 'none' });
 
-    const saveProgress = async () => {
-      const roundedProgress = Math.round(scrollProgress);
+  const flushProgressToFirestore = React.useCallback(async (force = false) => {
+    if (isQuotaPaused()) return;
+    const { uid, post: targetPost, progress: rawProgress, bookmarkState: bState } = latestProgressContextRef.current;
+    if (!uid || !targetPost || rawProgress <= 0) return;
 
-      // Save reading history
-      const historyRef = doc(db, 'history', `${user.firebaseUid}_${post.id}`);
-      await setDoc(historyRef, {
-        id: `${user.firebaseUid}_${post.id}`,
-        userId: user.firebaseUid,
-        postId: post.id,
-        postTitle: post.title,
-        authorName: post.authorName,
-        coverImage: post.coverImage || post.images?.[0] || '',
-        progress: roundedProgress,
-        updatedAt: new Date().toISOString()
-      }, { merge: true });
+    const roundedProgress = Math.round(rawProgress);
+    const last = lastFlushedProgressRef.current;
+    const samePost = last.postId === targetPost.id;
+    const delta = samePost ? Math.abs(roundedProgress - last.progress) : roundedProgress;
+    const elapsed = Date.now() - last.time;
 
-      // If bookmarked, keep progress synchronized in bookshelf
-      if (bookmarkState !== 'none') {
-        const bookmarkRef = doc(db, 'bookmarks', `${user.firebaseUid}_${post.id}`);
-        await setDoc(bookmarkRef, {
-          progress: roundedProgress,
-          updatedAt: new Date().toISOString()
-        }, { merge: true });
+    if (samePost && roundedProgress === last.progress) return;
+    if (!force) {
+      const reachedEnd = roundedProgress >= 95 && (!samePost || last.progress < 95);
+      if (!reachedEnd && (delta < 20 || elapsed < 45000)) {
+        return;
       }
+    } else if (samePost && delta < 5) {
+      return;
+    }
+
+    lastFlushedProgressRef.current = {
+      postId: targetPost.id,
+      progress: roundedProgress,
+      time: Date.now(),
+    };
+    setCachedHistoryProgress(uid, targetPost.id, roundedProgress);
+
+    try {
+      const nowIso = new Date().toISOString();
+      const historyItem = {
+        id: `${uid}_${targetPost.id}`,
+        userId: uid,
+        postId: targetPost.id,
+        postTitle: targetPost.title,
+        authorName: targetPost.authorName,
+        coverImage: targetPost.coverImage || targetPost.images?.[0] || '',
+        isR18: Boolean(targetPost.isR18),
+        progress: roundedProgress,
+        updatedAt: nowIso
+      };
+      await supabaseDb.upsertHistory(historyItem);
+      upsertCachedUserHistory(uid, historyItem);
+
+      if (bState !== 'none') {
+        await supabaseDb.upsertBookmark({
+          id: `${uid}_${targetPost.id}`,
+          userId: uid,
+          postId: targetPost.id,
+          postTitle: targetPost.title,
+          authorName: targetPost.authorName,
+          coverImage: targetPost.coverImage || targetPost.images?.[0] || '',
+          isR18: Boolean(targetPost.isR18),
+          state: bState as 'want' | 'reading' | 'read',
+          progress: roundedProgress,
+          updatedAt: nowIso,
+        });
+      }
+    } catch (err) {
+      if (isRateLimitOrTransientError(err)) {
+        markQuotaPaused(false);
+      } else {
+        console.warn("Background history sync failed:", err);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    latestProgressContextRef.current = {
+      uid: user?.uid || '',
+      post,
+      progress: scrollProgress,
+      bookmarkState,
     };
 
+    if (!user?.uid || !post || scrollProgress <= 0) return;
+    setCachedHistoryProgress(user.uid, post.id, scrollProgress);
+
     const timer = setTimeout(() => {
-      saveProgress().catch(err => console.warn("Background history sync failed:", err));
-    }, 4000);
+      flushProgressToFirestore(false).catch(() => {});
+    }, 30000);
 
     return () => clearTimeout(timer);
-  }, [scrollProgress, user, post?.id, bookmarkState]);
+  }, [scrollProgress, user?.uid, post?.id, bookmarkState, flushProgressToFirestore]);
+
+  useEffect(() => {
+    const handleVisibilityOrHide = () => {
+      if (document.visibilityState === 'hidden') {
+        flushProgressToFirestore(true).catch(() => {});
+      }
+    };
+    const handlePageHide = () => {
+      flushProgressToFirestore(true).catch(() => {});
+    };
+    document.addEventListener('visibilitychange', handleVisibilityOrHide);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityOrHide);
+      window.removeEventListener('pagehide', handlePageHide);
+      flushProgressToFirestore(true).catch(() => {});
+    };
+  }, [post?.id, user?.uid, flushProgressToFirestore]);
 
   const handleCopyTitle = async () => {
     if (!post) return;
@@ -1678,19 +1890,21 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
 
   const handleFollowToggle = async () => {
     if (!user || !post) return;
-    const followDocId = `${user.firebaseUid}_${post.authorId}`;
-    const followRef = doc(db, 'follows', followDocId);
+    const followDocId = `${user.uid}_${post.authorId}`;
 
     try {
       if (isFollowing) {
-        await deleteDoc(followRef);
+        await supabaseDb.unfollowUser(user.uid, post.authorId);
+        setIsFollowing(false);
+        updateCachedFollowStatus(user.uid, post.authorId, false);
         setToastMessage({
           type: 'success',
           text: `已取消关注「${post.authorName}」`
         });
       } else {
         const followPayload = {
-          followerId: user.firebaseUid,
+          id: followDocId,
+          followerId: user.uid,
           followerName: user.username,
           followerAvatar: user.avatar || '',
           followingId: post.authorId,
@@ -1698,12 +1912,14 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
           followingAvatar: '',
           createdAt: new Date().toISOString()
         };
-        await setDoc(followRef, followPayload);
+        await supabaseDb.followUser(followPayload);
+        setIsFollowing(true);
+        updateCachedFollowStatus(user.uid, post.authorId, true, followPayload);
 
         // Send a notification to the followed author
-        const notifPayload = {
+        await supabaseDb.createNotification({
           recipientId: post.authorId,
-          senderId: user.firebaseUid,
+          senderId: user.uid,
           senderName: user.username,
           senderAvatar: user.avatar || '',
           type: 'follow',
@@ -1711,8 +1927,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
           body: `「${user.username}」关注了您！`,
           read: false,
           createdAt: new Date().toISOString(),
-        };
-        await addDoc(collection(db, 'notifications'), notifPayload);
+        });
 
         setToastMessage({
           type: 'success',
@@ -1735,31 +1950,22 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     if (liking) return;
 
     setLiking(true);
-    const userId = user.firebaseUid;
-    const isLiked = post.likers?.includes(userId) || false;
-
-    const updatedLikers = isLiked
-      ? (post.likers || []).filter((id) => id !== userId)
-      : [...(post.likers || []), userId];
-
-    const updatedLikesCount = updatedLikers.length;
+    const userId = user.uid;
 
     try {
-      const postRef = doc(db, 'posts', post.id);
-      await updateDoc(postRef, {
-        likes: updatedLikesCount,
-        likers: updatedLikers,
-      });
+      const res = await supabaseDb.togglePostLike(post.id);
 
-      setPost((prev) => prev ? {
-        ...prev,
-        likes: updatedLikesCount,
-        likers: updatedLikers,
-      } : null);
+      const updatedPost: Post = {
+        ...post,
+        likes: res.likes,
+        likers: res.likers,
+      };
+      setPost(updatedPost);
+      upsertCachedPost(updatedPost);
 
-      if (!isLiked && post.authorId !== userId) {
+      if (res.liked && post.authorId !== userId) {
         try {
-          const notifPayload = {
+          await supabaseDb.createNotification({
             recipientId: post.authorId,
             senderId: userId,
             senderName: user.username,
@@ -1771,8 +1977,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
             postTitle: post.title,
             read: false,
             createdAt: new Date().toISOString(),
-          };
-          await addDoc(collection(db, 'notifications'), notifPayload);
+          });
         } catch (notifErr) {
           console.error("Failed to push like notification:", notifErr);
         }
@@ -1780,7 +1985,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
 
       setToastMessage({
         type: 'success',
-        text: isLiked ? "已取消赞赏！" : "点赞赞赏文章成功！"
+        text: res.liked ? "点赞赞赏文章成功！" : "已取消赞赏！"
       });
       setTimeout(() => setToastMessage(null), 3500);
     } catch (err: any) {
@@ -1799,28 +2004,29 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     if (!user || !post) return;
 
     try {
-      const bookmarkRef = doc(db, 'bookmarks', `${user.firebaseUid}_${post.id}`);
-      await setDoc(bookmarkRef, {
-        id: `${user.firebaseUid}_${post.id}`,
-        userId: user.firebaseUid,
+      const bookmarkPayload = {
+        id: `${user.uid}_${post.id}`,
+        userId: user.uid,
         postId: post.id,
         postTitle: post.title,
         authorName: post.authorName,
         coverImage: post.coverImage || post.images?.[0] || '',
+        isR18: Boolean(post.isR18),
         state: state,
         progress: Math.round(scrollProgress),
         updatedAt: new Date().toISOString()
-      });
+      };
+      await supabaseDb.upsertBookmark(bookmarkPayload);
 
-      // Increment collections/bookmarks count on post doc
-      const postRef = doc(db, 'posts', post.id);
-      const postSnap = await getDoc(postRef);
-      let collectsCount = 0;
-      if (postSnap.exists()) {
-        collectsCount = postSnap.data().collects || 0;
-      }
-      if (bookmarkState === 'none') {
-        await updateDoc(postRef, { collects: collectsCount + 1 });
+      const previousState = bookmarkState;
+      setBookmarkState(state);
+      upsertCachedUserBookmark(user.uid, bookmarkPayload);
+
+      if (previousState === 'none') {
+        const nextCollects = await supabaseDb.adjustPostCollects(post.id, 1);
+        const nextPost = { ...post, collects: nextCollects };
+        setPost(nextPost);
+        upsertCachedPost(nextPost);
       }
 
       setToastMessage({
@@ -1839,15 +2045,15 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     if (!user || !post) return;
 
     try {
-      const bookmarkRef = doc(db, 'bookmarks', `${user.firebaseUid}_${post.id}`);
-      await deleteDoc(bookmarkRef);
+      await supabaseDb.deleteBookmark(`${user.uid}_${post.id}`);
+      setBookmarkState('none');
+      removeCachedUserBookmark(user.uid, post.id);
 
-      // Decrement collects count
-      const postRef = doc(db, 'posts', post.id);
-      const postSnap = await getDoc(postRef);
-      if (postSnap.exists()) {
-        const collectsCount = postSnap.data().collects || 0;
-        await updateDoc(postRef, { collects: Math.max(0, collectsCount - 1) });
+      if ((post.collects || 0) > 0) {
+        const nextCollects = await supabaseDb.adjustPostCollects(post.id, -1);
+        const nextPost = { ...post, collects: nextCollects };
+        setPost(nextPost);
+        upsertCachedPost(nextPost);
       }
 
       setToastMessage({ type: 'success', text: "已从您的读者书架移出该文章。" });
@@ -1874,15 +2080,19 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
 
     setSubmittingComment(true);
     try {
-      const commentsRef = collection(db, 'comments');
-      await addDoc(commentsRef, {
+      const createdComment = await supabaseDb.createComment({
         postId: post.id,
-        userId: user.firebaseUid,
+        userId: user.uid,
         username: user.username,
         avatar: user.avatar || '',
         content: newCommentText.trim(),
         createdAt: new Date().toISOString(),
         replies: []
+      });
+      setComments((prev) => {
+        const next = [createdComment, ...prev];
+        setCachedPostComments(post.id, next);
+        return next;
       });
 
       setNewCommentText('');
@@ -1907,43 +2117,47 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     }
 
     try {
-      const commentRef = doc(db, 'comments', commentId);
-      const comSnap = await getDoc(commentRef);
-      if (comSnap.exists()) {
-        const cData = comSnap.data() as Comment;
-        const newReply: CommentReply = {
-          id: `reply-${Date.now()}`,
-          authorId: user.firebaseUid,
-          authorName: user.username,
-          content: replyText.trim(),
+      const targetComment = comments.find((c) => c.id === commentId);
+      const newReply: CommentReply = {
+        id: `reply-${Date.now()}`,
+        authorId: user.uid,
+        authorName: user.username,
+        content: replyText.trim(),
+        createdAt: new Date().toISOString()
+      };
+
+      const nextReplies = await supabaseDb.appendCommentReply(commentId, newReply);
+
+      setComments((prev) => {
+        const next = prev.map((c) =>
+          c.id === commentId
+            ? { ...c, replies: nextReplies.length > 0 ? nextReplies : [...(c.replies || []), newReply] }
+            : c
+        );
+        setCachedPostComments(post.id, next);
+        return next;
+      });
+
+      if (targetComment && targetComment.userId !== user.uid) {
+        await supabaseDb.createNotification({
+          recipientId: targetComment.userId,
+          senderId: user.uid,
+          senderName: user.username,
+          senderAvatar: user.avatar || '',
+          type: 'system',
+          title: '您的评论收到了作者回复',
+          body: `作者「${user.username}」回复了您在《${post.title}》下的留言`,
+          postId: post.id,
+          postTitle: post.title,
+          read: false,
           createdAt: new Date().toISOString()
-        };
-
-        const updatedReplies = [...(cData.replies || []), newReply];
-        await updateDoc(commentRef, { replies: updatedReplies });
-
-        // Push notification to the comment owner
-        if (cData.userId !== user.firebaseUid) {
-          await addDoc(collection(db, 'notifications'), {
-            recipientId: cData.userId,
-            senderId: user.firebaseUid,
-            senderName: user.username,
-            senderAvatar: user.avatar || '',
-            type: 'system',
-            title: '您的评论收到了作者回复',
-            body: `作者「${user.username}」回复了您在《${post.title}》下的留言`,
-            postId: post.id,
-            postTitle: post.title,
-            read: false,
-            createdAt: new Date().toISOString()
-          });
-        }
-
-        setReplyText('');
-        setReplyingCommentId(null);
-        setToastMessage({ type: 'success', text: "作者回复已同步！" });
-        setTimeout(() => setToastMessage(null), 3000);
+        });
       }
+
+      setReplyText('');
+      setReplyingCommentId(null);
+      setToastMessage({ type: 'success', text: "作者回复已同步！" });
+      setTimeout(() => setToastMessage(null), 3000);
     } catch (err: any) {
       console.error("Reply submit failed:", err);
     }
@@ -1955,11 +2169,10 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
 
     setSubmittingReport(true);
     try {
-      const reportsRef = collection(db, 'reports');
-      await addDoc(reportsRef, {
+      await supabaseDb.createReport({
         postId: post.id,
         postTitle: post.title,
-        reporterId: user.firebaseUid,
+        reporterId: user.uid,
         reporterName: user.username,
         reason: reportReason,
         details: reportDetails.trim(),
@@ -1990,8 +2203,9 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     setToastMessage(null);
 
     try {
-      const postRef = doc(db, 'posts', post.id);
-      await deleteDoc(postRef);
+      await supabaseDb.deletePost(post.id);
+      removeCachedPost(post.id);
+      invalidateHomePostsCache();
 
       setToastMessage({ type: 'success', text: "博文已成功永久移除！" });
       setTimeout(() => {
@@ -2031,14 +2245,14 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
     );
   }
 
-  const isAlreadyLiked = user ? post.likers?.includes(user.firebaseUid) : false;
-  const isAuthor = user ? post.authorId === user.firebaseUid : false;
+  const isAlreadyLiked = user ? post.likers?.includes(user.uid) : false;
+  const isAuthor = user ? post.authorId === user.uid : false;
   const isAdminOrOwner = user ? user.role === 'owner' : false;
 
   const userLevel = calculateReaderLevel(totalReadingMinutes);
   const requiredLevel = post ? ((post as any).minLevel || 1) : 1;
   const isLevelTooLow = userLevel < requiredLevel;
-  const isAuthorOrOwner = user && post && (user.firebaseUid === post.authorId || user.role === 'owner' || user.email === 'zhoyilee@gmail.com');
+  const isAuthorOrOwner = user && post && (user.uid === post.authorId || user.role === 'owner' || user.email === 'zhoyilee@gmail.com');
   const showContentGate = isLevelTooLow && !isAuthorOrOwner;
 
   const currentChapterIndex = post ? seriesChapters.findIndex(ch => ch.id === post.id) : -1;
@@ -2339,7 +2553,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
               </div>
 
               {/* Follow / Unfollow Button */}
-              {user && user.firebaseUid !== post.authorId && !isFocusMode && (
+              {user && user.uid !== post.authorId && !isFocusMode && (
                 <button
                   onClick={handleFollowToggle}
                   disabled={followingLoading}
@@ -2366,7 +2580,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
               )}
 
               {/* Send Private Message Button */}
-              {user && user.firebaseUid !== post.authorId && onStartChat && !isFocusMode && (
+              {user && user.uid !== post.authorId && onStartChat && !isFocusMode && (
                 <button
                   onClick={() => onStartChat(post.authorId)}
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold transition-all border border-gray-250 hover:bg-gray-50 text-gray-650 cursor-pointer shadow-2xs"
@@ -2401,58 +2615,77 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
         </div>
 
         {/* Primary cover / gallery section */}
-        {((post.images && post.images.length > 0) || post.coverImage) && (
-          <div className="space-y-3">
-            <div className={`max-w-md mx-auto w-full rounded-2xl overflow-hidden border border-gray-100 bg-gray-50 flex items-center justify-center max-h-[340px] p-1.5 shadow-2xs relative transition-all duration-500 ${
-              ((post.isR18 && !isR18Expanded) || !user) ? 'filter blur-3xl saturate-0 scale-95 select-none pointer-events-none' : ''
-            }`}>
-              <ImageWrapper
-                src={post.images?.[0] || post.coverImage}
-                alt="Post Cover Banner"
-                width={500}
-                className="w-full h-auto max-h-[325px] object-contain rounded-xl select-none"
-                placeholderClassName="w-full h-auto max-h-[325px] rounded-xl"
-              />
-              {post.isR18 && !isR18Expanded && (
-                <div className="absolute inset-0 bg-black/20 flex items-center justify-center p-3 text-center">
-                  <span className="bg-red-600/90 text-white text-[10px] font-bold px-2 py-1 rounded-lg shadow border border-red-500 flex items-center gap-1 animate-pulse">
-                    🔞 R18 限制级内容已打码
-                  </span>
+        {(() => {
+          const primaryCover = post.coverImage || post.images?.[0] || '';
+          const galleryImages = (post.images || []).filter((img) => img && img !== primaryCover);
+          if (!primaryCover && galleryImages.length === 0) return null;
+
+          return (
+            <div className="space-y-3">
+              {primaryCover && (
+                <div
+                  className={`max-w-2xl mx-auto w-full aspect-video rounded-2xl overflow-hidden border border-gray-100 bg-gray-50 shadow-2xs relative transition-all duration-500 ${
+                    ((post.isR18 && !isR18Expanded) || !user)
+                      ? 'filter blur-3xl saturate-0 scale-95 select-none pointer-events-none'
+                      : ''
+                  }`}
+                >
+                  <ImageWrapper
+                    src={primaryCover}
+                    alt="Post Cover Banner"
+                    width={800}
+                    isR18={Boolean(post.isR18 && isR18Expanded && user)}
+                    className="w-full h-full object-cover object-center select-none"
+                    placeholderClassName="w-full h-full"
+                  />
+                  {post.isR18 && !isR18Expanded && (
+                    <div className="absolute inset-0 bg-black/20 flex items-center justify-center p-3 text-center">
+                      <span className="bg-red-600/90 text-white text-[10px] font-bold px-2 py-1 rounded-lg shadow border border-red-500 flex items-center gap-1 animate-pulse">
+                        🔞 R18 限制级内容已打码
+                      </span>
+                    </div>
+                  )}
+                  {!post.isR18 && !user && (
+                    <div className="absolute inset-0 bg-black/20 flex items-center justify-center p-3 text-center">
+                      <span className="bg-indigo-600/95 text-white text-[10px] font-bold px-2 py-1 rounded-lg shadow border border-indigo-500 flex items-center gap-1 animate-pulse">
+                        🔒 登录后解锁清晰配图
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
-              {!post.isR18 && !user && (
-                <div className="absolute inset-0 bg-black/20 flex items-center justify-center p-3 text-center">
-                  <span className="bg-indigo-600/95 text-white text-[10px] font-bold px-2 py-1 rounded-lg shadow border border-indigo-500 flex items-center gap-1 animate-pulse">
-                    🔒 登录后解锁清晰配图
-                  </span>
+              {galleryImages.length > 0 && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  {galleryImages.map((img, idx) => (
+                    <div
+                      key={`${img.slice(0, 24)}-${idx}`}
+                      className={`aspect-video rounded-xl overflow-hidden border border-gray-150/60 bg-gray-50 hover:border-indigo-200 transition-all duration-500 relative ${
+                        ((post.isR18 && !isR18Expanded) || !user)
+                          ? 'filter blur-2xl saturate-0 select-none pointer-events-none'
+                          : ''
+                      }`}
+                    >
+                      <ImageWrapper
+                        src={img}
+                        alt={`Gallery index ${idx}`}
+                        width={320}
+                        isR18={Boolean(post.isR18 && isR18Expanded && user)}
+                        className="w-full h-full object-cover object-center"
+                        placeholderClassName="w-full h-full"
+                      />
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
-            {post.images.length > 1 && (
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                {post.images.slice(1).map((img, idx) => (
-                  <div key={idx} className={`aspect-square sm:aspect-video rounded-xl overflow-hidden border border-gray-150/60 bg-gray-50 flex items-center justify-center p-0.5 hover:border-indigo-200 transition-colors cursor-zoom-in relative transition-all duration-500 ${
-                    ((post.isR18 && !isR18Expanded) || !user) ? 'filter blur-2xl saturate-0 select-none pointer-events-none' : ''
-                  }`}>
-                    <ImageWrapper 
-                      src={img} 
-                      alt={`Gallery index ${idx}`} 
-                      width={200}
-                      className="w-full h-full object-cover rounded-lg"
-                      placeholderClassName="w-full h-full rounded-lg"
-                    />
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
+          );
+        })()}
 
         {/* Article content renderer with R18 gate fold */}
         <div className="py-2 selection:bg-indigo-100" id="reading-content-body">
           {!user ? (
             <div className="space-y-6">
-              <MarkdownRenderer content={post.content.substring(0, 180) + '\n\n...'} />
+              <MarkdownRenderer content={post.content.substring(0, 180) + '\n\n...'} isR18={Boolean(post.isR18)} />
               
               <div className="my-8 p-6 sm:p-8 border border-indigo-100 bg-gradient-to-br from-indigo-50/50 to-purple-50/20 rounded-3xl text-center space-y-4 shadow-sm" id="guest-login-card">
                 <AlertCircle className="h-10 w-10 text-indigo-600 mx-auto animate-pulse" />
@@ -2501,7 +2734,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
           ) : showContentGate ? (
             <div className="space-y-6">
               <div className="relative">
-                <MarkdownRenderer content={post.content.substring(0, Math.max(120, Math.floor(post.content.length * 0.15))) + '\n\n...'} />
+                <MarkdownRenderer content={post.content.substring(0, Math.max(120, Math.floor(post.content.length * 0.15))) + '\n\n...'} isR18={Boolean(post.isR18)} />
                 <div className="absolute bottom-0 left-0 right-0 h-24 bg-gradient-to-t from-white to-transparent pointer-events-none" />
               </div>
               
@@ -2525,7 +2758,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
               </div>
             </div>
           ) : (
-            <MarkdownRenderer content={post.content} />
+            <MarkdownRenderer content={post.content} isR18={Boolean(post.isR18)} />
           )}
         </div>
 
@@ -2834,7 +3067,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
                   ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4 max-w-4xl mx-auto">
                       {shortReviews.map((review) => {
-                        const isPostAuthor = user && post && user.firebaseUid === post.authorId;
+                        const isPostAuthor = user && post && user.uid === post.authorId;
                         return (
                           <div
                             key={review.id}
@@ -2941,7 +3174,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
                   ) : (
                     <div className="space-y-4">
                       {authorQuestions.map((qa) => {
-                        const isPostAuthor = user && post && user.firebaseUid === post.authorId;
+                        const isPostAuthor = user && post && user.uid === post.authorId;
                         const isAnsweringThis = answeringQuestionId === qa.id;
                         
                         return (
@@ -3074,7 +3307,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
                   ) : (
                     <div className="space-y-4">
                       {comments.map((comment) => {
-                        const isAuthorOfPost = user && post.authorId === user.firebaseUid;
+                        const isAuthorOfPost = user && post.authorId === user.uid;
                         const isOwnerOfSite = user && user.role === 'owner';
                         const canReply = isAuthorOfPost || isOwnerOfSite;
 

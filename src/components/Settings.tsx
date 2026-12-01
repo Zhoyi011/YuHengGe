@@ -1,6 +1,7 @@
-import React, { useState, useEffect } from 'react';
-import { doc, updateDoc, collection, query, where, getDocs } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import debounce from 'lodash.debounce';
+import { supabase } from '../lib/supabase';
+import * as supabaseDb from '../lib/supabaseDb';
 import { AppUser } from '../types';
 import ImageUploader from './ImageUploader';
 import { mongoClient, MongoUserDoc } from '../lib/mongoClient';
@@ -11,6 +12,8 @@ import { safeLocalStorage } from '../utils/safeStorage';
 import DownloadCenterButton from './DownloadCenterButton';
 import { motion, AnimatePresence } from 'motion/react';
 import ImageCropper from './ImageCropper';
+import { useR18Privacy } from '../utils/r18Privacy';
+import { isQuotaPaused, isRateLimitOrTransientError, markQuotaPaused } from '../utils/dataCache';
 
 interface SettingsProps {
   user: AppUser | null;
@@ -35,21 +38,237 @@ export default function Settings({
   const [mongoDoc, setMongoDoc] = useState<MongoUserDoc | null>(null);
   const [resetSuccess, setResetSuccess] = useState(false);
   const [croppingAvatarUrl, setCroppingAvatarUrl] = useState<string | null>(null);
+  const { autoBlurR18, setAutoBlurR18 } = useR18Privacy();
   const platformEnv = detectPlatformEnvironment();
+  const latestUserRef = useRef<AppUser | null>(user);
+  const prevSyncedUserRef = useRef<AppUser | null>(null);
+  const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isMountedRef = useRef(true);
+  const pendingPatchRef = useRef<{ uid: string; fields: Record<string, unknown> } | null>(null);
 
-  // Pre-fill fields with user data and fetch MongoDB state
+  latestUserRef.current = user;
+
   useEffect(() => {
-    if (user) {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const triggerSavedIndicator = useCallback(() => {
+    if (!isMountedRef.current) return;
+    setIsSaved(true);
+    if (savedTimerRef.current) {
+      clearTimeout(savedTimerRef.current);
+    }
+    savedTimerRef.current = setTimeout(() => {
+      if (isMountedRef.current) {
+        setIsSaved(false);
+      }
+    }, 2000);
+  }, []);
+
+  // Debounced Supabase update wrapper: merges multiple accumulated switch patches into ONE update call
+  const debouncedFlushPendingPatch = useMemo(
+    () =>
+      debounce(async () => {
+        const pending = pendingPatchRef.current;
+        pendingPatchRef.current = null;
+
+        if (!pending || !pending.uid || pending.uid.startsWith('mock-') || isQuotaPaused()) {
+          return;
+        }
+
+        // Guard against account switch / logout race
+        try {
+          const { data: { session } } = await supabase.auth.getSession();
+          if (session?.user?.id && session.user.id !== pending.uid && latestUserRef.current?.uid !== pending.uid) {
+            return;
+          }
+        } catch {
+          // Proceed to check latestUserRef
+        }
+
+        const current = latestUserRef.current;
+        const filteredPayload: Partial<AppUser> = {};
+        for (const [key, val] of Object.entries(pending.fields)) {
+          if (current && current.uid === pending.uid) {
+            if (key === 'filterR18') {
+              if (Boolean(val) !== (current.filterR18 !== false)) {
+                filteredPayload.filterR18 = Boolean(val);
+              }
+            } else if (key === 'autoBlurR18') {
+              if (Boolean(val) !== (current.autoBlurR18 !== false)) {
+                filteredPayload.autoBlurR18 = Boolean(val);
+              }
+            } else if ((current as unknown as Record<string, unknown>)[key] !== val) {
+              (filteredPayload as Record<string, unknown>)[key] = val;
+            }
+          } else {
+            (filteredPayload as Record<string, unknown>)[key] = val;
+          }
+        }
+
+        if (Object.keys(filteredPayload).length === 0) {
+          return;
+        }
+
+        try {
+          await supabaseDb.updateUser(pending.uid, filteredPayload);
+          triggerSavedIndicator();
+        } catch (err: any) {
+          if (isRateLimitOrTransientError(err)) {
+            markQuotaPaused();
+            if (isMountedRef.current) {
+              setError('当前云端网络或速率受限，设置已在本地生效，稍后可再同步。');
+            }
+            return;
+          }
+          console.error('Failed to debounced-update user settings:', err);
+          if (isMountedRef.current) {
+            setError('同步开关设置失败，请稍后重试。' + (err?.message || ''));
+          }
+        }
+      }, 800),
+    [triggerSavedIndicator]
+  );
+
+  const flushPendingIfAuthenticated = useCallback(() => {
+    const currentUid = latestUserRef.current?.uid;
+    if (pendingPatchRef.current && currentUid && pendingPatchRef.current.uid === currentUid) {
+      debouncedFlushPendingPatch.flush();
+    } else {
+      pendingPatchRef.current = null;
+      debouncedFlushPendingPatch.cancel();
+    }
+  }, [debouncedFlushPendingPatch]);
+
+  // Cancel any pending debounce on account switch / logout to prevent cross-account writes
+  useEffect(() => {
+    const activeUid = user?.uid;
+    if (pendingPatchRef.current && pendingPatchRef.current.uid !== activeUid) {
+      pendingPatchRef.current = null;
+      debouncedFlushPendingPatch.cancel();
+    }
+    return () => {
+      if (pendingPatchRef.current && pendingPatchRef.current.uid !== latestUserRef.current?.uid) {
+        pendingPatchRef.current = null;
+        debouncedFlushPendingPatch.cancel();
+      }
+    };
+  }, [user?.uid, debouncedFlushPendingPatch]);
+
+  // Flush pending switch changes on component unmount, tab hide, refresh, or browser close
+  useEffect(() => {
+    const handleVisibilityOrUnload = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingIfAuthenticated();
+      }
+    };
+    const handlePageHide = () => {
+      flushPendingIfAuthenticated();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityOrUnload);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityOrUnload);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handlePageHide);
+      flushPendingIfAuthenticated();
+      if (savedTimerRef.current) {
+        clearTimeout(savedTimerRef.current);
+      }
+    };
+  }, [flushPendingIfAuthenticated]);
+
+  // Pre-fill fields with user data and fetch local mirror state without clobbering unrelated unsaved edits
+  useEffect(() => {
+    if (!user) return;
+    const prev = prevSyncedUserRef.current;
+    const isSameUid = prev?.uid === user.uid;
+
+    if (!isSameUid || prev?.username !== user.username) {
       setUsername(user.username || '');
+    }
+    if (!isSameUid || prev?.avatar !== user.avatar) {
       setAvatar(user.avatar || '');
+    }
+    if (!isSameUid || (prev?.filterR18 !== false) !== (user.filterR18 !== false)) {
       setFilterR18(user.filterR18 !== false);
+    }
+    if (!isSameUid || prev?.updatePlan !== user.updatePlan) {
       setUpdatePlan(user.updatePlan || '');
-      const existingMongo = mongoClient.findUserById(user.firebaseUid);
+    }
+    if ((!isSameUid || prev?.autoBlurR18 !== user.autoBlurR18) && typeof user.autoBlurR18 === 'boolean') {
+      setAutoBlurR18(user.autoBlurR18);
+    }
+
+    prevSyncedUserRef.current = user;
+
+    if (!isSameUid) {
+      const existingMongo = mongoClient.findUserById(user.uid);
       if (existingMongo) {
         setMongoDoc(existingMongo);
       }
     }
-  }, [user]);
+  }, [user, setAutoBlurR18]);
+
+  const queueMergedSettingsPatch = useCallback(
+    (patch: Record<string, unknown>) => {
+      if (!user) return;
+      const existing = pendingPatchRef.current;
+      if (existing && existing.uid === user.uid) {
+        pendingPatchRef.current = {
+          uid: user.uid,
+          fields: { ...existing.fields, ...patch },
+        };
+      } else {
+        pendingPatchRef.current = {
+          uid: user.uid,
+          fields: { ...patch },
+        };
+      }
+      debouncedFlushPendingPatch();
+    },
+    [user, debouncedFlushPendingPatch]
+  );
+
+  const handleFilterR18Toggle = useCallback(
+    (checked: boolean) => {
+      setFilterR18(checked);
+      setError(null);
+      if (!user) return;
+
+      try {
+        const updatedMongo = mongoClient.saveUserSettings(user.uid, {
+          username: username.trim() || user.username,
+          avatar: avatar.trim() || user.avatar,
+          email: user.email,
+          role: user.role,
+          filterR18: checked,
+        });
+        setMongoDoc(updatedMongo);
+      } catch {
+        // Ignore local storage mirror errors
+      }
+
+      queueMergedSettingsPatch({ filterR18: checked });
+    },
+    [user, username, avatar, queueMergedSettingsPatch]
+  );
+
+  const handleAutoBlurR18Toggle = useCallback(
+    (checked: boolean) => {
+      setAutoBlurR18(checked);
+      setError(null);
+      if (!user) return;
+      queueMergedSettingsPatch({ autoBlurR18: checked });
+    },
+    [user, setAutoBlurR18, queueMergedSettingsPatch]
+  );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -59,40 +278,64 @@ export default function Settings({
       return;
     }
 
+    // Cancel pending debounce and merge any queued switch changes into one single authoritative update
+    const pendingFields =
+      pendingPatchRef.current && pendingPatchRef.current.uid === user.uid
+        ? pendingPatchRef.current.fields
+        : {};
+    pendingPatchRef.current = null;
+    debouncedFlushPendingPatch.cancel();
+
     setIsSaving(true);
     setError(null);
     setIsSaved(false);
 
     try {
-      // 1. Save synchronously to cloud database (Firebase Firestore)
-      const userRef = doc(db, 'users', user.firebaseUid);
-      const updatePayload = {
-        username: username.trim(),
-        avatar: avatar.trim(),
-        filterR18: filterR18,
-        updatePlan: updatePlan.trim(),
-      };
+      const nextUsername = username.trim();
+      const nextAvatar = avatar.trim();
+      const nextUpdatePlan = updatePlan.trim();
+      const profileChanged =
+        nextUsername !== (user.username || '') ||
+        nextAvatar !== (user.avatar || '') ||
+        filterR18 !== (user.filterR18 !== false) ||
+        autoBlurR18 !== (user.autoBlurR18 !== false) ||
+        nextUpdatePlan !== (user.updatePlan || '') ||
+        Object.keys(pendingFields).length > 0;
 
-      await updateDoc(userRef, updatePayload);
+      const authorIdentityChanged =
+        nextUsername !== (user.username || '') ||
+        nextAvatar !== (user.avatar || '');
 
-      // Cascade update author name and avatar in all previous posts
-      try {
-        const postsRef = collection(db, 'posts');
-        const postsQuery = query(postsRef, where('authorId', '==', user.firebaseUid));
-        const postsSnap = await getDocs(postsQuery);
-        const updatePromises = postsSnap.docs.map(postDoc => 
-          updateDoc(doc(db, 'posts', postDoc.id), {
-            authorName: username.trim(),
-            authorAvatar: avatar.trim()
-          })
-        );
-        await Promise.all(updatePromises);
-      } catch (postUpdateErr) {
-        console.error("Failed to cascade update author details on historical posts:", postUpdateErr);
+      // 1. Save synchronously to cloud database only if fields changed
+      if (profileChanged && !user.uid.startsWith('mock-')) {
+        if (isQuotaPaused()) {
+          setError('当前云端网络或速率受限，设置已暂存本地，请稍后再同步。');
+        } else {
+          const updatePayload: Partial<AppUser> = {
+            ...pendingFields,
+            username: nextUsername,
+            avatar: nextAvatar,
+            filterR18: filterR18,
+            autoBlurR18: autoBlurR18,
+            updatePlan: nextUpdatePlan,
+          };
+
+          await supabaseDb.updateUser(user.uid, updatePayload);
+        }
       }
 
-      // 2. Simultaneously save to client-side simulated MongoDB cluster
-      const updatedMongo = mongoClient.saveUserSettings(user.firebaseUid, {
+      // Cascade update author name and avatar ONLY when username or avatar actually changed
+      if (authorIdentityChanged && !user.uid.startsWith('mock-') && !isQuotaPaused()) {
+        try {
+          await supabaseDb.updatePostsAuthorMeta(user.uid, nextUsername, nextAvatar);
+          await supabaseDb.updateSeriesAuthorName(user.uid, nextUsername);
+        } catch (postUpdateErr) {
+          console.error("Failed to cascade update author details on historical posts:", postUpdateErr);
+        }
+      }
+
+      // 2. Simultaneously save to client-side mirror
+      const updatedMongo = mongoClient.saveUserSettings(user.uid, {
         username: username.trim(),
         avatar: avatar.trim(),
         email: user.email,
@@ -101,14 +344,15 @@ export default function Settings({
       });
       setMongoDoc(updatedMongo);
 
-      setIsSaved(true);
-      setTimeout(() => {
-        setIsSaved(false);
-      }, 2000);
+      triggerSavedIndicator();
     } catch (err: any) {
+      if (isRateLimitOrTransientError(err)) {
+        markQuotaPaused();
+        setError('当前云端网络或速率受限，设置已暂存本地，请稍后再同步。');
+        return;
+      }
       console.error("Failed to update profile settings:", err);
       setError("保存设置失败，请重试。" + (err.message || ''));
-      handleFirestoreError(err, OperationType.WRITE, `users/${user.firebaseUid}`);
     } finally {
       setIsSaving(false);
     }
@@ -134,7 +378,10 @@ export default function Settings({
         {/* Header Block */}
         <div className="flex items-center gap-3 border-b border-gray-100 pb-4">
           <button
-            onClick={onBack}
+            onClick={() => {
+              flushPendingIfAuthenticated();
+              onBack();
+            }}
             className="p-2 rounded-xl text-gray-400 hover:text-gray-600 hover:bg-gray-50 transition-colors"
             title="返回首页"
           >
@@ -232,7 +479,24 @@ export default function Settings({
               <input
                 type="checkbox"
                 checked={filterR18}
-                onChange={(e) => setFilterR18(e.target.checked)}
+                onChange={(e) => handleFilterR18Toggle(e.target.checked)}
+                className="sr-only peer"
+              />
+              <div className="w-11 h-6 bg-gray-200 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-0.5 after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-600"></div>
+            </label>
+          </div>
+
+          {/* R18 Cover Auto-Blur Toggle */}
+          <div className="bg-gray-50/55 p-4 rounded-2xl border border-gray-100/80 flex items-center justify-between gap-4">
+            <div className="space-y-0.5">
+              <h4 className="text-xs font-bold text-gray-700">自动模糊 R18 封面与配图</h4>
+              <p className="text-[10px] text-gray-400 leading-normal">默认开启。浏览 R18 内容时自动对封面与配图进行模糊遮罩保护，支持单张点按清晰预览或恢复模糊。</p>
+            </div>
+            <label className="relative inline-flex items-center cursor-pointer select-none shrink-0">
+              <input
+                type="checkbox"
+                checked={autoBlurR18}
+                onChange={(e) => handleAutoBlurR18Toggle(e.target.checked)}
                 className="sr-only peer"
               />
               <div className="w-11 h-6 bg-gray-200 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-0.5 after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-600"></div>
@@ -330,7 +594,10 @@ export default function Settings({
           <div className="flex flex-col-reverse sm:flex-row gap-3 pt-2">
             <button
               type="button"
-              onClick={onBack}
+              onClick={() => {
+                flushPendingIfAuthenticated();
+                onBack();
+              }}
               className="flex-1 py-3 rounded-xl border border-gray-200 text-xs font-semibold text-gray-600 hover:bg-gray-50 transition-colors cursor-pointer"
             >
               返回

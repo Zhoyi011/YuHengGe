@@ -1,7 +1,19 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { doc, getDoc, updateDoc, setDoc, addDoc, collection, getDocs, getDocsFromServer, query, where } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
-import { AppUser } from '../types';
+import * as supabaseDb from '../lib/supabaseDb';
+import { AppUser, Post, Series } from '../types';
+import {
+  getCachedAuthorAllPosts,
+  getCachedAuthorSeries,
+  getCachedPostByIdFresh,
+  getCachedSeriesChapters,
+  invalidateAuthorDataCache,
+  invalidatePostCache,
+  isQuotaPaused,
+  isRateLimitOrTransientError,
+  markQuotaPaused,
+  setCachedAuthorSeries,
+  upsertCachedPost,
+} from '../utils/dataCache';
 import {
   ArrowLeft,
   Save,
@@ -268,7 +280,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
   const [dismissedSuggestion, setDismissedSuggestion] = useState(false);
   const [occupiedOrdersMap, setOccupiedOrdersMap] = useState<Record<number, string>>({});
 
-  const currentPostIdRef = useRef<string>(draftId || doc(collection(db, 'posts')).id);
+  const currentPostIdRef = useRef<string>(draftId || supabaseDb.generateId());
 
   const selectedSeriesObj = useMemo(
     () => authorSeries.find((s) => s.id === seriesId) || null,
@@ -306,41 +318,32 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
     setContent(next);
   }, [redoStack, content]);
 
-  // Prefer fresh server reads for series/posts so counts & chapters aren't stuck on stale local cache
-  const fetchDocsServerFirst = async (q: any) => {
-    try {
-      return await getDocsFromServer(q);
-    } catch {
-      return await getDocs(q);
-    }
-  };
-
-  // Sync series metadata to keep postsCount and hasR18Content up to date (rule-safe queries)
-  const syncSeriesMetadata = async (targetSeriesId: string) => {
+  // Sync series metadata using cached/local posts (avoids redundant server-only scans)
+  const syncSeriesMetadata = async (targetSeriesId: string, latestPost?: { id: string; isR18?: boolean }) => {
     if (!targetSeriesId || !user) return;
     try {
       const merged = new Map<string, any>();
-      const queriesToRun: any[] = [
-        query(collection(db, 'posts'), where('authorId', '==', user.firebaseUid), where('seriesId', '==', targetSeriesId)),
-        query(collection(db, 'posts'), where('seriesId', '==', targetSeriesId), where('status', '==', 'published')),
-      ];
-      if (isOwner) {
-        queriesToRun.push(query(collection(db, 'posts'), where('seriesId', '==', targetSeriesId)));
-      }
-      const results = await Promise.allSettled(queriesToRun.map((q) => fetchDocsServerFirst(q)));
-      results.forEach((res) => {
-        if (res.status === 'fulfilled') {
-          res.value.docs.forEach((d: any) => merged.set(d.id, d.data()));
+      authorPostsCache.forEach((p: any) => {
+        if (p.seriesId === targetSeriesId) {
+          merged.set(p.id, p);
         }
       });
+      if (latestPost) {
+        merged.set(latestPost.id, latestPost);
+      }
+      try {
+        const pubChapters = await getCachedSeriesChapters(targetSeriesId, true);
+        pubChapters.forEach((p) => merged.set(p.id, p));
+      } catch {
+        // Fallback to local count
+      }
 
       const postsInSeries = Array.from(merged.values());
       const count = postsInSeries.length;
       const hasR18 = postsInSeries.some((p) => p.isR18 === true);
       setSeriesCountsMap((prev) => ({ ...prev, [targetSeriesId]: count }));
 
-      const seriesRef = doc(db, 'series', targetSeriesId);
-      await updateDoc(seriesRef, {
+      await supabaseDb.updateSeries(targetSeriesId, {
         postsCount: count,
         hasR18Content: hasR18,
         updatedAt: new Date().toISOString(),
@@ -350,60 +353,34 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
     }
   };
 
-  // Fetch author series AND compute live chapter counts directly from posts (handles stale/0 postsCount)
+  // Fetch author series & author posts once via TTL cache (zero N+1 series loops)
   useEffect(() => {
     if (!user) return;
     let cancelled = false;
     const loadAuthorSeriesAndCounts = async () => {
       try {
-        const seriesSnap = await fetchDocsServerFirst(
-          query(collection(db, 'series'), where('authorId', '==', user.firebaseUid))
-        );
-        const list: any[] = seriesSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, any>) }));
-
-        // If owner also has legacy/imported series or collaborates, include any series with matching authorName safely
+        const [list, allAuthorPosts] = await Promise.all([
+          getCachedAuthorSeries(user.uid),
+          getCachedAuthorAllPosts(user.uid),
+        ]);
         if (cancelled) return;
         setAuthorSeries(list);
-
-        // Fetch all author posts (both published & draft, allowed cleanly by firestore.rules)
-        const authorPostsSnap = await fetchDocsServerFirst(
-          query(collection(db, 'posts'), where('authorId', '==', user.firebaseUid))
-        );
-        const allAuthorPosts = authorPostsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, any>) }));
-        if (cancelled) return;
         setAuthorPostsCache(allAuthorPosts);
 
         const nextCounts: Record<string, number> = {};
-        await Promise.all(
-          list.map(async (s) => {
-            const normalizedSeriesTitle = typeof s.title === 'string' ? s.title.trim() : '';
-            const matchedMap = new Map<string, any>();
-            allAuthorPosts.forEach((p: any) => {
-              const pSeriesTitle = typeof p.seriesTitle === 'string' ? p.seriesTitle.trim() : '';
-              if (p.seriesId === s.id || (!p.seriesId && normalizedSeriesTitle && pSeriesTitle === normalizedSeriesTitle)) {
-                matchedMap.set(p.id, p);
-              }
-            });
-
-            // Always merge seriesId posts (handles migrated UIDs, multi-author series, or published posts missing from authorId match)
-            try {
-              const pubSnap = await fetchDocsServerFirst(
-                isOwner
-                  ? query(collection(db, 'posts'), where('seriesId', '==', s.id))
-                  : query(collection(db, 'posts'), where('seriesId', '==', s.id), where('status', '==', 'published'))
-              );
-              pubSnap.docs.forEach((d: any) => matchedMap.set(d.id, { id: d.id, ...d.data() }));
-            } catch {
-              // ignore individual fallback failure
+        list.forEach((s) => {
+          const normalizedSeriesTitle = typeof s.title === 'string' ? s.title.trim() : '';
+          let count = 0;
+          allAuthorPosts.forEach((p: any) => {
+            const pSeriesTitle = typeof p.seriesTitle === 'string' ? p.seriesTitle.trim() : '';
+            if (p.seriesId === s.id || (!p.seriesId && normalizedSeriesTitle && pSeriesTitle === normalizedSeriesTitle)) {
+              count++;
             }
+          });
+          nextCounts[s.id] = count > 0 ? count : (s.postsCount || 0);
+        });
 
-            nextCounts[s.id] = matchedMap.size;
-          })
-        );
-
-        if (!cancelled) {
-          setSeriesCountsMap(nextCounts);
-        }
+        setSeriesCountsMap(nextCounts);
       } catch (err) {
         console.error('Failed to load author series list:', err);
       }
@@ -412,9 +389,9 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
     return () => {
       cancelled = true;
     };
-  }, [user, isOwner]);
+  }, [user?.uid]);
 
-  // Load ALL existing posts in selected series using rule-safe merged queries + title fallback
+  // Load posts in selected series using local authorPostsCache + cached published chapters
   useEffect(() => {
     if (!seriesId || !user) {
       setOccupiedOrdersMap({});
@@ -428,7 +405,6 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
         const targetSeries = authorSeries.find((s) => s.id === seriesId);
         const normalizedTargetTitle = (seriesTitle || targetSeries?.title || '').trim();
 
-        // 1. Match from already-loaded authorPostsCache (covers drafts, scheduled, published & legacy seriesTitle links)
         authorPostsCache.forEach((p: any) => {
           const pTitle = typeof p.seriesTitle === 'string' ? p.seriesTitle.trim() : '';
           if (p.seriesId === seriesId || (!p.seriesId && normalizedTargetTitle && pTitle === normalizedTargetTitle)) {
@@ -436,21 +412,12 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
           }
         });
 
-        // 2. Fresh server-first rule-safe queries
-        const queriesToRun: any[] = [
-          query(collection(db, 'posts'), where('authorId', '==', user.firebaseUid), where('seriesId', '==', seriesId)),
-          query(collection(db, 'posts'), where('seriesId', '==', seriesId), where('status', '==', 'published')),
-        ];
-        if (isOwner) {
-          queriesToRun.push(query(collection(db, 'posts'), where('seriesId', '==', seriesId)));
+        try {
+          const pubChapters = await getCachedSeriesChapters(seriesId);
+          pubChapters.forEach((p) => merged.set(p.id, p));
+        } catch {
+          // ignore fallback error
         }
-
-        const results = await Promise.allSettled(queriesToRun.map((q) => fetchDocsServerFirst(q)));
-        results.forEach((res) => {
-          if (res.status === 'fulfilled') {
-            res.value.docs.forEach((d: any) => merged.set(d.id, { id: d.id, ...d.data() }));
-          }
-        });
 
         if (cancelled) return;
 
@@ -541,10 +508,8 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
 
       if (draftId) {
         try {
-          const postRef = doc(db, 'posts', draftId);
-          const postSnap = await getDoc(postRef);
-          if (postSnap.exists()) {
-            const data = postSnap.data();
+          const data = await getCachedPostByIdFresh(draftId, 60 * 1000);
+          if (data) {
             dbTitle = data.title || '';
             dbContent = data.content || '';
             dbImages = data.images || [];
@@ -554,10 +519,13 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
             dbTags = data.tags || [];
             dbPublishAt = data.publishAt || '';
             dbIsPinned = data.isPinned || false;
-            dbMinLevel = data.minLevel || 1;
+            dbMinLevel = (data as any).minLevel || 1;
             dbSeriesId = data.seriesId || '';
             dbSeriesTitle = data.seriesTitle || '';
             dbSeriesOrder = data.seriesOrder !== undefined ? data.seriesOrder : 1;
+            if (data.shortId) {
+              shortIdRef.current = String(data.shortId);
+            }
             currentPostIdRef.current = draftId;
           }
         } catch (err) {
@@ -566,8 +534,8 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
       }
 
       const cacheKey = draftId
-        ? `pending_draft_${user.firebaseUid}_${draftId}`
-        : `pending_draft_${user.firebaseUid}_new`;
+        ? `pending_draft_${user.uid}_${draftId}`
+        : `pending_draft_${user.uid}_new`;
       const cached = safeLocalStorage.getItem(cacheKey);
       if (cached) {
         try {
@@ -586,7 +554,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
             setTitle(parsed.title || '');
             setContent(parsed.content || '');
             setImages(parsed.images || dbImages);
-            setCoverImage(parsed.coverImage || dbCoverImage);
+            setCoverImage(parsed.coverImage !== undefined ? parsed.coverImage : dbCoverImage);
             setIsR18(parsed.isR18 !== undefined ? parsed.isR18 : dbIsR18);
             setSelectedTags(parsed.tags || dbTags);
             setPublishAt(parsed.publishAt || dbPublishAt);
@@ -619,15 +587,15 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
     };
 
     loadPost();
-  }, [draftId, user]);
+  }, [draftId, user?.uid]);
 
   // Synchronize current inputs directly to localStorage cache on every change
   useEffect(() => {
     if (!user) return;
     if (title.trim() || content.trim() || seriesId) {
       const cacheKey = draftId
-        ? `pending_draft_${user.firebaseUid}_${draftId}`
-        : `pending_draft_${user.firebaseUid}_new`;
+        ? `pending_draft_${user.uid}_${draftId}`
+        : `pending_draft_${user.uid}_new`;
       safeLocalStorage.setItem(
         cacheKey,
         JSON.stringify({
@@ -651,6 +619,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
 
   const lastCloudDraftHashRef = useRef<string>('');
   const quotaExceededRef = useRef<boolean>(false);
+  const shortIdRef = useRef<string>('');
 
   const buildDraftHash = useCallback(() => {
     return JSON.stringify({
@@ -671,7 +640,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
 
   const autoSaveDraft = useCallback(async (forceManual = false): Promise<boolean> => {
     if (!user) return false;
-    if (!forceManual && quotaExceededRef.current) return false;
+    if (!forceManual && (quotaExceededRef.current || isQuotaPaused())) return false;
 
     const currentHash = buildDraftHash();
     if (!forceManual && currentHash === lastCloudDraftHashRef.current) {
@@ -681,24 +650,26 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
     setSaveStatus('saving');
     try {
       const now = new Date().toISOString();
-      let existingShortId = '';
-      const postRef = doc(db, 'posts', currentPostIdRef.current);
-      try {
-        const snap = await getDoc(postRef);
-        if (snap.exists()) {
-          existingShortId = snap.data().shortId || '';
+      if (!shortIdRef.current) {
+        if (draftId) {
+          try {
+            const existing = await supabaseDb.getPostById(currentPostIdRef.current);
+            if (existing?.shortId) {
+              shortIdRef.current = String(existing.shortId);
+            }
+          } catch (_) {}
         }
-      } catch (_) {}
-
-      if (!existingShortId) {
-        existingShortId = Math.floor(100000 + Math.random() * 900000).toString();
+        if (!shortIdRef.current) {
+          shortIdRef.current = Math.floor(100000 + Math.random() * 900000).toString();
+        }
       }
+      const existingShortId = shortIdRef.current;
 
       const payload = {
         id: currentPostIdRef.current,
         title: title || '未命名草稿',
         content: content || '',
-        authorId: user.firebaseUid,
+        authorId: user.uid,
         authorName: user.username,
         authorAvatar: user.avatar || '',
         images: images,
@@ -717,31 +688,34 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
         seriesOrder: seriesId ? Number(seriesOrder) || 1 : null,
       };
 
-      await setDoc(postRef, payload, { merge: true });
+      await supabaseDb.upsertPost(payload as any);
       lastCloudDraftHashRef.current = currentHash;
       quotaExceededRef.current = false;
       setLastSaved(new Date().toLocaleTimeString());
       setSaveStatus('saved');
+      if (payload.status === 'published') {
+        upsertCachedPost(payload as any);
+      }
       return true;
     } catch (err: any) {
       console.error('Autosave draft failed:', err);
       setSaveStatus('error');
-      const errMsg = String(err?.code || err?.message || '');
-      if (errMsg.includes('resource-exhausted') || errMsg.includes('Quota')) {
+      if (isRateLimitOrTransientError(err)) {
         quotaExceededRef.current = true;
-        showToast('今日 Firestore 免费写入配额已达上限，已暂停云端自动同步（草稿已保存在本地浏览器，明日重置后可继续写入）。', 'error');
+        markQuotaPaused(true);
+        showToast('云端网络或请求频率受限，已暂停云端自动同步（草稿已保存在本地浏览器）。', 'error');
       }
       return false;
     }
-  }, [user, buildDraftHash, title, content, images, coverImage, status, isR18, selectedTags, publishAt, isPinned, minLevel, seriesId, seriesTitle, seriesOrder, showToast]);
+  }, [user, buildDraftHash, title, content, images, coverImage, status, isR18, selectedTags, publishAt, isPinned, minLevel, seriesId, seriesTitle, seriesOrder, showToast, draftId]);
 
-  // Autosave timer: every 30 seconds to the cloud Firestore DB (only when changed and quota allows)
+  // Autosave timer: every 3 minutes to cloud Supabase (localStorage already saves every keystroke)
   useEffect(() => {
     const timer = window.setInterval(() => {
-      if ((title.trim() || content.trim()) && !quotaExceededRef.current) {
+      if ((title.trim() || content.trim()) && !quotaExceededRef.current && !isQuotaPaused()) {
         void autoSaveDraft(false);
       }
-    }, 30000);
+    }, 180000);
 
     return () => window.clearInterval(timer);
   }, [title, content, autoSaveDraft]);
@@ -787,27 +761,36 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
 
       let likes = 0;
       let likers: string[] = [];
-      let existingShortId = '';
+      let existingShortId = shortIdRef.current || '';
 
-      const postRef = doc(db, 'posts', currentPostIdRef.current);
-      try {
-        const snap = await getDoc(postRef);
-        if (snap.exists()) {
-          likes = snap.data().likes || 0;
-          likers = snap.data().likers || [];
-          existingShortId = snap.data().shortId || '';
-        }
-      } catch (_) {}
+      const cachedExisting = authorPostsCache.find((p) => p.id === currentPostIdRef.current);
+      if (cachedExisting) {
+        likes = cachedExisting.likes || 0;
+        likers = cachedExisting.likers || [];
+        existingShortId = cachedExisting.shortId || existingShortId;
+      }
+
+      if (draftId && !cachedExisting) {
+        try {
+          const existing = await supabaseDb.getPostById(currentPostIdRef.current);
+          if (existing) {
+            likes = existing.likes || 0;
+            likers = existing.likers || [];
+            existingShortId = existing.shortId || existingShortId;
+          }
+        } catch (_) {}
+      }
 
       if (!existingShortId) {
         existingShortId = Math.floor(100000 + Math.random() * 900000).toString();
       }
+      shortIdRef.current = existingShortId;
 
       const payload = {
         id: currentPostIdRef.current,
         title: title.trim(),
         content,
-        authorId: user.firebaseUid,
+        authorId: user.uid,
         authorName: user.username,
         authorAvatar: user.avatar || '',
         images: images,
@@ -815,7 +798,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
         likes,
         likers,
         status: 'published' as const,
-        createdAt: now,
+        createdAt: cachedExisting?.createdAt || now,
         updatedAt: now,
         isR18: isR18,
         tags: selectedTags,
@@ -829,49 +812,52 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
       };
 
       try {
-        await setDoc(postRef, payload);
+        await supabaseDb.upsertPost(payload as any);
+        upsertCachedPost(payload as Post);
+        invalidatePostCache(currentPostIdRef.current);
+        invalidateAuthorDataCache(user.uid);
+
         const cacheKey = draftId
-          ? `pending_draft_${user.firebaseUid}_${draftId}`
-          : `pending_draft_${user.firebaseUid}_new`;
+          ? `pending_draft_${user.uid}_${draftId}`
+          : `pending_draft_${user.uid}_new`;
         safeLocalStorage.removeItem(cacheKey);
 
         if (seriesId) {
-          await syncSeriesMetadata(seriesId);
+          await syncSeriesMetadata(seriesId, { id: currentPostIdRef.current, isR18 });
         }
 
         if (!isScheduled) {
           try {
-            const followsRef = collection(db, 'follows');
-            const q = query(followsRef, where('followingId', '==', user.firebaseUid));
-            const querySnapshot = await getDocs(q);
-            const notifyPromises = querySnapshot.docs.map((docSnap) => {
-              const followData = docSnap.data();
-              return addDoc(collection(db, 'notifications'), {
-                recipientId: followData.followerId,
-                senderId: user.firebaseUid,
-                senderName: user.username,
-                senderAvatar: user.avatar || '',
-                type: 'new_post',
-                title: '关注作者发布了新博文',
-                body: `您关注的作者「${user.username}」发布了新文章《${title.trim()}》`,
-                postId: currentPostIdRef.current,
-                postTitle: title.trim(),
-                read: false,
-                createdAt: new Date().toISOString(),
-              });
-            });
-            await Promise.all(notifyPromises);
+            const followers = await supabaseDb.getFollowersOfAuthor(user.uid, 200);
+            if (followers.length > 0) {
+              const notifNow = new Date().toISOString();
+              await supabaseDb.createNotificationsBulk(
+                followers.map((followData) => ({
+                  recipientId: followData.followerId,
+                  senderId: user.uid,
+                  senderName: user.username,
+                  senderAvatar: user.avatar || '',
+                  type: 'new_post',
+                  title: '关注作者发布了新博文',
+                  body: `您关注的作者「${user.username}」发布了新文章《${title.trim()}》`,
+                  postId: currentPostIdRef.current,
+                  postTitle: title.trim(),
+                  read: false,
+                  createdAt: notifNow,
+                }))
+              );
+            }
           } catch (notifErr) {
             console.error('Failed to push notifications to followers:', notifErr);
           }
         }
-      } catch (fError: any) {
-        const msg = String(fError?.code || fError?.message || '');
-        if (msg.includes('resource-exhausted') || msg.includes('Quota')) {
+      } catch (dbError: any) {
+        if (isRateLimitOrTransientError(dbError)) {
           quotaExceededRef.current = true;
-          throw new Error('今日 Firestore 免费写入配额已用尽（明日自动重置）。您的内容已保存在本地浏览器草稿中，请勿清除浏览器缓存。');
+          markQuotaPaused(true);
+          throw new Error('云端网络或请求速率暂时受限。您的内容已保存在本地浏览器草稿中，请勿清除浏览器缓存，稍后重试即可。');
         }
-        handleFirestoreError(fError, OperationType.WRITE, `posts/${currentPostIdRef.current}`);
+        throw dbError;
       }
 
       setSaveStatus('saved');
@@ -1660,33 +1646,35 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
                             }
                             setCreatingSeriesLoading(true);
                             try {
-                              const newRef = doc(collection(db, 'series'));
+                              const newSeriesId = supabaseDb.generateId();
                               const now = new Date().toISOString();
-                              await setDoc(newRef, {
-                                id: newRef.id,
+                              const createdSeries: Series = {
+                                id: newSeriesId,
                                 title: newSeriesTitle.trim(),
                                 description: newSeriesDesc.trim(),
-                                authorId: user.firebaseUid,
+                                authorId: user.uid,
                                 authorName: user.username,
                                 status: newSeriesStatus,
                                 postsCount: 1,
                                 hasR18Content: isR18,
                                 createdAt: now,
                                 updatedAt: now,
+                              };
+                              const savedSeries = await supabaseDb.createSeries(createdSeries);
+
+                              setAuthorSeries((prev) => {
+                                const nextList = [savedSeries, ...prev];
+                                setCachedAuthorSeries(user.uid, nextList);
+                                return nextList;
                               });
 
-                              const q = query(collection(db, 'series'), where('authorId', '==', user.firebaseUid));
-                              const snap = await getDocs(q);
-                              const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-                              setAuthorSeries(list);
-
-                              setSeriesId(newRef.id);
+                              setSeriesId(savedSeries.id);
                               setSeriesTitle(newSeriesTitle.trim());
                               setNewSeriesTitle('');
                               setNewSeriesDesc('');
                               setNewSeriesStatus('ongoing');
                               setIsCreatingNewSeries(false);
-                              showToast(`已创建并关联系列《${newSeriesTitle.trim()}》`, 'success');
+                              showToast(`已创建并关联系列《${createdSeries.title}》`, 'success');
                             } catch (err) {
                               console.error('Failed to create series:', err);
                               showToast('创建系列失败，请检查权限后重试', 'error');
@@ -2287,7 +2275,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
                 defaultAspectRatio="16:9"
               />
 
-              {images.length > 0 && (
+              {(images.length > 0 || coverImage) && (
                 <div className="border-t border-zinc-100 pt-3.5 space-y-3">
                   <div className="flex items-center justify-between">
                     <h4 className="text-[11px] font-bold text-zinc-800 flex items-center gap-1.5">
@@ -2295,14 +2283,16 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
                       当前封面预览
                     </h4>
                     <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setCroppingTarget({ url: coverImage || images[0], mode: 'cover' })}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[10px] font-bold cursor-pointer"
-                      >
-                        <Crop className="h-3 w-3" />
-                        裁切封面
-                      </button>
+                      {(coverImage || images[0]) && (
+                        <button
+                          type="button"
+                          onClick={() => setCroppingTarget({ url: coverImage || images[0], mode: 'cover' })}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[10px] font-bold cursor-pointer"
+                        >
+                          <Crop className="h-3 w-3" />
+                          裁切封面
+                        </button>
+                      )}
                       {coverImage && (
                         <button
                           type="button"
@@ -2320,7 +2310,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
                     <img
                       src={coverImage || images[0]}
                       alt="Current Cover"
-                      className="w-full h-full object-cover"
+                      className="w-full h-full object-cover object-center"
                     />
                     <span className="absolute top-2 left-2 bg-zinc-900/75 backdrop-blur-xs text-white text-[10px] font-bold px-2 py-0.5 rounded-md">
                       封面图

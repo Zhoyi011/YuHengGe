@@ -76,6 +76,10 @@ export default defineConfig(({ mode }) => {
               urlPattern: /^https:\/\/api\.github\.com\/repos\/.*/i,
               handler: 'NetworkOnly',
             },
+            {
+              urlPattern: /^https:\/\/[a-z0-9-]+\.supabase\.co\/.*/i,
+              handler: 'NetworkOnly',
+            },
           ],
         },
         devOptions: {
@@ -111,8 +115,8 @@ export default defineConfig(({ mode }) => {
             if (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)) {
               return 'vendor-react';
             }
-            if (/[\\/]node_modules[\\/](@?firebase)[\\/]/.test(id)) {
-              return 'vendor-firebase';
+            if (/[\\/]node_modules[\\/]@supabase[\\/]/.test(id)) {
+              return 'vendor-supabase';
             }
             if (/[\\/]node_modules[\\/](motion|framer-motion|motion-dom|motion-utils)[\\/]/.test(id)) {
               return 'vendor-motion';

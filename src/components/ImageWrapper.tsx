@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { ImageIcon, Loader2, X, ZoomIn, RotateCw } from 'lucide-react';
+import { ImageIcon, Loader2, X, ZoomIn, RotateCw, Eye, EyeOff } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { normalizeImageUrl } from '../utils/imageUtils';
+import { useR18Privacy } from '../utils/r18Privacy';
 
 interface ImageWrapperProps extends React.ImgHTMLAttributes<HTMLImageElement> {
   src: string;
@@ -14,6 +15,7 @@ interface ImageWrapperProps extends React.ImgHTMLAttributes<HTMLImageElement> {
   placeholderClassName?: string;
   enableLightbox?: boolean;
   isR18?: boolean;
+  blurVariant?: 'card' | 'compact';
   /**
    * Optional custom low-quality image placeholder (LQIP) data URI or thumbnail URL.
    * If not provided, an automatic tiny blurred LQIP will be derived.
@@ -182,6 +184,7 @@ export default function ImageWrapper({
   placeholderClassName = '',
   enableLightbox = true,
   isR18 = false,
+  blurVariant = 'card',
   lqip,
   style,
   ...rest
@@ -191,18 +194,27 @@ export default function ImageWrapper({
   const [hasError, setHasError] = useState(false);
   const [useRawFallback, setUseRawFallback] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
+  const [isR18Revealed, setIsR18Revealed] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const { autoBlurR18, safeModeEpoch } = useR18Privacy();
 
   const safeSrc = normalizeImageUrl(src);
   // Apply optimizations & LQIP calculation
   const optimizedSrc = useRawFallback ? safeSrc : getOptimizedImageUrl(safeSrc, { width, height, quality, crop });
   const lqipSrc = useRawFallback ? '' : (lqip || getLQIPUrl(safeSrc));
 
+  const shouldBlurR18 = Boolean(isR18 && autoBlurR18 && !isR18Revealed && !hasError);
+  const hasExplicitSizingClass = /(?:^|\s)(?:w-|h-|min-w-|max-w-|aspect-)/.test(placeholderClassName);
+
   useEffect(() => {
     setHasError(false);
     setIsLoaded(false);
     setUseRawFallback(false);
   }, [src]);
+
+  useEffect(() => {
+    setIsR18Revealed(false);
+  }, [src, isR18, autoBlurR18, safeModeEpoch]);
 
   useEffect(() => {
     // If IntersectionObserver is not available, immediately load image
@@ -282,14 +294,27 @@ export default function ImageWrapper({
     <>
       <div
         ref={containerRef}
-        onClick={() => enableLightbox && isLoaded && !hasError && setIsExpanded(true)}
+        onClick={(e) => {
+          if (shouldBlurR18) {
+            e.stopPropagation();
+            setIsR18Revealed(true);
+            return;
+          }
+          if (enableLightbox && isLoaded && !hasError) {
+            setIsExpanded(true);
+          }
+        }}
         className={`relative overflow-hidden bg-gray-50/50 ${placeholderClassName} ${
-          enableLightbox && isLoaded && !hasError ? 'cursor-zoom-in group' : ''
+          shouldBlurR18
+            ? 'cursor-pointer group'
+            : enableLightbox && isLoaded && !hasError
+              ? 'cursor-zoom-in group'
+              : ''
         }`}
         style={{
-          width: width ? `${width}px` : undefined,
-          height: height ? `${height}px` : undefined,
-          ...style
+          width: !hasExplicitSizingClass && width ? `${width}px` : undefined,
+          height: !hasExplicitSizingClass && height ? `${height}px` : undefined,
+          ...style,
         }}
         id="optimized-image-wrapper"
       >
@@ -343,16 +368,61 @@ export default function ImageWrapper({
             onError={handleImageError}
             decoding="async"
             loading="lazy"
-            className={`transition-opacity duration-300 ${
+            className={`transition-[opacity,filter,transform] duration-300 transform-gpu ${
               isLoaded ? 'opacity-100' : 'opacity-0'
-            } ${className}`}
+            } ${shouldBlurR18 ? 'blur-xl scale-105 select-none' : ''} ${className}`}
             referrerPolicy="no-referrer"
             {...rest}
           />
         )}
 
+        {/* R18 Auto-Blur Scrim & Tap-to-Preview Trigger */}
+        {shouldBlurR18 && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setIsR18Revealed(true);
+            }}
+            aria-label="点按查看 R18 封面"
+            className="absolute inset-0 z-10 flex items-center justify-center bg-zinc-950/35 hover:bg-zinc-950/45 transition-colors cursor-pointer select-none p-2"
+          >
+            {blurVariant === 'compact' ? (
+              <span className="inline-flex items-center justify-center p-1.5 rounded-lg bg-zinc-900/80 text-white border border-white/15 shadow-sm">
+                <Eye className="h-3.5 w-3.5" />
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-xl bg-zinc-900/80 hover:bg-zinc-900/95 backdrop-blur-md text-white border border-white/15 text-[11px] font-bold shadow-sm transition-colors">
+                <Eye className="h-3.5 w-3.5 text-rose-300 shrink-0" />
+                <span>R18 保护 · 点按查看</span>
+              </span>
+            )}
+          </button>
+        )}
+
+        {/* Re-Blur Button when R18 Image is Currently Revealed */}
+        {isR18 && autoBlurR18 && isR18Revealed && !hasError && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setIsR18Revealed(false);
+            }}
+            title="恢复模糊保护"
+            aria-label="恢复 R18 模糊保护"
+            className={`absolute top-2 right-2 z-10 inline-flex items-center justify-center gap-1 bg-zinc-900/75 hover:bg-zinc-900/95 backdrop-blur-md text-white border border-white/15 shadow-sm transition-colors cursor-pointer ${
+              blurVariant === 'compact'
+                ? 'p-1.5 rounded-lg'
+                : 'px-2.5 py-1 min-h-[32px] rounded-xl text-[10px] font-bold'
+            }`}
+          >
+            <EyeOff className="h-3.5 w-3.5 shrink-0" />
+            {blurVariant !== 'compact' && <span>恢复模糊</span>}
+          </button>
+        )}
+
         {/* Dynamic Zoom Badge on Hover */}
-        {enableLightbox && isLoaded && !hasError && (
+        {enableLightbox && isLoaded && !hasError && !shouldBlurR18 && (
           <div className="absolute bottom-2 right-2 p-1.5 rounded-lg bg-black/60 backdrop-blur-xs text-white opacity-0 group-hover:opacity-100 transition-opacity duration-200 pointer-events-none shadow-sm">
             <ZoomIn className="h-3.5 w-3.5" />
           </div>

@@ -1,11 +1,21 @@
 import React, { useState, useEffect } from 'react';
-import { collection, query, where, getDocs, onSnapshot, doc, getDoc, setDoc, deleteDoc, updateDoc, addDoc } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import * as supabaseDb from '../lib/supabaseDb';
 import { AppUser, Post, Follow, Series } from '../types';
 import { ArrowLeft, User, Calendar, BookOpen, Clock, Shield, Heart, Eye, MessageSquare, Loader2, Bookmark, CheckCircle2, X, Sparkles, Trash2, Layers, AlertTriangle, ShieldAlert, Check, ChevronRight, Filter, AlertCircle } from 'lucide-react';
 import ImageWrapper from './ImageWrapper';
 import { motion, AnimatePresence } from 'motion/react';
 import { showAppToast } from '../utils/toast';
+import {
+  getCachedAuthorPosts,
+  getCachedAuthorProfile,
+  getCachedAuthorSeries,
+  getCachedFollowRelations,
+  getCachedIsFollowing,
+  getCachedUserProfilesByIds,
+  invalidateAuthorDataCache,
+  invalidateHomePostsCache,
+  updateCachedFollowStatus,
+} from '../utils/dataCache';
 
 interface AuthorProfileProps {
   authorId: string;
@@ -42,7 +52,7 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
   const [selectedChaptersToRemove, setSelectedChaptersToRemove] = useState<string[]>([]);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  const isOwnerOrAuthor = Boolean(user && (user.firebaseUid === authorId || user.role === 'owner' || user.email === 'zhoyilee@gmail.com'));
+  const isOwnerOrAuthor = Boolean(user && (user.uid === authorId || user.role === 'owner' || user.email === 'zhoyilee@gmail.com'));
 
   // Toast trigger helper
   const showToast = (msg: string) => {
@@ -52,174 +62,120 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
     }, 4000);
   };
 
-  // 1. Fetch Author Profile info
+  // 1. Fetch Author Profile, Posts, Series, and Follow Relations from TTL cache
   useEffect(() => {
-    const fetchAuthorInfo = async () => {
-      setLoading(true);
-      try {
-        const authorRef = doc(db, 'users', authorId);
-        const authorSnap = await getDoc(authorRef);
-        if (authorSnap.exists()) {
-          setAuthor({
-            firebaseUid: authorSnap.id,
-            ...authorSnap.data()
-          } as AppUser);
-        } else {
-          console.error("Author not found in database");
-        }
-      } catch (err) {
-        console.error("Failed to fetch author profile info:", err);
-      } finally {
-        setLoading(false);
-      }
-    };
-    fetchAuthorInfo();
-  }, [authorId]);
+    let cancelled = false;
+    setLoading(true);
 
-  // 2. Fetch Author's published posts
-  useEffect(() => {
-    const postsRef = collection(db, 'posts');
-    const q = query(postsRef, where('authorId', '==', authorId), where('status', '==', 'published'));
-
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const loaded = snapshot.docs.map((doc) => ({
-        id: doc.id,
-        ...doc.data(),
-      })) as Post[];
-      // Sort descending by creation date
-      loaded.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-      setPosts(loaded);
-    }, (error) => {
-      console.warn("Failed to load author posts:", error);
-    });
-
-    return () => unsubscribe();
-  }, [authorId]);
-
-  // 3. Fetch Author's series collection
-  useEffect(() => {
-    const seriesRef = collection(db, 'series');
-    const q = query(seriesRef, where('authorId', '==', authorId));
-
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const loaded = snapshot.docs.map((d) => ({
-        id: d.id,
-        ...d.data(),
-      })) as Series[];
-      loaded.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-      setSeriesList(loaded);
-    }, (error) => {
-      console.warn("Failed to load author series list:", error);
-    });
-
-    return () => unsubscribe();
-  }, [authorId]);
-
-  // 4. Listen to follow numbers and status
-  useEffect(() => {
-    const followersQuery = query(collection(db, 'follows'), where('followingId', '==', authorId));
-    const unsubFollowers = onSnapshot(followersQuery, (snapshot) => {
-      setFollowersCount(snapshot.size);
-      const list = snapshot.docs.map(d => ({ id: d.id, ...d.data() })) as Follow[];
-      setFollowersList(list);
-    }, (err) => console.error("Failed to fetch followers list:", err));
-
-    const followingQuery = query(collection(db, 'follows'), where('followerId', '==', authorId));
-    const unsubFollowing = onSnapshot(followingQuery, (snapshot) => {
-      setFollowingCount(snapshot.size);
-      const list = snapshot.docs.map(d => ({ id: d.id, ...d.data() })) as Follow[];
-      setFollowingList(list);
-    }, (err) => console.error("Failed to fetch following list:", err));
+    Promise.all([
+      getCachedAuthorProfile(authorId),
+      getCachedAuthorPosts(authorId),
+      getCachedAuthorSeries(authorId),
+      getCachedFollowRelations(authorId),
+    ])
+      .then(([profileData, postsData, seriesData, followRel]) => {
+        if (cancelled) return;
+        setAuthor(profileData);
+        setPosts(postsData);
+        setSeriesList(seriesData);
+        setFollowersCount(followRel.followers.length);
+        setFollowersList(followRel.followers);
+        setFollowingCount(followRel.following.length);
+        setFollowingList(followRel.following);
+      })
+      .catch((err) => {
+        console.error("Failed to load author profile bundle:", err);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
 
     return () => {
-      unsubFollowers();
-      unsubFollowing();
+      cancelled = true;
     };
   }, [authorId]);
 
-  // Dynamically fetch and cache target users profiles to display real-time usernames/avatars
+  // Dynamically fetch and cache target users profiles only when followers/following modal opens
   useEffect(() => {
+    if (!showFollowersModal && !showFollowingModal) return;
+
     const idsToFetch = new Set<string>();
     followersList.forEach(f => { if (f.followerId) idsToFetch.add(f.followerId); });
     followingList.forEach(f => { if (f.followingId) idsToFetch.add(f.followingId); });
 
-    if (idsToFetch.size === 0) return;
-
-    // Filter out IDs we already fetched
     const newIds = Array.from(idsToFetch).filter(id => !profilesMap[id]);
     if (newIds.length === 0) return;
 
-    const fetchProfiles = async () => {
-      try {
-        const usersRef = collection(db, 'users');
-        const q = query(usersRef, where('firebaseUid', 'in', newIds));
-        const querySnapshot = await getDocs(q);
-        const newProfiles: Record<string, { username: string; avatar: string }> = {};
-        querySnapshot.forEach((docSnap) => {
-          const data = docSnap.data();
-          newProfiles[docSnap.id] = {
-            username: data.username || '',
-            avatar: data.avatar || '',
-          };
-        });
-        setProfilesMap(prev => ({
-          ...prev,
-          ...newProfiles
-        }));
-      } catch (err) {
+    let cancelled = false;
+    getCachedUserProfilesByIds(newIds)
+      .then((newProfiles) => {
+        if (!cancelled && Object.keys(newProfiles).length > 0) {
+          setProfilesMap(prev => ({ ...prev, ...newProfiles }));
+        }
+      })
+      .catch((err) => {
         console.error("Failed to batch fetch user profiles for follows list:", err);
-      }
+      });
+
+    return () => {
+      cancelled = true;
     };
+  }, [showFollowersModal, showFollowingModal, followersList, followingList]);
 
-    fetchProfiles();
-  }, [followersList, followingList]);
-
-  // 4. Check if currently logged-in user is following this author
+  // 2. Check if currently logged-in user is following this author (reuses cached following_ids if present)
   useEffect(() => {
-    if (!user || user.firebaseUid === authorId) {
+    const uid = user?.uid;
+    if (!uid || uid === authorId) {
       setIsFollowing(false);
       return;
     }
 
-    const followDocId = `${user.firebaseUid}_${authorId}`;
-    const followRef = doc(db, 'follows', followDocId);
+    let cancelled = false;
+    getCachedIsFollowing(uid, authorId)
+      .then((following) => {
+        if (!cancelled) setIsFollowing(following);
+      })
+      .catch((err) => {
+        console.error("Failed to check follow connection status:", err);
+      });
 
-    const unsub = onSnapshot(followRef, (snapshot) => {
-      setIsFollowing(snapshot.exists());
-    }, (err) => {
-      console.error("Failed to check follow connection status:", err);
-    });
-
-    return () => unsub();
-  }, [user, authorId]);
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid, authorId]);
 
   const handleFollowToggle = async () => {
     if (!user || !author) return;
     setFollowingLoading(true);
 
-    const followDocId = `${user.firebaseUid}_${author.firebaseUid}`;
-    const followRef = doc(db, 'follows', followDocId);
-
     try {
       if (isFollowing) {
-        await deleteDoc(followRef);
+        await supabaseDb.unfollowUser(user.uid, author.uid);
+        setIsFollowing(false);
+        setFollowersCount((c) => Math.max(0, c - 1));
+        setFollowersList((prev) => prev.filter((f) => f.followerId !== user.uid));
+        updateCachedFollowStatus(user.uid, author.uid, false);
       } else {
-        const followPayload: Follow = {
-          followerId: user.firebaseUid,
+        const followPayload: Omit<Follow, 'id'> = {
+          followerId: user.uid,
           followerName: user.username,
           followerAvatar: user.avatar || '',
-          followingId: author.firebaseUid,
+          followingId: author.uid,
           followingName: author.username,
           followingAvatar: author.avatar || '',
           createdAt: new Date().toISOString(),
         };
-        await setDoc(followRef, followPayload);
+        const fullFollow = await supabaseDb.followUser(followPayload);
+        setIsFollowing(true);
+        setFollowersCount((c) => c + 1);
+        setFollowersList((prev) => [fullFollow, ...prev.filter((f) => f.followerId !== user.uid)]);
+        updateCachedFollowStatus(user.uid, author.uid, true, fullFollow);
 
         // Send a push notification securely
         try {
-          await addDoc(collection(db, 'notifications'), {
-            recipientId: author.firebaseUid,
-            senderId: user.firebaseUid,
+          await supabaseDb.createNotification({
+            recipientId: author.uid,
+            senderId: user.uid,
             senderName: user.username,
             senderAvatar: user.avatar || '',
             type: 'follow',
@@ -476,7 +432,7 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
               </div>
 
               <div className="flex gap-2">
-                {user && user.firebaseUid !== author.firebaseUid && (
+                {user && user.uid !== author.uid && (
                   <>
                     <button
                       onClick={handleFollowToggle}
@@ -498,7 +454,7 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
 
                     {onStartChat && (
                       <button
-                        onClick={() => onStartChat(author.firebaseUid)}
+                        onClick={() => onStartChat(author.uid)}
                         className="p-2 bg-indigo-50 border border-indigo-100 hover:bg-indigo-100 text-indigo-600 rounded-xl transition-all cursor-pointer"
                         title="发送私信"
                       >
@@ -553,15 +509,35 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
         </div>
 
         {/* TAB 1: ALL POSTS FEED */}
-        {activeTab === 'posts' && (
-          posts.length === 0 ? (
-            <div className="text-center py-16 bg-white rounded-3xl border border-gray-100 shadow-sm">
-              <BookOpen className="h-8 w-8 text-gray-300 mx-auto mb-2" />
-              <p className="text-gray-400 text-xs">该作者暂未公开发表任何博文作品。</p>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              {posts.map((post) => {
+        {activeTab === 'posts' && (() => {
+          const isR18FilterActive = user?.filterR18 !== false;
+          const isOwnProfile = Boolean(user && user.uid === authorId);
+          const visiblePosts = isR18FilterActive && !isOwnProfile ? posts.filter((p) => !p.isR18) : posts;
+          const hiddenR18Count = isR18FilterActive && !isOwnProfile ? posts.filter((p) => p.isR18).length : 0;
+
+          if (visiblePosts.length === 0) {
+            return (
+              <div className="text-center py-16 bg-white rounded-3xl border border-gray-100 shadow-sm space-y-2 px-4">
+                <BookOpen className="h-8 w-8 text-gray-300 mx-auto mb-2" />
+                <p className="text-gray-400 text-xs">
+                  {hiddenR18Count > 0
+                    ? `当前已开启 R18 安全过滤，已为您隐藏 ${hiddenR18Count} 篇限制级作品。`
+                    : '该作者暂未公开发表任何博文作品。'}
+                </p>
+              </div>
+            );
+          }
+
+          return (
+            <div className="space-y-4">
+              {hiddenR18Count > 0 && (
+                <div className="rounded-2xl bg-gray-50 border border-gray-100 px-4 py-2.5 text-xs text-gray-500 flex items-center gap-2">
+                  <ShieldAlert className="h-4 w-4 text-rose-500 shrink-0" />
+                  <span>当前已开启 R18 安全过滤，已自动隐藏该作者的 {hiddenR18Count} 篇 R18 作品。</span>
+                </div>
+              )}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              {visiblePosts.map((post) => {
                 const textContent = post.content || '';
                 const cleanSummary = textContent
                   .replace(/[#*`_~]/g, '') // Remove Markdown syntax characters
@@ -580,16 +556,17 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                           alt={post.title}
                           width={400}
                           isR18={post.isR18}
-                          className="w-full h-full object-cover transition-transform group-hover:scale-102"
+                          enableLightbox={false}
+                          className="w-full h-full object-cover object-center transition-transform group-hover:scale-102"
                           placeholderClassName="w-full h-full"
                         />
                         {post.isR18 && (
-                          <span className="absolute top-2 left-2 bg-rose-600 text-white text-[9px] font-extrabold px-1.5 py-0.5 rounded shadow-2xs">
+                          <span className="absolute top-2 left-2 z-20 pointer-events-none bg-rose-600 text-white text-[9px] font-extrabold px-1.5 py-0.5 rounded shadow-2xs">
                             R18
                           </span>
                         )}
                         {post.seriesTitle && (
-                          <span className="absolute bottom-2 left-2 bg-black/70 backdrop-blur-xs text-white text-[9px] font-bold px-2 py-0.5 rounded-md flex items-center gap-1">
+                          <span className="absolute bottom-2 left-2 z-20 pointer-events-none bg-black/70 backdrop-blur-xs text-white text-[9px] font-bold px-2 py-0.5 rounded-md flex items-center gap-1">
                             <Layers className="h-2.5 w-2.5 text-indigo-400" />
                             《{post.seriesTitle}》第 {post.seriesOrder || 1} 篇
                           </span>
@@ -622,9 +599,10 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                   </div>
                 );
               })}
+              </div>
             </div>
-          )
-        )}
+          );
+        })()}
 
         {/* TAB 2: SERIES COLLECTIONS */}
         {activeTab === 'series' && (
@@ -652,7 +630,7 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                   .sort((a, b) => (Number(a.seriesOrder) || 1) - (Number(b.seriesOrder) || 1));
                 
                 const hasR18 = Boolean(series.hasR18Content || chapters.some((p) => p.isR18));
-                const isFilteredR18 = user?.filterR18 && hasR18;
+                const isFilteredR18 = user?.filterR18 !== false && hasR18;
 
                 const statusBadge = series.status === 'completed' ? (
                   <span className="bg-emerald-50 text-emerald-700 font-bold text-[10px] px-2 py-0.5 rounded-md border border-emerald-200/60">
@@ -715,7 +693,7 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                           <span className="text-[10px] text-gray-400 font-bold uppercase tracking-wider block">章节预览</span>
                           <div className="space-y-1">
                             {chapters.slice(0, 3).map((ch) => {
-                              const isChapterSensitive = ch.isR18 && user?.filterR18;
+                              const isChapterSensitive = Boolean(ch.isR18 && user?.filterR18 !== false);
                               return (
                                 <div
                                   key={ch.id}
@@ -848,7 +826,7 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                 }
 
                 return chapters.map((ch) => {
-                  const isSensitive = ch.isR18 && user?.filterR18;
+                  const isSensitive = Boolean(ch.isR18 && user?.filterR18 !== false);
 
                   return (
                     <div
@@ -1079,26 +1057,38 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                     setIsDeletingSeries(true);
                     try {
                       const seriesId = deleteSeriesTarget.id;
-                      const postsQuery = query(collection(db, 'posts'), where('seriesId', '==', seriesId));
-                      const snap = await getDocs(postsQuery);
+                      const authorPosts = await supabaseDb.getPostsByAuthor(deleteSeriesTarget.authorId || authorId, false, 500);
+                      const seriesPosts = authorPosts.filter((p) => p.seriesId === seriesId);
 
                       if (deleteOption === 'unbind') {
-                        const updatePromises = snap.docs.map((docSnap) =>
-                          updateDoc(doc(db, 'posts', docSnap.id), {
-                            seriesId: null,
-                            seriesTitle: null,
-                            seriesOrder: null,
-                          })
+                        await Promise.all(
+                          seriesPosts.map((p) =>
+                            supabaseDb.updatePost(p.id, {
+                              seriesId: null as any,
+                              seriesTitle: null as any,
+                              seriesOrder: null as any,
+                            })
+                          )
                         );
-                        await Promise.all(updatePromises);
-                        await deleteDoc(doc(db, 'series', seriesId));
+                        await supabaseDb.deleteSeries(seriesId);
+                        setSeriesList((prev) => prev.filter((s) => s.id !== seriesId));
+                        setPosts((prev) =>
+                          prev.map((p) =>
+                            p.seriesId === seriesId
+                              ? { ...p, seriesId: undefined, seriesTitle: undefined, seriesOrder: undefined }
+                              : p
+                          )
+                        );
+                        invalidateAuthorDataCache(authorId);
+                        invalidateHomePostsCache();
                         showToast("✅ 合集已解散，旗下所有博文已安全转为独立单篇保存！");
                       } else if (deleteOption === 'destroy') {
-                        const deletePromises = snap.docs.map((docSnap) =>
-                          deleteDoc(doc(db, 'posts', docSnap.id))
-                        );
-                        await Promise.all(deletePromises);
-                        await deleteDoc(doc(db, 'series', seriesId));
+                        await Promise.all(seriesPosts.map((p) => supabaseDb.deletePost(p.id)));
+                        await supabaseDb.deleteSeries(seriesId);
+                        setSeriesList((prev) => prev.filter((s) => s.id !== seriesId));
+                        setPosts((prev) => prev.filter((p) => p.seriesId !== seriesId));
+                        invalidateAuthorDataCache(authorId);
+                        invalidateHomePostsCache();
                         showToast("🗑️ 已彻底销毁该合集及旗下全部关联博文！");
                       } else if (deleteOption === 'manage') {
                         if (selectedChaptersToRemove.length === 0) {
@@ -1106,24 +1096,44 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                           setIsDeletingSeries(false);
                           return;
                         }
-                        const updatePromises = selectedChaptersToRemove.map((postId) =>
-                          updateDoc(doc(db, 'posts', postId), {
-                            seriesId: null,
-                            seriesTitle: null,
-                            seriesOrder: null,
-                          })
+                        await Promise.all(
+                          selectedChaptersToRemove.map((postId) =>
+                            supabaseDb.updatePost(postId, {
+                              seriesId: null as any,
+                              seriesTitle: null as any,
+                              seriesOrder: null as any,
+                            })
+                          )
                         );
-                        await Promise.all(updatePromises);
 
-                        const remainingPosts = snap.docs
-                          .filter((d) => !selectedChaptersToRemove.includes(d.id))
-                          .map((d) => d.data());
+                        const remainingPosts = seriesPosts.filter((p) => !selectedChaptersToRemove.includes(p.id));
+                        const nextCount = remainingPosts.length;
+                        const nextHasR18 = remainingPosts.some((p) => p.isR18 === true);
 
-                        await updateDoc(doc(db, 'series', seriesId), {
-                          postsCount: remainingPosts.length,
-                          hasR18Content: remainingPosts.some((p) => p.isR18 === true),
+                        await supabaseDb.updateSeries(seriesId, {
+                          postsCount: nextCount,
+                          hasR18Content: nextHasR18,
                           updatedAt: new Date().toISOString(),
                         });
+
+                        const removedSet = new Set(selectedChaptersToRemove);
+                        setPosts((prev) =>
+                          prev.map((p) =>
+                            removedSet.has(p.id)
+                              ? { ...p, seriesId: undefined, seriesTitle: undefined, seriesOrder: undefined }
+                              : p
+                          )
+                        );
+                        setSeriesList((prev) =>
+                          prev.map((s) =>
+                            s.id === seriesId
+                              ? { ...s, postsCount: nextCount, hasR18Content: nextHasR18 }
+                              : s
+                          )
+                        );
+                        setSelectedChaptersToRemove([]);
+                        invalidateAuthorDataCache(authorId);
+                        invalidateHomePostsCache();
                         showToast(`✅ 已成功将 ${selectedChaptersToRemove.length} 篇博文移出合集！`);
                       }
 

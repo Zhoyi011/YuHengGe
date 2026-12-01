@@ -23,58 +23,28 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 
 // server.ts
 var import_express = __toESM(require("express"), 1);
+var import_node_http = __toESM(require("node:http"), 1);
 var import_path = __toESM(require("path"), 1);
 var import_dotenv = __toESM(require("dotenv"), 1);
-var import_vite = require("vite");
 var import_genai2 = require("@google/genai");
 
 // api/_cors.ts
-var EXACT_ALLOWED_ORIGINS = /* @__PURE__ */ new Set([
-  "https://yuhengge.vercel.app",
-  "https://localhost",
-  "http://localhost",
-  "capacitor://localhost",
-  "ionic://localhost"
-]);
-var LOCALHOST_PORT_REGEX = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/i;
-var VERCEL_PREVIEW_REGEX = /^https:\/\/yuhengge(?:-[a-z0-9-]+)?\.vercel\.app$/i;
-var RUN_APP_REGEX = /^https:\/\/[a-z0-9-]+\.run\.app$/i;
-function isAllowedCorsOrigin(origin) {
-  const normalized = origin.trim().replace(/\/+$/, "");
-  if (!normalized) return false;
-  if (EXACT_ALLOWED_ORIGINS.has(normalized)) return true;
-  if (LOCALHOST_PORT_REGEX.test(normalized)) return true;
-  if (VERCEL_PREVIEW_REGEX.test(normalized)) return true;
-  if (RUN_APP_REGEX.test(normalized)) return true;
-  return false;
-}
-function getOriginHeader(req) {
-  const raw = req.headers?.origin ?? req.headers?.Origin;
-  if (Array.isArray(raw)) return raw[0] || "";
-  return typeof raw === "string" ? raw : "";
+function setApiCorsHeaders(_req, res) {
+  res.setHeader?.("Access-Control-Allow-Origin", "*");
+  res.setHeader?.("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader?.(
+    "Access-Control-Allow-Headers",
+    "Content-Type, Authorization, X-Requested-With"
+  );
+  res.setHeader?.("Access-Control-Max-Age", "86400");
 }
 function applyApiCors(req, res) {
-  const origin = getOriginHeader(req);
-  res.setHeader?.("Vary", "Origin");
-  if (origin) {
-    if (!isAllowedCorsOrigin(origin)) {
-      if (req.method === "OPTIONS") {
-        res.status(403).json({ error: "\u4E0D\u5141\u8BB8\u7684\u8DE8\u57DF\u6765\u6E90\u8BF7\u6C42\u3002" });
-        return true;
-      }
-      res.status(403).json({ error: "\u4E0D\u5141\u8BB8\u7684\u8DE8\u57DF\u6765\u6E90\u8BF7\u6C42\u3002" });
-      return true;
-    }
-    res.setHeader?.("Access-Control-Allow-Origin", origin);
-    res.setHeader?.("Access-Control-Allow-Methods", "POST, OPTIONS");
-    res.setHeader?.("Access-Control-Allow-Headers", "Content-Type, Authorization");
-    res.setHeader?.("Access-Control-Max-Age", "86400");
-  }
-  if (req.method === "OPTIONS") {
+  setApiCorsHeaders(req, res);
+  if (req.method?.toUpperCase() === "OPTIONS") {
     if (typeof res.end === "function") {
-      res.status(204).end();
+      res.status(200).end();
     } else {
-      res.status(204).json({});
+      res.status(200).json({ ok: true });
     }
     return true;
   }
@@ -160,7 +130,7 @@ function sanitizeChangelogBatches(rawBatches) {
 }
 async function summarizeChangelogWithFallback(apiKey, batches, modelOverride = process.env.GEMINI_CHANGELOG_MODELS) {
   const models = resolveChangelogModelChain(modelOverride);
-  const ai2 = new import_genai.GoogleGenAI({
+  const ai = new import_genai.GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
@@ -201,7 +171,7 @@ ${JSON.stringify(formattedInput, null, 2)}`;
       const requestTimeoutMs = Math.min(SINGLE_MODEL_TIMEOUT_MS, remainingChainMs);
       try {
         const response = await withTimeout(
-          ai2.models.generateContent({
+          ai.models.generateContent({
             model: modelName,
             contents: prompt,
             config: {
@@ -303,15 +273,21 @@ app.use("/api", (req, res, next) => {
   if (applyApiCors(req, res)) return;
   next();
 });
-var PORT = 3e3;
-var ai = new import_genai2.GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      "User-Agent": "aistudio-build"
-    }
+var PORT = Number(process.env.PORT) || 3e3;
+var cachedAi = null;
+function getGeminiClient() {
+  if (!cachedAi) {
+    cachedAi = new import_genai2.GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build"
+        }
+      }
+    });
   }
-});
+  return cachedAi;
+}
 app.post("/api/customer-service/chat", async (req, res) => {
   try {
     if (!process.env.GEMINI_API_KEY) {
@@ -354,7 +330,7 @@ b) \u7528\u975E\u5E38\u8BDA\u6073\u3001\u6E29\u6696\u4E14\u5C0A\u91CD\u7684\u8BE
         parts: [{ text: m.content }]
       };
     });
-    const response = await ai.models.generateContent({
+    const response = await getGeminiClient().models.generateContent({
       model: "gemini-3.5-flash",
       contents,
       config: {
@@ -393,7 +369,7 @@ app.post("/api/tts/generate", async (req, res) => {
 
 \u8BF7\u5904\u7406\u4EE5\u4E0B\u6587\u672C\uFF1A
 ${text}`;
-      const cleanResponse = await ai.models.generateContent({
+      const cleanResponse = await getGeminiClient().models.generateContent({
         model: "gemini-3.5-flash",
         contents: preprocessPrompt,
         config: {
@@ -418,7 +394,7 @@ ${text}`;
       styleDirection = "Say in a calm, clear, and steady storytelling voice: ";
     }
     const ttsPrompt = `${styleDirection}${cleanedText}`;
-    const ttsResponse = await ai.models.generateContent({
+    const ttsResponse = await getGeminiClient().models.generateContent({
       model: "gemini-3.1-flash-tts-preview",
       contents: [{ parts: [{ text: ttsPrompt }] }],
       config: {
@@ -490,7 +466,7 @@ ${safeFullContent || cleanSelected}
 1. \u8FD4\u56DE\u7684 replacement \u5FC5\u987B\u80FD\u591F**\u76F4\u63A5\u66FF\u6362**\u300C>>>\u3010\u9700\u8981\u6DA6\u8272\u7684\u9009\u4E2D\u539F\u6587\u3011<<<\u300D\uFF0C\u4E0E\u524D\u6587\u7D27\u90BB\u548C\u540E\u6587\u7D27\u90BB\u5929\u7136\u8854\u63A5\uFF0C\u5207\u5FCC\u91CD\u590D\u524D\u6587\u6216\u540E\u6587\u5DF2\u7ECF\u51FA\u73B0\u7684\u5B57\u8BCD\uFF0C\u4E5F\u4E0D\u8981\u9644\u5E26\u5F15\u53F7\u3001\u62EC\u53F7\u6216\u89E3\u91CA\u3002
 2. \u4E09\u6761\u5EFA\u8BAE\u5E94\u4F53\u73B0\u4E0D\u540C\u4F46\u90FD\u8D34\u5408\u5168\u6587\u6587\u98CE\u7684\u601D\u8DEF\uFF08\u4F8B\u5982\uFF1A\u4E00\u6761\u8D34\u8FD1\u539F\u610F\u5FAE\u8C03\u5F97\u66F4\u59A5\u5E16\u81EA\u7136\uFF0C\u4E00\u6761\u5F3A\u5316\u52A8\u4F5C/\u795E\u6001/\u6C1B\u56F4\u7EC6\u8282\u6216\u6587\u5B57\u51DD\u7EC3\u5EA6\uFF0C\u4E00\u6761\u5BCC\u6709\u6587\u5B66\u610F\u8C61\u4E0E\u60C5\u7EEA\u4F59\u97F5\uFF09\uFF0C\u907F\u514D\u5343\u7BC7\u4E00\u5F8B\u3002
 3. \u5982\u679C\u9009\u4E2D\u6587\u672C\u4EC5\u662F\u5355\u4E2A\u8BCD\u3001\u77ED\u8BED\u6216\u534A\u53E5\uFF0Creplacement \u4E5F\u8BF7\u4FDD\u6301\u76F8\u5E94\u4F53\u91CF\u6216\u53E5\u5F0F\u534F\u8C03\uFF0C\u5207\u52FF\u65E0\u6545\u6269\u5199\u6210\u6574\u6BB5\u3002`;
-    const response = await ai.models.generateContent({
+    const response = await getGeminiClient().models.generateContent({
       model: "gemini-4-hydrogen",
       contents: prompt,
       config: {
@@ -576,7 +552,7 @@ ${safeContent || "\uFF08\u6B63\u6587\u5C1A\u672A\u5C55\u5F00\uFF0C\u8BF7\u7ED3\u
 1. \u82E5\u6587\u7AE0\u5C5E\u4E8E\u67D0\u4E2A\u7CFB\u5217\u4E14\u5B58\u5728\u8FC7\u5F80\u6807\u9898\uFF0C\u81F3\u5C11\u4FDD\u7559 1-2 \u4E2A\u5728\u5B57\u6570\u8282\u594F\u3001\u610F\u8C61\u6216\u53E5\u5F0F\u4E0A\u4E0E\u7CFB\u5217\u524D\u4F5C\u9AD8\u5EA6\u547C\u5E94\u7684\u6807\u9898\u65B9\u6848\uFF1B\u5176\u4F59\u53EF\u8986\u76D6\u300C\u51DD\u7EC3\u76F4\u767D\u300D\u3001\u300C\u8BD7\u610F\u542B\u84C4\u300D\u3001\u300C\u5267\u60C5\u5F20\u529B\u300D\u7B49\u4E0D\u540C\u53D6\u5411\u3002
 2. \u6BCF\u4E2A\u6807\u9898\u5EFA\u8BAE\u5E72\u51C0\u5229\u843D\uFF0C\u4E0D\u8981\u5916\u52A0\u4E66\u540D\u53F7\u300A\u300B\u6216\u5E8F\u53F7\u524D\u7F00\uFF08\u9664\u975E\u7CFB\u5217\u8FC7\u5F80\u6807\u9898\u672C\u8EAB\u4E60\u60EF\u5E26\u7AE0\u8282\u5F0F\u683C\u5F0F\u4E14\u5341\u5206\u81EA\u7136\uFF09\u3002
 3. \u6BCF\u6761\u7ED9\u51FA\u7B80\u77ED\u7684 styleTag\uFF08\u5982\uFF1A\u5EF6\u7EED\u7CFB\u5217\u97F5\u5473 / \u8BD7\u610F\u7559\u767D / \u60C5\u7EEA\u5F20\u529B / \u51DD\u7EC3\u5207\u9898\uFF09\u53CA 1 \u53E5\u7CBE\u51C6\u7684\u547D\u540D\u7406\u7531 reason\u3002`;
-    const response = await ai.models.generateContent({
+    const response = await getGeminiClient().models.generateContent({
       model: "gemini-4-hydrogen",
       contents: prompt,
       config: {
@@ -639,13 +615,50 @@ app.post("/api/changelog/summarize", async (req, res) => {
 app.use("/api", (_req, res) => {
   res.status(404).json({ error: "API \u63A5\u53E3\u4E0D\u5B58\u5728\u6216\u540E\u7AEF\u5C1A\u672A\u66F4\u65B0\u3002" });
 });
-async function setupVite() {
-  if (process.env.NODE_ENV !== "production") {
-    console.log("Starting server in DEVELOPMENT mode with Vite Middleware...");
-    const vite = await (0, import_vite.createServer)({
-      server: { middlewareMode: true },
+app.use("/api", (err, req, res, _next) => {
+  setApiCorsHeaders(req, res);
+  console.error("Express API Error:", err);
+  res.status(err?.status || 500).json({
+    error: err?.message || "\u670D\u52A1\u7AEF\u63A5\u53E3\u5904\u7406\u5F02\u5E38\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002"
+  });
+});
+async function setupVite(httpServer2) {
+  const isProd = process.env.NODE_ENV === "production" || Boolean(process.env.K_SERVICE);
+  if (!isProd) {
+    const hmrDisabled = process.env.DISABLE_HMR === "true";
+    console.log(
+      `Starting server in DEVELOPMENT mode with Vite Middleware (HMR ${hmrDisabled ? "disabled" : "enabled"})...`
+    );
+    const { createServer: createViteServer } = await import("vite");
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: hmrDisabled ? false : { server: httpServer2 }
+      },
       appType: "spa"
     });
+    if (hmrDisabled) {
+      app.get("/@vite/client", async (_req, res, next) => {
+        try {
+          const transformed = await vite.transformRequest("/@vite/client");
+          if (transformed?.code) {
+            const startMarker = "const transport = normalizeModuleRunnerTransport(";
+            const endMarker = "let willUnload = false;";
+            const startIdx = transformed.code.indexOf(startMarker);
+            const endIdx = transformed.code.indexOf(endMarker);
+            let patched = transformed.code;
+            if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+              const noopTransport = "const transport = normalizeModuleRunnerTransport({\n  async connect() {},\n  async disconnect() {},\n  send() {},\n});\n";
+              patched = transformed.code.slice(0, startIdx) + noopTransport + transformed.code.slice(endIdx);
+            }
+            res.status(200).type("application/javascript; charset=utf-8").send(patched);
+            return;
+          }
+        } catch {
+        }
+        next();
+      });
+    }
     app.use(vite.middlewares);
   } else {
     console.log("Starting server in PRODUCTION mode serving built assets...");
@@ -665,9 +678,13 @@ async function setupVite() {
     });
   }
 }
-setupVite().then(() => {
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`[Full-Stack Server] Server running at http://localhost:${PORT}`);
+var httpServer = import_node_http.default.createServer(app);
+setupVite(httpServer).then(() => {
+  httpServer.listen(PORT, "0.0.0.0", () => {
+    console.log(`[Full-Stack Server] Server running at http://0.0.0.0:${PORT}`);
   });
+}).catch((err) => {
+  console.error("[Full-Stack Server] Fatal startup error:", err);
+  process.exit(1);
 });
 //# sourceMappingURL=server.cjs.map

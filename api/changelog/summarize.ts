@@ -1,4 +1,4 @@
-import { applyApiCors, parseRequestBody, type ApiRequest, type ApiResponse } from "../_cors";
+import { applyApiCors, parseRequestBody, setApiCorsHeaders, type ApiRequest, type ApiResponse } from "../_cors";
 import { sanitizeChangelogBatches, summarizeChangelogWithFallback } from "../_changelogAi";
 
 export default async function handler(req: ApiRequest, res: ApiResponse) {
@@ -27,6 +27,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     const result = await summarizeChangelogWithFallback(apiKey, batches);
     return res.status(200).json(result);
   } catch (error: any) {
+    setApiCorsHeaders(req, res);
     console.error("Vercel Changelog Summarize Error:", error);
     return res.status(502).json({
       error: error?.message || "AI 转换更新日志暂时不可用，已自动切换为原始更新记录。",

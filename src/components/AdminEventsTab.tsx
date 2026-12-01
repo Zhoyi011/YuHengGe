@@ -1,10 +1,10 @@
 import React, { useState, useEffect } from 'react';
-import { collection, query, onSnapshot, addDoc, doc, updateDoc, deleteDoc } from 'firebase/firestore';
-import { db } from '../firebase';
+import * as supabaseDb from '../lib/supabaseDb';
 import { CampaignEvent } from '../types';
-import { Plus, Trash2, Calendar, Award, Compass, Check, X, Megaphone, Trophy, Sparkles, Loader2 } from 'lucide-react';
+import { Plus, Trash2, Calendar, Award, X, Trophy, Sparkles, Loader2 } from 'lucide-react';
 import ConfirmModal from './ConfirmModal';
 import { showAppToast } from '../utils/toast';
+import { invalidateCampaignEventsCache } from '../utils/dataCache';
 
 export default function AdminEventsTab() {
   const [events, setEvents] = useState<CampaignEvent[]>([]);
@@ -23,26 +23,28 @@ export default function AdminEventsTab() {
   const [pendingDeleteEventId, setPendingDeleteEventId] = useState<string | null>(null);
   const [deletingEvent, setDeletingEvent] = useState(false);
 
-  // Fetch events
+  // Fetch events (bounded one-time fetch)
   useEffect(() => {
-    const eventsRef = collection(db, 'campaign_events');
-    const q = query(eventsRef);
+    let cancelled = false;
+    setLoading(true);
 
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const loaded = snapshot.docs.map(docSnap => ({
-        id: docSnap.id,
-        ...docSnap.data()
-      })) as CampaignEvent[];
-      // Sort newest first
-      loaded.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-      setEvents(loaded);
-      setLoading(false);
-    }, (err) => {
-      console.error("Failed to load campaign events:", err);
-      setLoading(false);
-    });
+    supabaseDb
+      .getAllCampaignEvents(50)
+      .then((loaded) => {
+        if (cancelled) return;
+        loaded.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+        setEvents(loaded);
+      })
+      .catch((err) => {
+        console.error("Failed to load campaign events:", err);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
 
-    return () => unsubscribe();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Handle Submit
@@ -55,7 +57,7 @@ export default function AdminEventsTab() {
 
     setSubmitting(true);
     try {
-      const payload: Omit<CampaignEvent, 'id'> = {
+      const created = await supabaseDb.createCampaignEvent({
         title: title.trim(),
         description: description.trim(),
         type,
@@ -67,9 +69,10 @@ export default function AdminEventsTab() {
         participants: [],
         rewards: rewards.trim(),
         createdAt: new Date().toISOString()
-      };
+      });
 
-      await addDoc(collection(db, 'campaign_events'), payload);
+      setEvents((prev) => [created, ...prev]);
+      invalidateCampaignEventsCache();
       showAppToast("站内活动发布成功！🎉 已向全站读者/作者广播！", "success");
       
       // Reset form
@@ -91,8 +94,11 @@ export default function AdminEventsTab() {
   // Toggle active status
   const handleToggleActive = async (eventId: string, currentStatus: boolean) => {
     try {
-      const docRef = doc(db, 'campaign_events', eventId);
-      await updateDoc(docRef, { isActive: !currentStatus });
+      await supabaseDb.updateCampaignEvent(eventId, { isActive: !currentStatus });
+      setEvents((prev) =>
+        prev.map((evt) => (evt.id === eventId ? { ...evt, isActive: !currentStatus } : evt))
+      );
+      invalidateCampaignEventsCache();
     } catch (err) {
       console.error("Failed to toggle event status:", err);
     }
@@ -107,7 +113,9 @@ export default function AdminEventsTab() {
     if (!pendingDeleteEventId) return;
     setDeletingEvent(true);
     try {
-      await deleteDoc(doc(db, 'campaign_events', pendingDeleteEventId));
+      await supabaseDb.deleteCampaignEvent(pendingDeleteEventId);
+      setEvents((prev) => prev.filter((evt) => evt.id !== pendingDeleteEventId));
+      invalidateCampaignEventsCache();
       setPendingDeleteEventId(null);
     } catch (err) {
       console.error("Failed to delete event:", err);

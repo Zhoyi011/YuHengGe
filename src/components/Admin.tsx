@@ -1,13 +1,19 @@
 import React, { useState, useEffect } from 'react';
-import { collection, updateDoc, doc, deleteDoc, onSnapshot, addDoc } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import * as supabaseDb from '../lib/supabaseDb';
 import { AppUser, Post, AuthorApplication, Report, Announcement } from '../types';
-import { Users, BookOpen, ShieldAlert, KeyRound, Trash2, Calendar, Shield, ArrowLeft, Loader2, Edit3, Check, X, FileText, AlertTriangle, MessageSquare, Megaphone, Star, Volume2, VolumeX, Search } from 'lucide-react';
+import { Users, BookOpen, ShieldAlert, KeyRound, Trash2, Calendar, Shield, ArrowLeft, Loader2, Edit3, Check, X, FileText, AlertTriangle, MessageSquare, Megaphone, Star, Volume2, VolumeX, Search, RefreshCw } from 'lucide-react';
 import ImageWrapper from './ImageWrapper';
 import AdminEventsTab from './AdminEventsTab';
 import { Sparkles } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { showAppToast } from '../utils/toast';
+import {
+  getCachedPostById,
+  invalidateAnnouncementsCache,
+  invalidatePostCache,
+  removeCachedPost,
+  upsertCachedPost,
+} from '../utils/dataCache';
 
 interface AdminProps {
   user: AppUser | null;
@@ -34,7 +40,7 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
     return (
       (target.username || '').toLowerCase().includes(query) ||
       (target.email || '').toLowerCase().includes(query) ||
-      (target.firebaseUid || '').toLowerCase().includes(query)
+      (target.uid || '').toLowerCase().includes(query)
     );
   });
 
@@ -51,11 +57,12 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
     );
   });
 
-  const [loadingUsers, setLoadingUsers] = useState(true);
-  const [loadingPosts, setLoadingPosts] = useState(true);
-  const [loadingApps, setLoadingApps] = useState(true);
-  const [loadingReports, setLoadingReports] = useState(true);
+  const [loadingUsers, setLoadingUsers] = useState(false);
+  const [loadingPosts, setLoadingPosts] = useState(false);
+  const [loadingApps, setLoadingApps] = useState(false);
+  const [loadingReports, setLoadingReports] = useState(false);
   const [activeTab, setActiveTab] = useState<'users' | 'posts' | 'applications' | 'reports' | 'announcements' | 'events'>('users');
+  const [loadedTabs, setLoadedTabs] = useState<Record<string, boolean>>({});
   const [applicationsList, setApplicationsList] = useState<AuthorApplication[]>([]);
 
   const filteredApplicationsList = applicationsList.filter((app) => {
@@ -84,7 +91,7 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
   
   // Announcements management state
   const [announcementsList, setAnnouncementsList] = useState<Announcement[]>([]);
-  const [loadingAnnouncements, setLoadingAnnouncements] = useState(true);
+  const [loadingAnnouncements, setLoadingAnnouncements] = useState(false);
   const [showAnnouncementForm, setShowAnnouncementForm] = useState(false);
   const [editingAnnouncement, setEditingAnnouncement] = useState<Announcement | null>(null);
   const [announcementTitle, setAnnouncementTitle] = useState('');
@@ -107,120 +114,69 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
   // Verify access: Owner role only
   const isOwner = user && (user.role === 'owner' || user.email === 'zhoyilee@gmail.com');
 
-  // 1. Listen or fetch users list safely
+  // Tab-on-demand fetching instead of 5 simultaneous real-time listeners
   useEffect(() => {
     if (!isOwner) return;
+    if (activeTab === 'events') return;
+    if (loadedTabs[activeTab]) return;
 
-    setLoadingUsers(true);
-    const usersRef = collection(db, 'users');
-    
-    const unsubscribe = onSnapshot(usersRef, (snapshot) => {
-      const loadedUsers = snapshot.docs.map((d) => ({
-        ...d.data(),
-      })) as AppUser[];
-      // Sort users by registration date descending
-      loadedUsers.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-      setUsersList(loadedUsers);
-      setLoadingUsers(false);
-    }, (error) => {
-      console.warn("Failed to load users in admin panel:", error);
-      setLoadingUsers(false);
-    });
+    let cancelled = false;
 
-    return () => unsubscribe();
-  }, [isOwner, refreshTrigger]);
+    const loadActiveTabData = async () => {
+      try {
+        if (activeTab === 'users') {
+          setLoadingUsers(true);
+          const loadedUsers = await supabaseDb.getAllUsers(500);
+          if (cancelled) return;
+          loadedUsers.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+          setUsersList(loadedUsers);
+        } else if (activeTab === 'posts') {
+          setLoadingPosts(true);
+          const loadedPosts = await supabaseDb.getAllPostsForAdmin(500);
+          if (cancelled) return;
+          loadedPosts.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+          setPostsList(loadedPosts);
+        } else if (activeTab === 'applications') {
+          setLoadingApps(true);
+          const loadedApps = await supabaseDb.getAllAuthorApplications(100);
+          if (cancelled) return;
+          loadedApps.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+          setApplicationsList(loadedApps);
+        } else if (activeTab === 'reports') {
+          setLoadingReports(true);
+          const loadedReports = await supabaseDb.getAllReports(200);
+          if (cancelled) return;
+          loadedReports.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+          setReportsList(loadedReports);
+        } else if (activeTab === 'announcements') {
+          setLoadingAnnouncements(true);
+          const loaded = await supabaseDb.getAllAnnouncements(50);
+          if (cancelled) return;
+          loaded.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+          setAnnouncementsList(loaded);
+        }
 
-  // 2. Fetch posts list safely (including drafts!)
-  useEffect(() => {
-    if (!isOwner) return;
+        if (!cancelled) {
+          setLoadedTabs((prev) => ({ ...prev, [activeTab]: true }));
+        }
+      } catch (error) {
+        console.warn(`Failed to load ${activeTab} in admin panel:`, error);
+      } finally {
+        if (!cancelled) {
+          setLoadingUsers(false);
+          setLoadingPosts(false);
+          setLoadingApps(false);
+          setLoadingReports(false);
+          setLoadingAnnouncements(false);
+        }
+      }
+    };
 
-    setLoadingPosts(true);
-    const postsRef = collection(db, 'posts');
-
-    const unsubscribe = onSnapshot(postsRef, (snapshot) => {
-      const loadedPosts = snapshot.docs.map((d) => ({
-        id: d.id,
-        ...d.data(),
-      })) as Post[];
-      loadedPosts.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-      setPostsList(loadedPosts);
-      setLoadingPosts(false);
-    }, (error) => {
-      console.warn("Failed to load posts inside admin panel:", error);
-      setLoadingPosts(false);
-    });
-
-    return () => unsubscribe();
-  }, [isOwner, refreshTrigger]);
-
-  // 3. Listen to author applications safely
-  useEffect(() => {
-    if (!isOwner) return;
-
-    setLoadingApps(true);
-    const appsRef = collection(db, 'author_applications');
-
-    const unsubscribe = onSnapshot(appsRef, (snapshot) => {
-      const loadedApps = snapshot.docs.map((d) => ({
-        id: d.id,
-        ...d.data(),
-      })) as AuthorApplication[];
-      loadedApps.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-      setApplicationsList(loadedApps);
-      setLoadingApps(false);
-    }, (error) => {
-      console.error("Failed to load author applications:", error);
-      setLoadingApps(false);
-    });
-
-    return () => unsubscribe();
-  }, [isOwner, refreshTrigger]);
-
-  // 4. Listen to reports safely
-  useEffect(() => {
-    if (!isOwner) return;
-
-    setLoadingReports(true);
-    const reportsRef = collection(db, 'reports');
-
-    const unsubscribe = onSnapshot(reportsRef, (snapshot) => {
-      const loadedReports = snapshot.docs.map((d) => ({
-        id: d.id,
-        ...d.data(),
-      })) as Report[];
-      loadedReports.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-      setReportsList(loadedReports);
-      setLoadingReports(false);
-    }, (error) => {
-      console.error("Failed to load reports:", error);
-      setLoadingReports(false);
-    });
-
-    return () => unsubscribe();
-  }, [isOwner, refreshTrigger]);
-
-  // 5. Fetch announcements list
-  useEffect(() => {
-    if (!isOwner) return;
-
-    setLoadingAnnouncements(true);
-    const annRef = collection(db, 'announcements');
-
-    const unsubscribe = onSnapshot(annRef, (snapshot) => {
-      const loaded = snapshot.docs.map((d) => ({
-        id: d.id,
-        ...d.data(),
-      })) as Announcement[];
-      loaded.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-      setAnnouncementsList(loaded);
-      setLoadingAnnouncements(false);
-    }, (error) => {
-      console.error("Failed to load announcements inside admin:", error);
-      setLoadingAnnouncements(false);
-    });
-
-    return () => unsubscribe();
-  }, [isOwner, refreshTrigger]);
+    loadActiveTabData();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOwner, activeTab, loadedTabs, refreshTrigger]);
 
   const handleRoleToggle = async (targetUser: AppUser) => {
     if (targetUser.email === 'zhoyilee@gmail.com') {
@@ -243,12 +199,10 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
       onConfirm: async () => {
         setDialogLoading(true);
         try {
-          const userRef = doc(db, 'users', targetUser.firebaseUid);
-          try {
-            await updateDoc(userRef, { role: nextRole });
-          } catch (fError) {
-            handleFirestoreError(fError, OperationType.UPDATE, `users/${targetUser.firebaseUid}`);
-          }
+          await supabaseDb.updateUser(targetUser.uid, { role: nextRole });
+          setUsersList((prev) =>
+            prev.map((u) => (u.uid === targetUser.uid ? { ...u, role: nextRole } : u))
+          );
           setAdminDialog({
             show: true,
             type: 'success',
@@ -291,8 +245,10 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
       onConfirm: async () => {
         setDialogLoading(true);
         try {
-          const userRef = doc(db, 'users', targetUser.firebaseUid);
-          await updateDoc(userRef, { status: nextStatus });
+          await supabaseDb.updateUser(targetUser.uid, { status: nextStatus });
+          setUsersList((prev) =>
+            prev.map((u) => (u.uid === targetUser.uid ? { ...u, status: nextStatus } : u))
+          );
           setAdminDialog({
             show: true,
             type: 'success',
@@ -335,8 +291,10 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
       onConfirm: async () => {
         setDialogLoading(true);
         try {
-          const userRef = doc(db, 'users', targetUser.firebaseUid);
-          await updateDoc(userRef, { isMuted: nextMute });
+          await supabaseDb.updateUser(targetUser.uid, { isMuted: nextMute });
+          setUsersList((prev) =>
+            prev.map((u) => (u.uid === targetUser.uid ? { ...u, isMuted: nextMute } : u))
+          );
           setAdminDialog({
             show: true,
             type: 'success',
@@ -367,12 +325,10 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
       onConfirm: async () => {
         setDialogLoading(true);
         try {
-          const postRef = doc(db, 'posts', post.id);
-          try {
-            await deleteDoc(postRef);
-          } catch (fError) {
-            handleFirestoreError(fError, OperationType.DELETE, `posts/${post.id}`);
-          }
+          await supabaseDb.deletePost(post.id);
+          setPostsList((prev) => prev.filter((p) => p.id !== post.id));
+          removeCachedPost(post.id);
+          invalidatePostCache(post.id);
           setAdminDialog({
             show: true,
             type: 'success',
@@ -398,12 +354,15 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
     const isCurrentlyRec = post.isRecommended && post.recommendedAt && (new Date().getTime() - new Date(post.recommendedAt).getTime() < 48 * 60 * 60 * 1000);
     
     try {
-      const postRef = doc(db, 'posts', post.id);
       if (isCurrentlyRec) {
-        await updateDoc(postRef, {
+        await supabaseDb.updatePost(post.id, {
           isRecommended: false,
-          recommendedAt: null
+          recommendedAt: null as any
         });
+        const updatedPost: Post = { ...post, isRecommended: false, recommendedAt: undefined };
+        setPostsList((prev) => prev.map((p) => (p.id === post.id ? updatedPost : p)));
+        upsertCachedPost(updatedPost);
+        invalidatePostCache(post.id);
         setAdminDialog({
           show: true,
           type: 'success',
@@ -411,10 +370,15 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
           message: `已取消博文「${post.title}」的站长强推。`
         });
       } else {
-        await updateDoc(postRef, {
+        const now = new Date().toISOString();
+        await supabaseDb.updatePost(post.id, {
           isRecommended: true,
-          recommendedAt: new Date().toISOString()
+          recommendedAt: now
         });
+        const updatedPost: Post = { ...post, isRecommended: true, recommendedAt: now };
+        setPostsList((prev) => prev.map((p) => (p.id === post.id ? updatedPost : p)));
+        upsertCachedPost(updatedPost);
+        invalidatePostCache(post.id);
         setAdminDialog({
           show: true,
           type: 'success',
@@ -444,21 +408,31 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
     setDialogLoading(true);
     try {
       if (editingAnnouncement) {
-        const annRef = doc(db, 'announcements', editingAnnouncement.id);
-        await updateDoc(annRef, {
-          title: announcementTitle.trim(),
-          content: announcementContent.trim(),
+        const nextTitle = announcementTitle.trim();
+        const nextContent = announcementContent.trim();
+        await supabaseDb.updateAnnouncement(editingAnnouncement.id, {
+          title: nextTitle,
+          content: nextContent,
           active: announcementActive,
         });
+        setAnnouncementsList((prev) =>
+          prev.map((a) =>
+            a.id === editingAnnouncement.id
+              ? { ...a, title: nextTitle, content: nextContent, active: announcementActive }
+              : a
+          )
+        );
       } else {
-        const annRef = collection(db, 'announcements');
-        await addDoc(annRef, {
+        const payload = {
           title: announcementTitle.trim(),
           content: announcementContent.trim(),
           active: announcementActive,
           createdAt: new Date().toISOString()
-        });
+        };
+        const created = await supabaseDb.createAnnouncement(payload);
+        setAnnouncementsList((prev) => [created, ...prev]);
       }
+      invalidateAnnouncementsCache();
 
       setAnnouncementTitle('');
       setAnnouncementContent('');
@@ -502,8 +476,9 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
       onConfirm: async () => {
         setDialogLoading(true);
         try {
-          const annRef = doc(db, 'announcements', annId);
-          await deleteDoc(annRef);
+          await supabaseDb.deleteAnnouncement(annId);
+          setAnnouncementsList((prev) => prev.filter((a) => a.id !== annId));
+          invalidateAnnouncementsCache();
           setAdminDialog({
             show: true,
             type: 'success',
@@ -527,8 +502,11 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
 
   const handleToggleAnnouncementActive = async (ann: Announcement) => {
     try {
-      const annRef = doc(db, 'announcements', ann.id);
-      await updateDoc(annRef, { active: !ann.active });
+      await supabaseDb.updateAnnouncement(ann.id, { active: !ann.active });
+      setAnnouncementsList((prev) =>
+        prev.map((a) => (a.id === ann.id ? { ...a, active: !ann.active } : a))
+      );
+      invalidateAnnouncementsCache();
     } catch (err: any) {
       console.error("Failed to toggle announcement status:", err);
     }
@@ -543,19 +521,23 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
       onConfirm: async () => {
         setDialogLoading(true);
         try {
-          const appRef = doc(db, 'author_applications', app.id);
-          const userRef = doc(db, 'users', app.userId);
-
           // 1. Update application status to approved
-          await updateDoc(appRef, { status: 'approved' });
+          await supabaseDb.updateAuthorApplication(app.id, { status: 'approved' });
 
           // 2. Update user role to 'author'
-          await updateDoc(userRef, { role: 'author' });
+          await supabaseDb.updateUser(app.userId, { role: 'author' });
+
+          setApplicationsList((prev) =>
+            prev.map((item) => (item.id === app.id ? { ...item, status: 'approved' } : item))
+          );
+          setUsersList((prev) =>
+            prev.map((u) => (u.uid === app.userId ? { ...u, role: 'author' } : u))
+          );
 
           // 3. Create system notification for applicant
-          await addDoc(collection(db, 'notifications'), {
+          await supabaseDb.createNotification({
             recipientId: app.userId,
-            senderId: user?.firebaseUid || 'system',
+            senderId: user?.uid || 'system',
             senderName: user?.username || '站长',
             senderAvatar: user?.avatar || '',
             type: 'system',
@@ -613,18 +595,21 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
       onConfirm: async () => {
         setDialogLoading(true);
         try {
-          const appRef = doc(db, 'author_applications', targetApp.id);
-
           // 1. Update application status to rejected and set rejectReason
-          await updateDoc(appRef, {
+          await supabaseDb.updateAuthorApplication(targetApp.id, {
             status: 'rejected',
             rejectReason: rejectReason
           });
+          setApplicationsList((prev) =>
+            prev.map((item) =>
+              item.id === targetApp.id ? { ...item, status: 'rejected', rejectReason } : item
+            )
+          );
 
           // 2. Create system notification for applicant
-          await addDoc(collection(db, 'notifications'), {
+          await supabaseDb.createNotification({
             recipientId: targetApp.userId,
-            senderId: user?.firebaseUid || 'system',
+            senderId: user?.uid || 'system',
             senderName: user?.username || '站长',
             senderAvatar: user?.avatar || '',
             type: 'system',
@@ -664,8 +649,10 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
       onConfirm: async () => {
         setDialogLoading(true);
         try {
-          const reportRef = doc(db, 'reports', report.id);
-          await updateDoc(reportRef, { status: 'invalid' });
+          await supabaseDb.updateReportStatus(report.id, 'invalid');
+          setReportsList((prev) =>
+            prev.map((item) => (item.id === report.id ? { ...item, status: 'invalid' } : item))
+          );
 
           setAdminDialog({
             show: true,
@@ -689,7 +676,7 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
   };
 
   const handleResolveAndWarn = async (report: Report) => {
-    const matchedPost = postsList.find(p => p.id === report.postId);
+    const matchedPost = postsList.find(p => p.id === report.postId) || getCachedPostById(report.postId);
     const postTitle = matchedPost?.title || report.postTitle;
 
     setAdminDialog({
@@ -701,15 +688,17 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
         setDialogLoading(true);
         try {
           // 1. Delete the post
-          const postRef = doc(db, 'posts', report.postId);
-          await deleteDoc(postRef);
+          await supabaseDb.deletePost(report.postId);
+          setPostsList((prev) => prev.filter((p) => p.id !== report.postId));
+          removeCachedPost(report.postId);
+          invalidatePostCache(report.postId);
 
           // 2. Warn the author (send notification)
           const authorId = matchedPost?.authorId;
           if (authorId) {
-            await addDoc(collection(db, 'notifications'), {
+            await supabaseDb.createNotification({
               recipientId: authorId,
-              senderId: user?.firebaseUid || 'system',
+              senderId: user?.uid || 'system',
               senderName: user?.username || '站长',
               senderAvatar: user?.avatar || '',
               type: 'system',
@@ -721,8 +710,10 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
           }
 
           // 3. Update report status to resolved
-          const reportRef = doc(db, 'reports', report.id);
-          await updateDoc(reportRef, { status: 'resolved' });
+          await supabaseDb.updateReportStatus(report.id, 'resolved');
+          setReportsList((prev) =>
+            prev.map((item) => (item.id === report.id ? { ...item, status: 'resolved' } : item))
+          );
 
           setAdminDialog({
             show: true,
@@ -789,54 +780,73 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
           </div>
         </div>
 
-        {/* Tab filters */}
-        <div className="flex overflow-x-auto scrollbar-none bg-gray-100 p-1 rounded-xl shadow-inner w-full md:max-w-2xl shrink-0 self-start md:self-auto gap-1">
-          <button
-            onClick={() => setActiveTab('users')}
-            className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-all shrink-0 ${activeTab === 'users' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
-          >
-            <Users className="h-3.5 w-3.5" />
-            用户管理 ({usersList.length})
-          </button>
-          <button
-            onClick={() => setActiveTab('posts')}
-            className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-all shrink-0 ${activeTab === 'posts' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
-          >
-            <BookOpen className="h-3.5 w-3.5" />
-            文章总览 ({postsList.length})
-          </button>
-          <button
-            onClick={() => setActiveTab('applications')}
-            className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-all shrink-0 ${activeTab === 'applications' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
-          >
-            <FileText className="h-3.5 w-3.5" />
-            申请审核 ({applicationsList.filter(a => a.status === 'pending').length})
-          </button>
-          <button
-            onClick={() => setActiveTab('reports')}
-            className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-all shrink-0 ${activeTab === 'reports' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
-          >
-            <AlertTriangle className="h-3.5 w-3.5" />
-            举报管理 ({reportsList.filter(r => r.status === 'pending').length})
-          </button>
-          <button
-            onClick={() => setActiveTab('announcements')}
-            className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-all shrink-0 ${activeTab === 'announcements' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
-          >
-            <Megaphone className="h-3.5 w-3.5" />
-            公告管理 ({announcementsList.length})
-          </button>
-          <button
-            onClick={() => setActiveTab('events')}
-            className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-all shrink-0 ${activeTab === 'events' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            活动管理
-          </button>
+        {/* Tab filters + Manual Refresh */}
+        <div className="flex items-center gap-2 w-full md:w-auto shrink-0 self-start md:self-auto">
+          <div className="flex overflow-x-auto scrollbar-none bg-gray-100 p-1 rounded-xl shadow-inner flex-1 md:max-w-2xl gap-1">
+            <button
+              onClick={() => setActiveTab('users')}
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-all shrink-0 cursor-pointer ${activeTab === 'users' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
+            >
+              <Users className="h-3.5 w-3.5" />
+              用户管理{loadedTabs.users ? ` (${usersList.length})` : ''}
+            </button>
+            <button
+              onClick={() => setActiveTab('posts')}
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-all shrink-0 cursor-pointer ${activeTab === 'posts' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              文章总览{loadedTabs.posts ? ` (${postsList.length})` : ''}
+            </button>
+            <button
+              onClick={() => setActiveTab('applications')}
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-all shrink-0 cursor-pointer ${activeTab === 'applications' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
+            >
+              <FileText className="h-3.5 w-3.5" />
+              申请审核{loadedTabs.applications ? ` (${applicationsList.filter(a => a.status === 'pending').length})` : ''}
+            </button>
+            <button
+              onClick={() => setActiveTab('reports')}
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-all shrink-0 cursor-pointer ${activeTab === 'reports' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
+            >
+              <AlertTriangle className="h-3.5 w-3.5" />
+              举报管理{loadedTabs.reports ? ` (${reportsList.filter(r => r.status === 'pending').length})` : ''}
+            </button>
+            <button
+              onClick={() => setActiveTab('announcements')}
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-all shrink-0 cursor-pointer ${activeTab === 'announcements' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
+            >
+              <Megaphone className="h-3.5 w-3.5" />
+              公告管理{loadedTabs.announcements ? ` (${announcementsList.length})` : ''}
+            </button>
+            <button
+              onClick={() => setActiveTab('events')}
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-all shrink-0 cursor-pointer ${activeTab === 'events' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              活动管理
+            </button>
+          </div>
+          {activeTab !== 'events' && (
+            <button
+              type="button"
+              onClick={() => {
+                setLoadedTabs((prev) => ({ ...prev, [activeTab]: false }));
+                setRefreshTrigger((t) => t + 1);
+              }}
+              title="刷新当前列表"
+              className="p-2.5 rounded-xl bg-white border border-gray-200 text-gray-500 hover:text-indigo-600 hover:border-indigo-200 transition-colors shadow-2xs shrink-0 cursor-pointer"
+            >
+              <RefreshCw className="h-4 w-4" />
+            </button>
+          )}
         </div>
       </div>
 
-      {loadingUsers || loadingPosts || loadingApps || loadingReports || loadingAnnouncements ? (
+      {(activeTab === 'users' && loadingUsers) ||
+      (activeTab === 'posts' && loadingPosts) ||
+      (activeTab === 'applications' && loadingApps) ||
+      (activeTab === 'reports' && loadingReports) ||
+      (activeTab === 'announcements' && loadingAnnouncements) ? (
         <div className="flex flex-col items-center justify-center py-20 bg-white border border-gray-100 rounded-3xl">
           <Loader2 className="h-8 w-8 animate-spin text-indigo-600" />
           <span className="text-xs text-gray-500 mt-4 font-semibold">正在同步管理数据...</span>
@@ -901,7 +911,7 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
                   </tr>
                 ) : (
                   paginatedUsersList.map((target) => (
-                  <tr key={target.firebaseUid} className="hover:bg-gray-50/50 transition-colors">
+                  <tr key={target.uid} className="hover:bg-gray-50/50 transition-colors">
                     <td className="py-4 px-6 flex items-center gap-3">
                       <img
                         src={target.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80'}
@@ -934,8 +944,10 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
                               onChange={async (e) => {
                                 const nextLevel = e.target.value as 'normal' | 'signed' | 'vip';
                                 try {
-                                  const userRef = doc(db, 'users', target.firebaseUid);
-                                  await updateDoc(userRef, { level: nextLevel });
+                                  await supabaseDb.updateUser(target.uid, { level: nextLevel });
+                                  setUsersList((prev) =>
+                                    prev.map((u) => (u.uid === target.uid ? { ...u, level: nextLevel } : u))
+                                  );
                                 } catch (err: any) {
                                   showAppToast("更新作者等级失败：" + err.message, "error");
                                 }
@@ -1010,7 +1022,7 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
               </div>
             ) : (
               paginatedUsersList.map((target) => (
-                <div key={target.firebaseUid} className="bg-white p-4 rounded-xl border border-gray-100 shadow-sm space-y-3">
+                <div key={target.uid} className="bg-white p-4 rounded-xl border border-gray-100 shadow-sm space-y-3">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2.5">
                       <img
@@ -1043,8 +1055,10 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
                           onChange={async (e) => {
                             const nextLevel = e.target.value as 'normal' | 'signed' | 'vip';
                             try {
-                              const userRef = doc(db, 'users', target.firebaseUid);
-                              await updateDoc(userRef, { level: nextLevel });
+                              await supabaseDb.updateUser(target.uid, { level: nextLevel });
+                              setUsersList((prev) =>
+                                prev.map((u) => (u.uid === target.uid ? { ...u, level: nextLevel } : u))
+                              );
                             } catch (err: any) {
                               showAppToast("更新作者等级失败：" + err.message, "error");
                             }
@@ -1219,11 +1233,13 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
                       <div className="flex items-center gap-3">
                         <div className="h-10 w-16 rounded overflow-hidden border border-gray-200 shrink-0">
                           <ImageWrapper
-                            src={post.images?.[0] || 'https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=150&q=80'}
+                            src={post.coverImage || post.images?.[0] || 'https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=150&q=80'}
                             alt={post.title}
                             width={150}
                             isR18={post.isR18}
-                            className="w-full h-full object-cover"
+                            blurVariant="compact"
+                            enableLightbox={false}
+                            className="w-full h-full object-cover object-center"
                             placeholderClassName="w-full h-full"
                           />
                         </div>
@@ -1293,11 +1309,13 @@ export default function Admin({ user, onNavigate, onSelectPost, onStartChat }: A
                     <div className="flex items-center gap-2.5">
                       <div className="h-10 w-16 rounded overflow-hidden border border-gray-200 shrink-0">
                         <ImageWrapper
-                          src={post.images?.[0] || 'https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=150&q=80'}
+                          src={post.coverImage || post.images?.[0] || 'https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=150&q=80'}
                           alt={post.title}
                           width={150}
                           isR18={post.isR18}
-                          className="w-full h-full object-cover"
+                          blurVariant="compact"
+                          enableLightbox={false}
+                          className="w-full h-full object-cover object-center"
                           placeholderClassName="w-full h-full"
                         />
                       </div>

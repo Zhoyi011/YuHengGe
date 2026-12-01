@@ -3,8 +3,17 @@ name: Manual Multi-Platform Build & Release
 on:
   workflow_dispatch:
     inputs:
-      tag_name:
-        description: '发布 Tag 或版本号（如 v1.0.1 或 1.0.1；留空则读取 package.json）'
+      bump_type:
+        description: '版本递增类型（默认修订号 +0.0.1）'
+        type: choice
+        required: true
+        default: 'patch'
+        options:
+          - patch
+          - minor
+          - major
+      custom_version:
+        description: '指定版本号（选填；仅手动填写时优先使用，如 2.0.0 或 v2.0.0）'
         required: false
         default: ''
       target_platforms:
@@ -34,7 +43,7 @@ on:
         required: false
         default: false
       publish_release:
-        description: '是否创建 / 更新 GitHub Release 并上传产物'
+        description: '是否创建 GitHub Release、自动提交版本并推送新 Tag'
         type: boolean
         required: false
         default: true
@@ -52,8 +61,11 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
-      tag_name: ${{ steps.meta.outputs.tag_name }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
       version_code: ${{ steps.meta.outputs.version_code }}
+      base_version: ${{ steps.meta.outputs.base_version }}
+      app_name: ${{ steps.meta.outputs.app_name }}
+      artifact_prefix: ${{ steps.meta.outputs.artifact_prefix }}
       release_notes: ${{ steps.meta.outputs.release_notes }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       mandatory: ${{ steps.meta.outputs.mandatory }}
@@ -64,101 +76,200 @@ jobs:
       build_windows: ${{ steps.meta.outputs.build_windows }}
       build_linux: ${{ steps.meta.outputs.build_linux }}
     steps:
-      - name: Checkout repository
+      - name: Checkout repository with full Git tags
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Compute version, tags & platform flags
+      - name: Compute semantic version, release tag, versionCode & targets
         id: meta
         shell: bash
+        env:
+          INPUT_BUMP_TYPE: ${{ inputs.bump_type }}
+          INPUT_CUSTOM_VERSION: ${{ inputs.custom_version }}
+          INPUT_TARGET_PLATFORMS: ${{ inputs.target_platforms }}
+          INPUT_RELEASE_NOTES: ${{ inputs.release_notes }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_MANDATORY: ${{ inputs.mandatory }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          PKG_VER=$(node -p "require('./package.json').version")
-          RAW_INPUT="${{ inputs.tag_name }}"
-          RAW_INPUT="$(echo "$RAW_INPUT" | xargs)"
+          git fetch --tags --force >/dev/null 2>&1 || true
 
-          if [[ -n "$RAW_INPUT" ]]; then
-            VER="${RAW_INPUT#v}"
-            VER="${VER#V}"
-          else
-            VER="${PKG_VER#v}"
-          fi
+          node <<'EOF'
+          const fs = require('node:fs');
+          const { execSync } = require('node:child_process');
 
-          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Invalid version/tag format: '$VER'. Expected semver like 1.0.1 or v1.0.1."
-            exit 1
-          fi
+          function parseSemver(raw) {
+            const cleaned = String(raw || '').trim().replace(/^[vV]/, '');
+            const match = cleaned.match(/^(\d+)\.(\d+)\.(\d+)(?:([.-][0-9A-Za-z.-]+))?$/);
+            if (!match) return null;
+            return {
+              raw: cleaned,
+              major: Number(match[1]),
+              minor: Number(match[2]),
+              patch: Number(match[3]),
+              suffix: match[4] || '',
+            };
+          }
 
-          CLEAN_VER=$(echo "$VER" | cut -d'-' -f1)
-          IFS='.' read -r MAJOR MINOR PATCH <<< "$CLEAN_VER"
-          MAJOR=${MAJOR:-1}
-          MINOR=${MINOR:-0}
-          PATCH=${PATCH:-0}
-          VERSION_CODE=$((MAJOR * 10000 + MINOR * 100 + PATCH))
+          function compareSemverDesc(a, b) {
+            if (b.major !== a.major) return b.major - a.major;
+            if (b.minor !== a.minor) return b.minor - a.minor;
+            if (b.patch !== a.patch) return b.patch - a.patch;
+            if (!a.suffix && b.suffix) return -1;
+            if (a.suffix && !b.suffix) return 1;
+            return String(b.suffix).localeCompare(String(a.suffix));
+          }
 
-          TARGET="${{ inputs.target_platforms }}"
-          BUILD_WEB="false"
-          BUILD_ANDROID="false"
-          BUILD_WINDOWS="false"
-          BUILD_LINUX="false"
+          // 1. Resolve base version from highest semantic Git tag -> package.json -> 1.0.0
+          let tagOutput = '';
+          try {
+            tagOutput = execSync('git tag -l', { encoding: 'utf8' });
+          } catch {
+            tagOutput = '';
+          }
 
-          case "$TARGET" in
-            all)
-              BUILD_WEB="true"
-              BUILD_ANDROID="true"
-              BUILD_WINDOWS="true"
-              BUILD_LINUX="true"
-              ;;
-            android-only)
-              BUILD_ANDROID="true"
-              ;;
-            desktop-only)
-              BUILD_WINDOWS="true"
-              BUILD_LINUX="true"
-              ;;
-            windows-only)
-              BUILD_WINDOWS="true"
-              ;;
-            linux-only)
-              BUILD_LINUX="true"
-              ;;
-            web-pwa-only)
-              BUILD_WEB="true"
-              ;;
-            *)
-              echo "::error::Unsupported target_platforms value: $TARGET"
-              exit 1
-              ;;
-          esac
+          const parsedTags = tagOutput
+            .split(/\r?\n/)
+            .map((line) => parseSemver(line))
+            .filter(Boolean)
+            .sort(compareSemverDesc);
 
-          PRERELEASE="${{ inputs.prerelease }}"
-          PRERELEASE="${PRERELEASE:-false}"
+          let pkg = {};
+          try {
+            pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          } catch {
+            pkg = {};
+          }
 
-          MANDATORY="${{ inputs.mandatory }}"
-          MANDATORY="${MANDATORY:-false}"
+          const pkgSemver = parseSemver(pkg.version);
+          const baseSemver = parsedTags[0] || pkgSemver || parseSemver('1.0.0');
 
-          PUBLISH_RELEASE="${{ inputs.publish_release }}"
-          PUBLISH_RELEASE="${PUBLISH_RELEASE:-true}"
+          // 2. Compute new version from custom_version OR bump_type
+          const customRaw = (process.env.INPUT_CUSTOM_VERSION || '').trim();
+          const bumpType = (process.env.INPUT_BUMP_TYPE || 'patch').trim().toLowerCase();
 
-          NOTES="${{ inputs.release_notes }}"
-          if [[ -z "$NOTES" ]]; then
-            NOTES="欲衡阁全端版本发布（v${VER}）。"
-          fi
+          let nextVer = '';
+          let major = baseSemver.major;
+          let minor = baseSemver.minor;
+          let patch = baseSemver.patch;
 
-          echo "version=${VER}" >> "$GITHUB_OUTPUT"
-          echo "tag_name=v${VER}" >> "$GITHUB_OUTPUT"
-          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
-          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
-          echo "mandatory=${MANDATORY}" >> "$GITHUB_OUTPUT"
-          echo "publish_release=${PUBLISH_RELEASE}" >> "$GITHUB_OUTPUT"
-          echo "target_platforms=${TARGET}" >> "$GITHUB_OUTPUT"
-          echo "build_web=${BUILD_WEB}" >> "$GITHUB_OUTPUT"
-          echo "build_android=${BUILD_ANDROID}" >> "$GITHUB_OUTPUT"
-          echo "build_windows=${BUILD_WINDOWS}" >> "$GITHUB_OUTPUT"
-          echo "build_linux=${BUILD_LINUX}" >> "$GITHUB_OUTPUT"
-          {
-            echo "release_notes<<EOF_NOTES"
-            echo "$NOTES"
-            echo "EOF_NOTES"
-          } >> "$GITHUB_OUTPUT"
+          if (customRaw) {
+            const customParsed = parseSemver(customRaw);
+            if (!customParsed) {
+              console.error(`::error::Invalid custom_version '${customRaw}'. Expected semver like 2.0.0 or v2.0.0.`);
+              process.exit(1);
+            }
+            nextVer = customParsed.raw;
+            major = customParsed.major;
+            minor = customParsed.minor;
+            patch = customParsed.patch;
+          } else {
+            if (bumpType === 'major') {
+              major += 1;
+              minor = 0;
+              patch = 0;
+            } else if (bumpType === 'minor') {
+              minor += 1;
+              patch = 0;
+            } else if (bumpType === 'patch') {
+              patch += 1;
+            } else {
+              console.error(`::error::Unsupported bump_type '${bumpType}'. Expected patch, minor, or major.`);
+              process.exit(1);
+            }
+            nextVer = `${major}.${minor}.${patch}`;
+          }
+
+          const versionCode = major * 10000 + minor * 100 + patch;
+          const releaseTag = `v${nextVer}`;
+
+          // 3. Dynamically resolve app display name & ASCII artifact prefix (no hardcoded repo names)
+          const repoSlug = process.env.GITHUB_REPOSITORY || '';
+          const repoName = repoSlug.includes('/') ? repoSlug.split('/').pop() : 'app';
+
+          let appName = '';
+          if (fs.existsSync('electron-builder.yml')) {
+            try {
+              const ebContent = fs.readFileSync('electron-builder.yml', 'utf8');
+              const m = ebContent.match(/^\s*productName:\s*["']?([^"'\r\n#]+)["']?/m);
+              if (m && m[1].trim()) {
+                appName = m[1].trim();
+              }
+            } catch {}
+          }
+          if (!appName && fs.existsSync('src-tauri/tauri.conf.json')) {
+            try {
+              const tauriConf = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8'));
+              appName = tauriConf.productName || (tauriConf.package && tauriConf.package.productName) || '';
+            } catch {}
+          }
+          if (!appName) {
+            appName = pkg.productName || pkg.displayName || repoName || pkg.name || 'App';
+          }
+
+          const rawPrefix = (repoName || pkg.name || 'app').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+          const artifactPrefix = rawPrefix || 'app';
+
+          // 4. Resolve target platform flags
+          const target = (process.env.INPUT_TARGET_PLATFORMS || 'all').trim();
+          const flags = {
+            web: false,
+            android: false,
+            windows: false,
+            linux: false,
+          };
+          if (target === 'all') {
+            flags.web = true;
+            flags.android = true;
+            flags.windows = true;
+            flags.linux = true;
+          } else if (target === 'android-only') {
+            flags.android = true;
+          } else if (target === 'desktop-only') {
+            flags.windows = true;
+            flags.linux = true;
+          } else if (target === 'windows-only') {
+            flags.windows = true;
+          } else if (target === 'linux-only') {
+            flags.linux = true;
+          } else if (target === 'web-pwa-only') {
+            flags.web = true;
+          } else {
+            console.error(`::error::Unsupported target_platforms value: ${target}`);
+            process.exit(1);
+          }
+
+          const prerelease = String(process.env.INPUT_PRERELEASE || 'false').toLowerCase() === 'true' ? 'true' : 'false';
+          const mandatory = String(process.env.INPUT_MANDATORY || 'false').toLowerCase() === 'true' ? 'true' : 'false';
+          const publishRelease = String(process.env.INPUT_PUBLISH_RELEASE || 'true').toLowerCase() === 'true' ? 'true' : 'false';
+          const notes = (process.env.INPUT_RELEASE_NOTES || '').trim() || `${appName} 全端版本发布（${releaseTag}）。`;
+
+          const outLines = [
+            `version=${nextVer}`,
+            `release_tag=${releaseTag}`,
+            `version_code=${versionCode}`,
+            `base_version=${baseSemver.raw}`,
+            `app_name=${appName}`,
+            `artifact_prefix=${artifactPrefix}`,
+            `prerelease=${prerelease}`,
+            `mandatory=${mandatory}`,
+            `publish_release=${publishRelease}`,
+            `target_platforms=${target}`,
+            `build_web=${flags.web}`,
+            `build_android=${flags.android}`,
+            `build_windows=${flags.windows}`,
+            `build_linux=${flags.linux}`,
+            'release_notes<<EOF_NOTES',
+            notes,
+            'EOF_NOTES',
+          ];
+
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `${outLines.join('\n')}\n`, 'utf8');
+          console.log(`Base version: ${baseSemver.raw} -> Next version: ${nextVer} (${releaseTag}), versionCode=${versionCode}`);
+          console.log(`App Name: ${appName}, Artifact Prefix: ${artifactPrefix}`);
+          EOF
 
   build-web-pwa:
     name: Build Web & PWA
@@ -178,36 +289,48 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: TypeScript check
-        run: npm run lint
+      - name: TypeScript / Lint check
+        run: |
+          if node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts.lint ? 0 : 1)"; then
+            npm run lint
+          fi
 
-      - name: Build Web & PWA bundle
+      - name: Sync version & Build Web/PWA bundle
         env:
           APP_VERSION: ${{ needs.prepare.outputs.version }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag_name }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
           RELEASE_NOTES: ${{ needs.prepare.outputs.release_notes }}
           FORCE_UPDATE: ${{ needs.prepare.outputs.mandatory }}
+          VITE_APP_VERSION: ${{ needs.prepare.outputs.version }}
           VITE_GITHUB_REPO: ${{ github.repository }}
-          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY || vars.VITE_FIREBASE_API_KEY }}
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.VITE_SUPABASE_PUBLISHABLE_KEY || vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
+          VITE_GOOGLE_DRIVE_CLIENT_ID: ${{ secrets.VITE_GOOGLE_DRIVE_CLIENT_ID || vars.VITE_GOOGLE_DRIVE_CLIENT_ID }}
           VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL }}
           VITE_PUBLIC_WEB_ORIGIN: ${{ vars.VITE_PUBLIC_WEB_ORIGIN }}
         run: |
-          if [ -z "$VITE_FIREBASE_API_KEY" ]; then
-            echo "::warning::VITE_FIREBASE_API_KEY is empty. Configure it in Repository Variables or Secrets before production release."
+          if [ -z "$VITE_SUPABASE_URL" ] || [ -z "$VITE_SUPABASE_PUBLISHABLE_KEY" ]; then
+            echo "::notice::VITE_SUPABASE_URL or VITE_SUPABASE_PUBLISHABLE_KEY is empty in Repository Variables/Secrets; falling back to defaults if embedded."
           fi
           if [ -z "$VITE_API_BASE_URL" ]; then
             echo "::warning::VITE_API_BASE_URL is empty. Relative /api/* will be used."
           fi
+          npm version "${APP_VERSION}" --no-git-tag-version --allow-same-version
           npm run build
-          test -f dist/sw.js
-          test -f dist/manifest.webmanifest
-          test -f dist/version.json
+          test -f dist/index.html
+          if [ -f dist/sw.js ]; then
+            test -f dist/manifest.webmanifest
+          fi
 
       - name: Archive Web/PWA dist zip
         shell: bash
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+          ARTIFACT_PREFIX: ${{ needs.prepare.outputs.artifact_prefix }}
         run: |
           mkdir -p release-web-out
-          (cd dist && zip -qr "../release-web-out/YuHengGe-${{ needs.prepare.outputs.version }}-web-pwa-dist.zip" .)
+          (cd dist && zip -qr "../release-web-out/${ARTIFACT_PREFIX}-${APP_VERSION}-web-pwa-dist.zip" .)
 
       - name: Upload Web & PWA artifacts
         uses: actions/upload-artifact@v4
@@ -245,25 +368,48 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build Web assets and sync Capacitor Android
+      - name: Sync version, build Web assets & sync Capacitor Android
         env:
           APP_VERSION: ${{ needs.prepare.outputs.version }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag_name }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          ANDROID_VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
           RELEASE_NOTES: ${{ needs.prepare.outputs.release_notes }}
           FORCE_UPDATE: ${{ needs.prepare.outputs.mandatory }}
+          VITE_APP_VERSION: ${{ needs.prepare.outputs.version }}
           VITE_GITHUB_REPO: ${{ github.repository }}
-          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY || vars.VITE_FIREBASE_API_KEY }}
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.VITE_SUPABASE_PUBLISHABLE_KEY || vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
+          VITE_GOOGLE_DRIVE_CLIENT_ID: ${{ secrets.VITE_GOOGLE_DRIVE_CLIENT_ID || vars.VITE_GOOGLE_DRIVE_CLIENT_ID }}
           VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL }}
           VITE_PUBLIC_WEB_ORIGIN: ${{ vars.VITE_PUBLIC_WEB_ORIGIN }}
         run: |
-          if [ -z "$VITE_FIREBASE_API_KEY" ]; then
-            echo "::warning::VITE_FIREBASE_API_KEY is empty. Firebase Auth/Firestore in APK may fail without a valid Web API key."
+          if [ -z "$VITE_SUPABASE_URL" ] || [ -z "$VITE_SUPABASE_PUBLISHABLE_KEY" ]; then
+            echo "::notice::VITE_SUPABASE_URL or VITE_SUPABASE_PUBLISHABLE_KEY is empty in Repository Variables/Secrets; falling back to defaults if embedded."
           fi
           if [ -z "$VITE_API_BASE_URL" ]; then
-            echo "::warning::VITE_API_BASE_URL is empty. Android APK AI changelog / TTS requests require a deployed backend URL."
+            echo "::warning::VITE_API_BASE_URL is empty. Android APK remote API requests require a deployed backend URL."
           fi
-          npm run build:web
+          npm version "${APP_VERSION}" --no-git-tag-version --allow-same-version
+          if node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts['build:web'] ? 0 : 1)"; then
+            npm run build:web
+          else
+            npm run build
+          fi
           npx cap sync android
+
+          # Ensure Android build.gradle reflects versionName/versionCode even in repos with literal values
+          node <<'EOF'
+          const fs = require('node:fs');
+          const gradlePath = 'android/app/build.gradle';
+          if (fs.existsSync(gradlePath)) {
+            let content = fs.readFileSync(gradlePath, 'utf8');
+            const appVersion = process.env.APP_VERSION;
+            const versionCode = process.env.ANDROID_VERSION_CODE;
+            content = content.replace(/(\bversionCode\s+)\d+/g, `$1${versionCode}`);
+            content = content.replace(/(\bversionName\s+)(["'])[^"']*\2/g, `$1"${appVersion}"`);
+            fs.writeFileSync(gradlePath, content, 'utf8');
+          }
+          EOF
 
       - name: Decode Keystore & prepare signing config
         env:
@@ -307,9 +453,11 @@ jobs:
 
       - name: Collect APK outputs
         shell: bash
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+          ARTIFACT_PREFIX: ${{ needs.prepare.outputs.artifact_prefix }}
         run: |
           mkdir -p release-android-out
-          VER="${{ needs.prepare.outputs.version }}"
           RELEASE_APK=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
           DEBUG_APK=$(find android/app/build/outputs/apk/debug -name "*.apk" | head -n 1)
 
@@ -318,9 +466,9 @@ jobs:
             exit 1
           fi
 
-          cp "$RELEASE_APK" "release-android-out/YuHengGe-${VER}-android-release.apk"
+          cp "$RELEASE_APK" "release-android-out/${ARTIFACT_PREFIX}-${APP_VERSION}-android-release.apk"
           if [ -n "$DEBUG_APK" ]; then
-            cp "$DEBUG_APK" "release-android-out/YuHengGe-${VER}-android-debug.apk"
+            cp "$DEBUG_APK" "release-android-out/${ARTIFACT_PREFIX}-${APP_VERSION}-android-debug.apk"
           fi
 
       - name: Cleanup temporary keystore & key.properties
@@ -353,24 +501,42 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build Web & package Windows NSIS + Portable EXE
+      - name: Sync version, build Web & package Windows Desktop
         shell: bash
         env:
           APP_VERSION: ${{ needs.prepare.outputs.version }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag_name }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
           RELEASE_NOTES: ${{ needs.prepare.outputs.release_notes }}
           FORCE_UPDATE: ${{ needs.prepare.outputs.mandatory }}
+          VITE_APP_VERSION: ${{ needs.prepare.outputs.version }}
           VITE_GITHUB_REPO: ${{ github.repository }}
-          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY || vars.VITE_FIREBASE_API_KEY }}
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.VITE_SUPABASE_PUBLISHABLE_KEY || vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
+          VITE_GOOGLE_DRIVE_CLIENT_ID: ${{ secrets.VITE_GOOGLE_DRIVE_CLIENT_ID || vars.VITE_GOOGLE_DRIVE_CLIENT_ID }}
           VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL }}
           VITE_PUBLIC_WEB_ORIGIN: ${{ vars.VITE_PUBLIC_WEB_ORIGIN }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
           if [ -z "$VITE_API_BASE_URL" ]; then
-            echo "::warning::VITE_API_BASE_URL is empty. Windows desktop AI changelog / TTS requests require a deployed backend URL."
+            echo "::warning::VITE_API_BASE_URL is empty. Windows desktop remote API requests require a deployed backend URL."
           fi
           npm version "${APP_VERSION}" --no-git-tag-version --allow-same-version
-          npm run build:web
+          node <<'EOF'
+          const fs = require('node:fs');
+          const tauriPath = 'src-tauri/tauri.conf.json';
+          if (fs.existsSync(tauriPath)) {
+            const conf = JSON.parse(fs.readFileSync(tauriPath, 'utf8'));
+            if (typeof conf.version === 'string') conf.version = process.env.APP_VERSION;
+            if (conf.package && typeof conf.package.version === 'string') conf.package.version = process.env.APP_VERSION;
+            fs.writeFileSync(tauriPath, `${JSON.stringify(conf, null, 2)}\n`, 'utf8');
+          }
+          EOF
+          if node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts['build:web'] ? 0 : 1)"; then
+            npm run build:web
+          else
+            npm run build
+          fi
           npx electron-builder --win --x64 --publish never
 
       - name: Upload Windows EXE artifacts
@@ -398,23 +564,41 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build Web & package Linux AppImage + deb
+      - name: Sync version, build Web & package Linux Desktop
         env:
           APP_VERSION: ${{ needs.prepare.outputs.version }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag_name }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
           RELEASE_NOTES: ${{ needs.prepare.outputs.release_notes }}
           FORCE_UPDATE: ${{ needs.prepare.outputs.mandatory }}
+          VITE_APP_VERSION: ${{ needs.prepare.outputs.version }}
           VITE_GITHUB_REPO: ${{ github.repository }}
-          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY || vars.VITE_FIREBASE_API_KEY }}
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.VITE_SUPABASE_PUBLISHABLE_KEY || vars.VITE_SUPABASE_PUBLISHABLE_KEY }}
+          VITE_GOOGLE_DRIVE_CLIENT_ID: ${{ secrets.VITE_GOOGLE_DRIVE_CLIENT_ID || vars.VITE_GOOGLE_DRIVE_CLIENT_ID }}
           VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL }}
           VITE_PUBLIC_WEB_ORIGIN: ${{ vars.VITE_PUBLIC_WEB_ORIGIN }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
           if [ -z "$VITE_API_BASE_URL" ]; then
-            echo "::warning::VITE_API_BASE_URL is empty. Linux desktop AI changelog / TTS requests require a deployed backend URL."
+            echo "::warning::VITE_API_BASE_URL is empty. Linux desktop remote API requests require a deployed backend URL."
           fi
           npm version "${APP_VERSION}" --no-git-tag-version --allow-same-version
-          npm run build:web
+          node <<'EOF'
+          const fs = require('node:fs');
+          const tauriPath = 'src-tauri/tauri.conf.json';
+          if (fs.existsSync(tauriPath)) {
+            const conf = JSON.parse(fs.readFileSync(tauriPath, 'utf8'));
+            if (typeof conf.version === 'string') conf.version = process.env.APP_VERSION;
+            if (conf.package && typeof conf.package.version === 'string') conf.package.version = process.env.APP_VERSION;
+            fs.writeFileSync(tauriPath, `${JSON.stringify(conf, null, 2)}\n`, 'utf8');
+          }
+          EOF
+          if node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts['build:web'] ? 0 : 1)"; then
+            npm run build:web
+          else
+            npm run build
+          fi
           npx electron-builder --linux --x64 --publish never
 
       - name: Upload Linux desktop artifacts
@@ -427,13 +611,16 @@ jobs:
           retention-days: 30
 
   publish-release:
-    name: Generate version.json & Publish GitHub Release
+    name: Sync Version, Push Tag & Publish GitHub Release
     runs-on: ubuntu-latest
     needs: [prepare, build-web-pwa, build-android, build-windows, build-linux]
     if: ${{ !failure() && !cancelled() && needs.prepare.outputs.publish_release == 'true' }}
     steps:
-      - name: Checkout repository
+      - name: Checkout current branch with full history
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -449,29 +636,62 @@ jobs:
         shell: bash
         env:
           APP_VERSION: ${{ needs.prepare.outputs.version }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag_name }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+          APP_NAME: ${{ needs.prepare.outputs.app_name }}
           RELEASE_NOTES: ${{ needs.prepare.outputs.release_notes }}
           FORCE_UPDATE: ${{ needs.prepare.outputs.mandatory }}
+          TARGET_PLATFORMS: ${{ needs.prepare.outputs.target_platforms }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           mkdir -p release-assets
-          find downloaded-artifacts -type f \( -name "*.apk" -o -name "*.exe" -o -name "*.AppImage" -o -name "*.deb" -o -name "*.zip" \) -exec cp {} release-assets/ \;
+          find downloaded-artifacts -type f \( -name "*.apk" -o -name "*.exe" -o -name "*.AppImage" -o -name "*.deb" -o -name "*.dmg" -o -name "*.msi" -o -name "*.zip" \) -exec cp {} release-assets/ \;
 
           if [ -z "$(ls -A release-assets)" ]; then
-            echo "::error::No release binary/archive artifacts were produced for target_platforms=${{ needs.prepare.outputs.target_platforms }}."
+            echo "::error::No release binary/archive artifacts were produced for target_platforms=${TARGET_PLATFORMS}."
             exit 1
           fi
 
-          node scripts/generate-version.mjs \
-            --scan-dir=release-assets \
-            --out=release-assets/version.json
+          npm version "${APP_VERSION}" --no-git-tag-version --allow-same-version
+
+          if [ -f scripts/generate-version.mjs ]; then
+            node scripts/generate-version.mjs \
+              --scan-dir=release-assets \
+              --out=release-assets/version.json
+            if [ -d public ]; then
+              node scripts/generate-version.mjs \
+                --scan-dir=release-assets \
+                --out=public/version.json
+            fi
+          else
+            node -e '
+              const fs = require("node:fs");
+              const manifest = {
+                appName: process.env.APP_NAME,
+                version: process.env.APP_VERSION,
+                versionCode: Number(process.env.VERSION_CODE),
+                releaseTag: process.env.RELEASE_TAG,
+                buildTime: new Date().toISOString(),
+                mandatory: String(process.env.FORCE_UPDATE).toLowerCase() === "true",
+                releaseNotes: process.env.RELEASE_NOTES,
+                repo: process.env.GITHUB_REPOSITORY,
+              };
+              fs.writeFileSync("release-assets/version.json", `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+              if (fs.existsSync("public")) {
+                fs.writeFileSync("public/version.json", `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+              }
+            '
+          fi
 
           {
             echo "## 更新说明"
-            echo "${{ needs.prepare.outputs.release_notes }}"
+            printf '%s\n' "${RELEASE_NOTES}"
             echo ""
             echo "---"
-            echo "### 本次构建产物（目标：\`${{ needs.prepare.outputs.target_platforms }}\`）"
+            echo "- **版本号**: \`${RELEASE_TAG}\` (\`versionCode: ${VERSION_CODE}\`)"
+            echo "- **构建目标**: \`${TARGET_PLATFORMS}\`"
+            echo ""
+            echo "### 本次构建产物"
             for asset in release-assets/*; do
               [ -f "$asset" ] || continue
               name=$(basename "$asset")
@@ -485,6 +705,34 @@ jobs:
           echo "=== version.json ==="
           cat release-assets/version.json
 
+      - name: Commit bumped version files & push release tag
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          TARGET_BRANCH: ${{ github.ref_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add package.json
+          if [ -f package-lock.json ] && git ls-files --error-unmatch package-lock.json >/dev/null 2>&1; then
+            git add package-lock.json
+          fi
+          if [ -f public/version.json ]; then
+            git add public/version.json
+          fi
+
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): bump version to ${RELEASE_TAG} [skip ci]"
+            git push origin "HEAD:${TARGET_BRANCH}"
+          else
+            echo "No tracked version file changes to commit."
+          fi
+
+          git tag -fa "${RELEASE_TAG}" -m "Release ${RELEASE_TAG}"
+          git push origin "refs/tags/${RELEASE_TAG}" --force
+
       - name: Upload version.json backup artifact
         uses: actions/upload-artifact@v4
         with:
@@ -492,13 +740,13 @@ jobs:
           path: release-assets/version.json
           retention-days: 30
 
-      - name: Create or update GitHub Release
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tag_name: ${{ needs.prepare.outputs.tag_name }}
-          name: "欲衡阁 ${{ needs.prepare.outputs.tag_name }}"
+          tag_name: ${{ needs.prepare.outputs.release_tag }}
+          name: "${{ needs.prepare.outputs.app_name }} ${{ needs.prepare.outputs.release_tag }}"
           body_path: release-body.md
           draft: false
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}

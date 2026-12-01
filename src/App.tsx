@@ -1,11 +1,21 @@
 import React, { useState, useEffect } from 'react';
-import { onAuthStateChanged, signOut } from 'firebase/auth';
+import debounce from 'lodash.debounce';
+import type { User as SupabaseAuthUser } from '@supabase/supabase-js';
 import { Capacitor } from '@capacitor/core';
 import { App as CapacitorApp } from '@capacitor/app';
-import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
-import { doc, onSnapshot, getDoc, setDoc, collection, query, where, orderBy, limit, updateDoc, writeBatch, deleteDoc, getDocs } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
-import firebaseAppletConfig from '../firebase-applet-config.json';
+import { Browser } from '@capacitor/browser';
+import {
+  supabase,
+  SUPABASE_URL,
+  NATIVE_OAUTH_REDIRECT_URL,
+  DEFAULT_AVATAR_URL,
+  buildFallbackProfileFromAuthUser,
+  claimOrCreateUserProfile,
+  exchangeOAuthCallbackUrl,
+  isBootstrapOwnerEmail,
+  isSupabaseTransientOrRateLimitError,
+} from './lib/supabase';
+import * as supabaseDb from './lib/supabaseDb';
 import { AppUser, Notification } from './types';
 import Login from './components/Login';
 import Register from './components/Register';
@@ -26,16 +36,26 @@ import DownloadCenterModal from './components/DownloadCenterModal';
 import ChangelogModal from './components/ChangelogModal';
 import ToastHost from './components/ToastHost';
 import { motion, AnimatePresence, MotionConfig } from 'motion/react';
-import { BookOpen, User, Shield, Compass, LogOut, Settings as SettingsIcon, Loader2, Bell, BellRing, Heart, UserPlus, Check, Trash2, Bookmark, MessageSquare, ShieldAlert, Menu, X, PenTool, Headphones, ExternalLink, History } from 'lucide-react';
+import { BookOpen, User, Shield, Compass, LogOut, Settings as SettingsIcon, Loader2, Bell, BellRing, Heart, UserPlus, Check, Trash2, Bookmark, MessageSquare, ShieldAlert, ShieldCheck, Menu, X, PenTool, Headphones, ExternalLink, History } from 'lucide-react';
 import { safeLocalStorage, safeSessionStorage } from './utils/safeStorage';
 import { CURRENT_APP_VERSION, getGitHubReleasesPageUrl } from './utils/appUpdater';
 import { detectPlatformEnvironment, openDownloadUrl } from './utils/platform';
 import { showAppToast } from './utils/toast';
+import { getAutoBlurR18, setAutoBlurR18, triggerSafeModeReset } from './utils/r18Privacy';
+import {
+  clearClientDataCache,
+  isQuotaPaused,
+  markQuotaPaused,
+} from './utils/dataCache';
+import { mongoClient } from './lib/mongoClient';
 
-const FIRESTORE_PROJECT_ID =
-  (firebaseAppletConfig as Record<string, string>).projectId || 'omnige';
-const FIRESTORE_DATABASE_ID =
-  (firebaseAppletConfig as Record<string, string>).firestoreDatabaseId || '(default)';
+const SUPABASE_PROJECT_REF = (() => {
+  try {
+    return new URL(SUPABASE_URL).hostname.split('.')[0] || 'orvyeueymeohrpubdmdu';
+  } catch {
+    return 'orvyeueymeohrpubdmdu';
+  }
+})();
 
 interface AppNavSnapshot {
   route: string;
@@ -45,19 +65,123 @@ interface AppNavSnapshot {
   activeMessageUserId: string | null;
 }
 
+interface AppLocalSnapshotCache {
+  userProfiles: Record<string, AppUser>;
+  notificationsByUid: Record<string, Notification[]>;
+  notifiedIds: Set<string>;
+}
+
+interface QueryCacheEntry<T = unknown> {
+  conditionsSig: string;
+  data: T;
+  cachedAt: number;
+  expiresAt: number;
+}
+
+function stableSerialize(value: unknown): string {
+  if (value === null || value === undefined) return String(value);
+  if (typeof value !== 'object') return JSON.stringify(value);
+  if (value instanceof Date) return `"Date:${value.toISOString()}"`;
+  const maybeTs = value as { toMillis?: () => number; seconds?: number; nanoseconds?: number };
+  if (typeof maybeTs.toMillis === 'function') {
+    return `"Timestamp:${maybeTs.toMillis()}"`;
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableSerialize(item)).join(',')}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record)
+    .filter((k) => record[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableSerialize(record[k])}`).join(',')}}`;
+}
+
+function isDeepEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+  if (a instanceof Date || b instanceof Date) {
+    return a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
+  }
+  const aTs = a as { toMillis?: () => number };
+  const bTs = b as { toMillis?: () => number };
+  if (typeof aTs.toMillis === 'function' || typeof bTs.toMillis === 'function') {
+    return (
+      typeof aTs.toMillis === 'function' &&
+      typeof bTs.toMillis === 'function' &&
+      aTs.toMillis() === bTs.toMillis()
+    );
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!isDeepEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  const keysA = Object.keys(recA).filter((k) => recA[k] !== undefined);
+  const keysB = Object.keys(recB).filter((k) => recB[k] !== undefined);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(recB, key)) return false;
+    if (!isDeepEqual(recA[key], recB[key])) return false;
+  }
+  return true;
+}
+
+function isBackendNetworkOrTransientError(err: unknown): boolean {
+  return isSupabaseTransientOrRateLimitError(err);
+}
+
 export default function App() {
-  const [user, setUser] = useState<AppUser | null>(() => {
+  const initialCachedUser = React.useMemo<AppUser | null>(() => {
     try {
       const stored = safeLocalStorage.getItem('secret_reading_offline_user');
-      return stored ? JSON.parse(stored) : null;
+      return stored ? (JSON.parse(stored) as AppUser) : null;
     } catch {
       return null;
     }
+  }, []);
+
+  const localCacheRef = React.useRef<AppLocalSnapshotCache>({
+    userProfiles:
+      initialCachedUser && initialCachedUser.uid
+        ? { [initialCachedUser.uid]: initialCachedUser }
+        : {},
+    notificationsByUid: {},
+    notifiedIds: new Set<string>(),
   });
-  const [firebaseUser, setFirebaseUser] = useState<any>(null);
-  const [authLoading, setAuthLoading] = useState(true);
+
+  const queryCacheRef = React.useRef<Record<string, QueryCacheEntry<any>>>(
+    initialCachedUser && initialCachedUser.uid
+      ? {
+          [`user_profile_${initialCachedUser.uid}`]: {
+            conditionsSig: stableSerialize({
+              table: 'users',
+              uid: initialCachedUser.uid,
+            }),
+            data: initialCachedUser,
+            cachedAt: Date.now(),
+            expiresAt: Date.now() + 5 * 60 * 1000,
+          },
+        }
+      : {}
+  );
+
+  const [user, setUser] = useState<AppUser | null>(() => {
+    const uid = initialCachedUser?.uid;
+    if (uid && localCacheRef.current.userProfiles[uid]) {
+      return localCacheRef.current.userProfiles[uid];
+    }
+    return initialCachedUser;
+  });
+  const [authUser, setAuthUser] = useState<SupabaseAuthUser | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(() => !initialCachedUser);
   const [profileLoading, setProfileLoading] = useState(false);
-  const [firestoreError, setFirestoreError] = useState<string | null>(null);
+  const [backendError, setBackendError] = useState<string | null>(null);
   const [route, setRoute] = useState<string>('home'); // 'home', 'login', 'register', 'write', 'profile', 'admin', 'settings', 'post-detail', 'bookshelf', 'messages', 'author-profile'
   const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
   const [editingPostId, setEditingPostId] = useState<string | null>(null);
@@ -68,11 +192,152 @@ export default function App() {
   const [isBossMode, setIsBossMode] = useState(false);
   const [showDownloadModal, setShowDownloadModal] = useState(false);
   const [showChangelogModal, setShowChangelogModal] = useState(false);
+  const [activePostMeta, setActivePostMeta] = useState<{ id: string; isR18?: boolean } | null>(null);
+
+  const [subscriptionsPaused, setSubscriptionsPaused] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' && navigator.onLine === false
+  );
+  const [subscriptionEpoch, setSubscriptionEpoch] = useState(0);
+  const connectionManagerRef = React.useRef<{
+    isPaused: boolean;
+    retryCount: number;
+    reconnectTimer: ReturnType<typeof setTimeout> | null;
+  }>({
+    isPaused: typeof navigator !== 'undefined' && navigator.onLine === false,
+    retryCount: 0,
+    reconnectTimer: null,
+  });
 
   const routeHistoryRef = React.useRef<AppNavSnapshot[]>([]);
   const isHandlingPopStateRef = React.useRef(false);
   const hasInitializedHistoryRef = React.useRef(false);
   const lastBackPressAtRef = React.useRef(0);
+  const activeAuthUidRef = React.useRef<string | null>(initialCachedUser?.uid || null);
+
+  const runCachedQuery = React.useCallback(
+    async <T,>(
+      cacheKey: string,
+      conditions: Record<string, unknown>,
+      fetcher: () => Promise<T>,
+      options?: { ttlMs?: number; forceRefresh?: boolean }
+    ): Promise<T> => {
+      const ttlMs = options?.ttlMs ?? 3 * 60 * 1000;
+      const conditionsSig = stableSerialize(conditions);
+      const existing = queryCacheRef.current[cacheKey];
+
+      if (
+        !options?.forceRefresh &&
+        existing &&
+        existing.conditionsSig === conditionsSig &&
+        existing.expiresAt > Date.now()
+      ) {
+        return existing.data as T;
+      }
+
+      const data = await fetcher();
+      queryCacheRef.current[cacheKey] = {
+        conditionsSig,
+        data,
+        cachedAt: Date.now(),
+        expiresAt: Date.now() + ttlMs,
+      };
+      return data;
+    },
+    []
+  );
+
+  const resetConnectionManager = React.useCallback(() => {
+    const mgr = connectionManagerRef.current;
+    if (mgr.reconnectTimer) {
+      clearTimeout(mgr.reconnectTimer);
+      mgr.reconnectTimer = null;
+    }
+    mgr.retryCount = 0;
+    mgr.isPaused = false;
+    setSubscriptionsPaused(false);
+  }, []);
+
+  const pauseAndScheduleReconnect = React.useCallback((source: string, err?: unknown) => {
+    const mgr = connectionManagerRef.current;
+    mgr.isPaused = true;
+    setSubscriptionsPaused(true);
+
+    if (mgr.reconnectTimer) {
+      clearTimeout(mgr.reconnectTimer);
+      mgr.reconnectTimer = null;
+    }
+
+    const isQuotaErr = isSupabaseTransientOrRateLimitError(err);
+    if (isQuotaErr) {
+      markQuotaPaused(false);
+    }
+
+    // If browser is offline, pause until 'online' event fires instead of burning retries
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      console.warn(`[ConnectionManager] Browser offline (${source}); pausing Supabase sync until online.`);
+      return;
+    }
+
+    const attempt = mgr.retryCount;
+    const baseDelay = isQuotaErr ? 15000 : 2000;
+    const maxDelay = isQuotaErr ? 120000 : 60000;
+    const expDelay = Math.min(maxDelay, baseDelay * Math.pow(2, attempt));
+    const jitter = Math.floor(Math.random() * 400);
+    const delayMs = expDelay + jitter;
+
+    mgr.retryCount = Math.min(attempt + 1, 8);
+    console.warn(
+      `[ConnectionManager] Paused Supabase sync after ${source} error; exponential backoff reconnect #${mgr.retryCount} in ${delayMs}ms.`
+    );
+
+    mgr.reconnectTimer = setTimeout(() => {
+      mgr.reconnectTimer = null;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return;
+      }
+      mgr.isPaused = false;
+      setSubscriptionsPaused(false);
+      setSubscriptionEpoch((n) => n + 1);
+    }, delayMs);
+  }, []);
+
+  // Monitor browser online/offline transitions to pause & recover Supabase Realtime subscriptions cleanly
+  useEffect(() => {
+    const handleOnline = () => {
+      const mgr = connectionManagerRef.current;
+      if (mgr.reconnectTimer) {
+        clearTimeout(mgr.reconnectTimer);
+        mgr.reconnectTimer = null;
+      }
+      mgr.retryCount = 0;
+      if (mgr.isPaused) {
+        mgr.isPaused = false;
+        setSubscriptionsPaused(false);
+        setSubscriptionEpoch((n) => n + 1);
+      }
+    };
+
+    const handleOffline = () => {
+      const mgr = connectionManagerRef.current;
+      mgr.isPaused = true;
+      if (mgr.reconnectTimer) {
+        clearTimeout(mgr.reconnectTimer);
+        mgr.reconnectTimer = null;
+      }
+      setSubscriptionsPaused(true);
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      if (connectionManagerRef.current.reconnectTimer) {
+        clearTimeout(connectionManagerRef.current.reconnectTimer);
+        connectionManagerRef.current.reconnectTimer = null;
+      }
+    };
+  }, []);
 
   // Global Boss Key (老板键/防窥模式) hotkey listener (Alt + Shift + P) or Esc to close
   useEffect(() => {
@@ -93,17 +358,65 @@ export default function App() {
     };
   }, []);
 
-  const [notifications, setNotifications] = useState<Notification[]>([]);
+  const [notifications, setNotifications] = useState<Notification[]>(() => {
+    const uid = initialCachedUser?.uid;
+    return uid && localCacheRef.current.notificationsByUid[uid]
+      ? localCacheRef.current.notificationsByUid[uid]
+      : [];
+  });
   const [showNotifications, setShowNotifications] = useState(false);
 
-  // Sync user state changes to local storage for offline retrieval
+  const routeRef = React.useRef(route);
+  routeRef.current = route;
+  const userRef = React.useRef(user);
+  userRef.current = user;
+
+  // Sync user state changes to local storage, localCacheRef & queryCacheRef for offline & instant reload retrieval
   useEffect(() => {
     if (user) {
       safeLocalStorage.setItem('secret_reading_offline_user', JSON.stringify(user));
+      if (user.uid) {
+        localCacheRef.current.userProfiles[user.uid] = user;
+        queryCacheRef.current[`user_profile_${user.uid}`] = {
+          conditionsSig: stableSerialize({ table: 'users', uid: user.uid }),
+          data: user,
+          cachedAt: Date.now(),
+          expiresAt: Date.now() + 5 * 60 * 1000,
+        };
+      }
     } else {
       safeLocalStorage.removeItem('secret_reading_offline_user');
     }
   }, [user]);
+
+  // Keep user state in sync when Onboarding, Settings, or Profile updates the profile row
+  useEffect(() => {
+    const handleUserUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<{ uid?: string; patch?: Partial<AppUser> }>).detail;
+      if (!detail || !detail.uid || !detail.patch) return;
+      setUser((prev) => {
+        if (!prev || prev.uid !== detail.uid) return prev;
+        const merged = { ...prev, ...detail.patch };
+        if (typeof merged.autoBlurR18 === 'boolean' && getAutoBlurR18() !== merged.autoBlurR18) {
+          setAutoBlurR18(merged.autoBlurR18);
+        }
+        if (merged.uid) {
+          localCacheRef.current.userProfiles[merged.uid] = merged;
+          queryCacheRef.current[`user_profile_${merged.uid}`] = {
+            conditionsSig: stableSerialize({ table: 'users', uid: merged.uid }),
+            data: merged,
+            cachedAt: Date.now(),
+            expiresAt: Date.now() + 5 * 60 * 1000,
+          };
+        }
+        return merged;
+      });
+    };
+    window.addEventListener('yuhengge:user-updated', handleUserUpdated);
+    return () => {
+      window.removeEventListener('yuhengge:user-updated', handleUserUpdated);
+    };
+  }, []);
 
   useEffect(() => {
     if (route !== 'post-detail') {
@@ -111,77 +424,144 @@ export default function App() {
     }
   }, [route]);
 
-  const isCreatingProfileRef = React.useRef(false);
-  const bootstrapTimerRef = React.useRef<any>(null);
+  const dispatchSystemOrToastNotification = React.useCallback((notif: Notification) => {
+    if (localCacheRef.current.notifiedIds.has(notif.id)) return;
+    localCacheRef.current.notifiedIds.add(notif.id);
+    const diffMs = Date.now() - new Date(notif.createdAt).getTime();
+    if (notif.read || diffMs >= 15000) return;
 
-  // 1.2. Listen to real-time notifications when the user is authenticated
+    const title = notif.title || '您有新的消息';
+    const body = notif.body || '';
+    const icon = notif.senderAvatar || '/pwa-192x192.png';
+    const env = detectPlatformEnvironment();
+
+    if (env.isNativeApp) {
+      showAppToast(`${title}${body ? `：${body}` : ''}`, 'info');
+      return;
+    }
+
+    if (typeof window !== 'undefined' && 'Notification' in window && window.Notification.permission === 'granted') {
+      try {
+        new window.Notification(title, { body, icon });
+      } catch {
+        if ('serviceWorker' in navigator) {
+          navigator.serviceWorker.ready
+            .then((reg) => reg.showNotification(title, { body, icon }))
+            .catch(() => {});
+        }
+      }
+    }
+  }, []);
+
+  // 1.2. Initial fetch + lightweight Supabase Realtime subscription ONLY for `notifications`
   useEffect(() => {
-    if (!firebaseUser) {
+    const uid = user?.uid;
+    if (!uid) {
       setNotifications([]);
       return;
     }
 
-    const notifRef = collection(db, 'notifications');
-    const q = query(
-      notifRef,
-      where('recipientId', '==', firebaseUser.uid)
-    );
+    const cachedNotifs = localCacheRef.current.notificationsByUid[uid];
+    if (cachedNotifs) {
+      setNotifications((prev) => (isDeepEqual(prev, cachedNotifs) ? prev : cachedNotifs));
+    }
 
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const list: Notification[] = [];
-      snapshot.forEach((docSnap) => {
-        list.push({
-          id: docSnap.id,
-          ...docSnap.data()
-        } as Notification);
-      });
-      
-      // Sort locally in memory to avoid needing a composite index
-      list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-      setNotifications(list.slice(0, 50));
+    if (subscriptionsPaused) {
+      return;
+    }
 
-      // Trigger system desktop/PWA notifications safely (Capacitor Android WebView throws Illegal constructor on new Notification)
-      snapshot.docChanges().forEach((change) => {
-        if (change.type === 'added') {
-          const data = change.doc.data();
-          const diffMs = Date.now() - new Date(data.createdAt).getTime();
-          if (!data.read && diffMs < 15000) {
-            const title = data.title || '您有新的消息';
-            const body = data.body || '';
-            const icon = data.senderAvatar || '/pwa-192x192.png';
-            const env = detectPlatformEnvironment();
+    let disposed = false;
 
-            if (env.isNativeApp) {
-              showAppToast(`${title}${body ? `：${body}` : ''}`, 'info');
-              return;
-            }
+    const syncNotifications = async () => {
+      try {
+        const nextList = await supabaseDb.getUserNotifications(uid, 50);
+        if (disposed) return;
+        connectionManagerRef.current.retryCount = 0;
 
-            if (typeof window !== 'undefined' && 'Notification' in window && window.Notification.permission === 'granted') {
-              try {
-                new window.Notification(title, { body, icon });
-              } catch {
-                if ('serviceWorker' in navigator) {
-                  navigator.serviceWorker.ready
-                    .then((reg) => reg.showNotification(title, { body, icon }))
-                    .catch(() => {});
-                }
-              }
-            }
+        const cachedList = localCacheRef.current.notificationsByUid[uid];
+        if (!cachedList || !isDeepEqual(cachedList, nextList)) {
+          localCacheRef.current.notificationsByUid[uid] = nextList;
+          queryCacheRef.current[`notifications_${uid}`] = {
+            conditionsSig: stableSerialize({ table: 'notifications', recipientId: uid, limit: 50 }),
+            data: nextList,
+            cachedAt: Date.now(),
+            expiresAt: Date.now() + 2 * 60 * 1000,
+          };
+          setNotifications(nextList);
+        }
+        nextList.forEach((n) => localCacheRef.current.notifiedIds.add(n.id));
+      } catch (err) {
+        if (disposed) return;
+        if (isBackendNetworkOrTransientError(err)) {
+          pauseAndScheduleReconnect('notifications', err);
+        } else {
+          console.error('Loading notifications failed:', err);
+        }
+      }
+    };
+
+    void syncNotifications();
+
+    const channel = supabase
+      .channel(`notifications:${uid}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'notifications',
+          filter: `recipient_id=eq.${uid}`,
+        },
+        (payload) => {
+          if (disposed) return;
+          if (payload.eventType === 'INSERT' && payload.new) {
+            const incoming = supabaseDb.mapNotificationRowFromRealtime(payload.new as Record<string, any>);
+            dispatchSystemOrToastNotification(incoming);
+            setNotifications((prev) => {
+              const filtered = prev.filter((n) => n.id !== incoming.id);
+              const nextList = [incoming, ...filtered].slice(0, 50);
+              localCacheRef.current.notificationsByUid[uid] = nextList;
+              return nextList;
+            });
+          } else if (payload.eventType === 'UPDATE' && payload.new) {
+            const updated = supabaseDb.mapNotificationRowFromRealtime(payload.new as Record<string, any>);
+            setNotifications((prev) => {
+              const nextList = prev.map((n) => (n.id === updated.id ? updated : n));
+              localCacheRef.current.notificationsByUid[uid] = nextList;
+              return nextList;
+            });
+          } else if (payload.eventType === 'DELETE' && payload.old) {
+            const removedId = String((payload.old as Record<string, any>).id || '');
+            if (!removedId) return;
+            setNotifications((prev) => {
+              const nextList = prev.filter((n) => n.id !== removedId);
+              localCacheRef.current.notificationsByUid[uid] = nextList;
+              return nextList;
+            });
           }
+        }
+      )
+      .subscribe((status) => {
+        if (disposed) return;
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          pauseAndScheduleReconnect('notifications_realtime', new Error(`Realtime status: ${status}`));
         }
       });
 
-    }, (err) => {
-      console.error("Listening notifications failed:", err);
-    });
-
-    return () => unsubscribe();
-  }, [firebaseUser]);
+    return () => {
+      disposed = true;
+      void supabase.removeChannel(channel);
+    };
+  }, [user?.uid, subscriptionsPaused, subscriptionEpoch, pauseAndScheduleReconnect, dispatchSystemOrToastNotification]);
 
   const handleMarkAsRead = async (notifId: string) => {
     try {
-      const notifDocRef = doc(db, 'notifications', notifId);
-      await updateDoc(notifDocRef, { read: true });
+      setNotifications((prev) => {
+        const next = prev.map((n) => (n.id === notifId ? { ...n, read: true } : n));
+        if (user?.uid) localCacheRef.current.notificationsByUid[user.uid] = next;
+        return next;
+      });
+      await supabaseDb.markNotificationRead(notifId);
     } catch (err) {
       console.error("Failed to mark notification as read:", err);
     }
@@ -191,13 +571,13 @@ export default function App() {
     try {
       const unreadList = notifications.filter(n => !n.read);
       if (unreadList.length === 0) return;
-      
-      const batch = writeBatch(db);
-      unreadList.forEach(n => {
-        const docRef = doc(db, 'notifications', n.id);
-        batch.update(docRef, { read: true });
+
+      setNotifications((prev) => {
+        const next = prev.map((n) => ({ ...n, read: true }));
+        if (user?.uid) localCacheRef.current.notificationsByUid[user.uid] = next;
+        return next;
       });
-      await batch.commit();
+      await supabaseDb.markNotificationsReadRpc(unreadList.map((n) => n.id));
     } catch (err) {
       console.error("Failed to mark all as read:", err);
     }
@@ -206,22 +586,18 @@ export default function App() {
   const handleDeleteNotification = async (notifId: string, e: React.MouseEvent) => {
     e.stopPropagation();
     try {
-      const notifDocRef = doc(db, 'notifications', notifId);
-      // Wait, deleteDoc is not imported in App.tsx! We should import it, or use setDoc with empty or deleteDoc.
-      // Let's check imports in App.tsx. Currently we have setDoc, updateDoc.
-      // Wait, we can import deleteDoc, or use it if imported. Let's make sure deleteDoc is imported. Let's see the import.
-      // In line 3 we have: import { doc, onSnapshot, getDoc, setDoc, collection, query, where, orderBy, limit, updateDoc, writeBatch } from 'firebase/firestore';
-      // Let's edit the import to include deleteDoc too! Let's do that cleanly.
-      const batch = writeBatch(db);
-      const docRef = doc(db, 'notifications', notifId);
-      batch.delete(docRef);
-      await batch.commit();
+      setNotifications((prev) => {
+        const next = prev.filter((n) => n.id !== notifId);
+        if (user?.uid) localCacheRef.current.notificationsByUid[user.uid] = next;
+        return next;
+      });
+      await supabaseDb.deleteNotification(notifId);
     } catch (err) {
       console.error("Failed to delete notification:", err);
     }
   };
 
-  // Fail-safe timeout to unblock app loading screen if Firebase Auth or Firestore is slow or stuck
+  // Fail-safe timeout to unblock app loading screen if Supabase Auth or DB is slow or stuck
   useEffect(() => {
     const safetyTimer = setTimeout(() => {
       if (authLoading || profileLoading) {
@@ -229,24 +605,37 @@ export default function App() {
         setAuthLoading(false);
         setProfileLoading(false);
       }
-    }, 2500);
+    }, 3000);
 
     return () => clearTimeout(safetyTimer);
   }, [authLoading, profileLoading]);
 
-  // 1. Listen to Firebase authentication status
+  // 1. Handle OAuth callbacks (web redirect / popup closer / Capacitor deep link) & Supabase Auth session
   useEffect(() => {
-    let activeSnapshotUnsubscribe: (() => void) | null = null;
+    let disposed = false;
+    let deepLinkHandle: { remove: () => Promise<void> } | null = null;
 
-    const unsubscribe = onAuthStateChanged(auth, (fbUser) => {
-      // Unsubscribe from any previous profile snapshot listener to prevent leaks
-      if (activeSnapshotUnsubscribe) {
-        activeSnapshotUnsubscribe();
-        activeSnapshotUnsubscribe = null;
+    const applyAuthUser = (nextAuthUser: SupabaseAuthUser | null) => {
+      if (disposed) return;
+      const nextUid = nextAuthUser?.id || null;
+      if (activeAuthUidRef.current && activeAuthUidRef.current !== nextUid) {
+        // Account switched or signed out: purge caches & pending debounced writes to prevent cross-account residue
+        pendingSafeModeRef.current = null;
+        debouncedSyncSafeMode.cancel();
+        resetConnectionManager();
+        clearClientDataCache();
+        localCacheRef.current = {
+          userProfiles: {},
+          notificationsByUid: {},
+          notifiedIds: new Set<string>(),
+        };
+        queryCacheRef.current = {};
+        setNotifications([]);
       }
+      activeAuthUidRef.current = nextUid;
+      setAuthUser(nextAuthUser);
 
-      setFirebaseUser(fbUser);
-      if (!fbUser) {
+      if (!nextAuthUser) {
         setUser(null);
         const pathParts = window.location.pathname.split('/').filter(Boolean);
         const isSharedPostUrl = pathParts.length === 2 && /^\d{6}$/.test(pathParts[1]);
@@ -257,148 +646,255 @@ export default function App() {
         }
         setAuthLoading(false);
         setProfileLoading(false);
-        setFirestoreError(null);
-        isCreatingProfileRef.current = false;
-        if (bootstrapTimerRef.current) {
-          clearTimeout(bootstrapTimerRef.current);
-          bootstrapTimerRef.current = null;
-        }
+        setBackendError(null);
       } else {
-        // Feed user document from Firestore dynamically
-        setProfileLoading(true);
-        const userRef = doc(db, 'users', fbUser.uid);
+        // Hydrate immediately from localCacheRef, queryCacheRef, or matching-email offline profile
+        const nextEmail = (nextAuthUser.email || '').toLowerCase().trim();
+        const sameEmailExisting =
+          userRef.current &&
+          nextEmail &&
+          (userRef.current.email || '').toLowerCase().trim() === nextEmail
+            ? userRef.current
+            : null;
+        const profileQueryEntry = queryCacheRef.current[`user_profile_${nextAuthUser.id}`];
+        const queryCachedProfile =
+          profileQueryEntry && profileQueryEntry.expiresAt > Date.now()
+            ? (profileQueryEntry.data as AppUser)
+            : null;
+        const cachedUser =
+          localCacheRef.current.userProfiles[nextAuthUser.id] ||
+          queryCachedProfile ||
+          sameEmailExisting;
 
-        // Build temporary fallback profile so UI is never blocked if Firestore is slow
-        const emailVal = (fbUser.email || '').toLowerCase().trim();
-        const fallbackProfile: AppUser = {
-          firebaseUid: fbUser.uid,
-          email: emailVal,
-          username: fbUser.displayName || `读者_${fbUser.uid.slice(0, 6)}`,
-          birthday: '',
-          avatar: fbUser.photoURL || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80',
-          role: ['zhoyilee@gmail.com', 'junyit.luee11@gmail.com', 'omnige.noreply@gmail.com'].includes(emailVal) ? 'owner' : 'reader',
-          createdAt: new Date().toISOString(),
-          onboarded: true,
-        };
-
-        if (!user) {
-          setUser(fallbackProfile);
-        }
-        
-        // Listen in real-time to user profile changes
-        activeSnapshotUnsubscribe = onSnapshot(userRef, async (snapshot: any) => {
-          if (snapshot.exists()) {
-            const data = snapshot.data();
-            if (['zhoyilee@gmail.com', 'junyit.luee11@gmail.com', 'omnige.noreply@gmail.com'].includes(String(data.email || '').toLowerCase().trim()) && data.role !== 'owner') {
-              console.log("[Self-Correction] Owner role mismatch detected, restoring owner role in database...");
-              try {
-                await updateDoc(userRef, { role: 'owner' });
-              } catch (e) {
-                console.error("[Self-Correction] Restoring owner role failed:", e);
-              }
-            }
-            setUser({
-              ...data,
-            } as AppUser);
-            // Default logged-in navigation & smart redirect to pending shortId post if stored
-            const pendingShortId = safeSessionStorage.getItem('pending_redirect_short_id');
-            if (pendingShortId && /^\d{6}$/.test(pendingShortId)) {
-              safeSessionStorage.removeItem('pending_redirect_short_id');
-              const postsRef = collection(db, 'posts');
-              const q = query(postsRef, where('shortId', '==', pendingShortId));
-              getDocs(q).then((snap) => {
-                if (!snap.empty) {
-                  setSelectedPostId(snap.docs[0].id);
-                  setRoute('post-detail');
-                } else {
-                  setRoute('home');
-                }
-              }).catch(() => {
-                setRoute('home');
-              });
-            } else if (route === 'login' || route === 'register') {
-              setRoute('home');
-            }
-            setProfileLoading(false);
-            setAuthLoading(false);
-            setFirestoreError(null);
-          } else {
-            // Document does not exist yet; unblock loading UI immediately so app does not hang
-            setProfileLoading(false);
-            setAuthLoading(false);
-
-            if (snapshot.metadata.fromCache) {
-              console.log("[Auto-Bootstrap] Profile missing in local cache; holding for server verification...");
-              return;
-            }
-
-            if (isCreatingProfileRef.current) {
-              return;
-            }
-
-            isCreatingProfileRef.current = true;
-            console.warn("Firestore User profile document missing or creating...");
-
-            if (bootstrapTimerRef.current) {
-              clearTimeout(bootstrapTimerRef.current);
-            }
-
-            // Non-blocking auto-creation with deliberate delay
-            bootstrapTimerRef.current = setTimeout(async () => {
-              try {
-                if (auth.currentUser) {
-                  const isBootstrapOwner = ['zhoyilee@gmail.com', 'junyit.luee11@gmail.com', 'omnige.noreply@gmail.com'].includes(emailVal);
-                  const initialRole = isBootstrapOwner ? 'owner' : 'reader';
-                  const payload = {
-                    firebaseUid: fbUser.uid,
-                    email: emailVal,
-                    username: fbUser.displayName || `读者_${fbUser.uid.slice(0, 6)}`,
-                    birthday: '',
-                    avatar: fbUser.photoURL || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80',
-                    role: initialRole,
-                    createdAt: new Date().toISOString(),
-                    onboarded: false,
-                  };
-                  
-                  await setDoc(userRef, payload, { merge: true });
-                  console.log("[Auto-Bootstrap] Successfully initialized missing user profile in Firestore.");
-                }
-              } catch (bootstrapErr: any) {
-                isCreatingProfileRef.current = false;
-                const errMsg = bootstrapErr?.message || String(bootstrapErr);
-                if (errMsg.includes('offline') || errMsg.includes('client is offline')) {
-                  console.warn("Auto-bootstrap profile failed during delay (offline/buffered):", bootstrapErr);
-                } else {
-                  console.error("Auto-bootstrap profile failed during write:", bootstrapErr);
-                  setFirestoreError(`初始化用户配置失败: ${errMsg}`);
-                }
-              } finally {
-                setProfileLoading(false);
-                setAuthLoading(false);
-              }
-            }, 1000);
-          }
-        }, (err) => {
-          const errMsg = err?.message || String(err);
-          if (errMsg.includes('offline') || errMsg.includes('client is offline')) {
-            console.warn("Listening user's profile failed (offline):", err);
-          } else {
-            console.error("Listening user's profile failed:", err);
-          }
+        if (cachedUser) {
+          localCacheRef.current.userProfiles[nextAuthUser.id] = cachedUser;
+          localCacheRef.current.userProfiles[cachedUser.uid] = cachedUser;
+          setUser((prev) => (prev && isDeepEqual(prev, cachedUser) ? prev : cachedUser));
           setProfileLoading(false);
           setAuthLoading(false);
-          setFirestoreError(err.message || String(err));
-        });
-      }
-    });
-
-    return () => {
-      unsubscribe();
-      if (activeSnapshotUnsubscribe) {
-        activeSnapshotUnsubscribe();
+          if (routeRef.current === 'login' || routeRef.current === 'register') {
+            setRoute('home');
+          }
+        } else {
+          const fallbackProfile = buildFallbackProfileFromAuthUser(nextAuthUser);
+          setProfileLoading(true);
+          if (!userRef.current || userRef.current.uid !== nextAuthUser.id) {
+            setUser(fallbackProfile);
+          }
+        }
       }
     };
-  }, []);
+
+    const bootstrapSession = async () => {
+      try {
+        try {
+          if (Capacitor.isNativePlatform()) {
+            const launch = await CapacitorApp.getLaunchUrl().catch(() => null);
+            const launchUrl = launch?.url || '';
+            if (
+              launchUrl &&
+              (launchUrl.startsWith(NATIVE_OAUTH_REDIRECT_URL) ||
+                launchUrl.includes('auth-callback'))
+            ) {
+              await Browser.close().catch(() => {});
+              await exchangeOAuthCallbackUrl(launchUrl).catch((oauthErr) => {
+                console.warn('Cold-start native OAuth exchange failed:', oauthErr);
+              });
+            }
+          }
+        } catch {
+          // ignore non-native environments
+        }
+
+        const href = window.location.href;
+        const hasOAuthParams =
+          href.includes('code=') ||
+          href.includes('access_token=') ||
+          href.includes('error_description=');
+
+        if (hasOAuthParams) {
+          try {
+            await exchangeOAuthCallbackUrl(href);
+          } catch (oauthErr) {
+            console.warn('OAuth URL callback exchange failed:', oauthErr);
+          }
+
+          // Clean OAuth parameters from address bar
+          try {
+            const cleanUrl = `${window.location.pathname || '/'}`;
+            window.history.replaceState(window.history.state, '', cleanUrl);
+          } catch {
+            // ignore
+          }
+
+          // Notify opener window if this window is an OAuth popup
+          try {
+            if (typeof BroadcastChannel !== 'undefined') {
+              const ch = new BroadcastChannel('yuhengge-oauth');
+              ch.postMessage({ type: 'supabase-oauth-complete' });
+              ch.close();
+            }
+          } catch {
+            // ignore
+          }
+          if (window.opener && !window.opener.closed) {
+            try {
+              window.opener.postMessage({ type: 'supabase-oauth-complete' }, window.location.origin);
+            } catch {
+              // ignore
+            }
+            if (window.name === 'supabase_google_oauth') {
+              window.close();
+            }
+          }
+        }
+
+        const { data } = await supabase.auth.getSession();
+        applyAuthUser(data.session?.user ?? null);
+      } catch (err) {
+        console.warn('Supabase session bootstrap failed:', err);
+        setAuthLoading(false);
+      }
+    };
+
+    void bootstrapSession();
+
+    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
+      applyAuthUser(session?.user ?? null);
+    });
+
+    // Listen to Capacitor Android deep-link OAuth callbacks (com.secret.reading://auth-callback)
+    try {
+      if (Capacitor.isNativePlatform()) {
+        CapacitorApp.addListener('appUrlOpen', async (event) => {
+          const incomingUrl = event?.url || '';
+          if (
+            incomingUrl.startsWith(NATIVE_OAUTH_REDIRECT_URL) ||
+            incomingUrl.includes('auth-callback')
+          ) {
+            await Browser.close().catch(() => {});
+            try {
+              const session = await exchangeOAuthCallbackUrl(incomingUrl);
+              if (session?.user) {
+                applyAuthUser(session.user);
+              }
+            } catch (err) {
+              console.error('Native OAuth deep-link exchange failed:', err);
+              showAppToast('Google 登录回调解析失败，请重试。', 'error');
+            }
+          }
+        })
+          .then((handle) => {
+            if (disposed) {
+              void handle.remove();
+            } else {
+              deepLinkHandle = handle;
+            }
+          })
+          .catch(() => {});
+      }
+    } catch {
+      // ignore non-native environments
+    }
+
+    return () => {
+      disposed = true;
+      authListener.subscription.unsubscribe();
+      if (deepLinkHandle) {
+        void deepLinkHandle.remove();
+      }
+    };
+  }, [resetConnectionManager]);
+
+  // 1.1. Claim/create and fetch current user's PostgreSQL profile (cache-first, zero users Realtime)
+  useEffect(() => {
+    const uid = authUser?.id;
+    if (!uid || subscriptionsPaused) {
+      return;
+    }
+
+    let disposed = false;
+
+    const fetchOrClaimProfile = async () => {
+      try {
+        const nextUser = await runCachedQuery(
+          `user_profile_${uid}`,
+          { table: 'users', uid },
+          async () => await claimOrCreateUserProfile(),
+          { ttlMs: 5 * 60 * 1000, forceRefresh: true }
+        );
+        if (disposed) return;
+
+        connectionManagerRef.current.retryCount = 0;
+
+        const cachedProfile =
+          localCacheRef.current.userProfiles[nextUser.uid] ||
+          localCacheRef.current.userProfiles[uid];
+        if (
+          typeof nextUser.autoBlurR18 === 'boolean' &&
+          cachedProfile?.autoBlurR18 !== nextUser.autoBlurR18 &&
+          getAutoBlurR18() !== nextUser.autoBlurR18
+        ) {
+          setAutoBlurR18(nextUser.autoBlurR18);
+        }
+
+        if (!cachedProfile || !isDeepEqual(cachedProfile, nextUser)) {
+          localCacheRef.current.userProfiles[uid] = nextUser;
+          localCacheRef.current.userProfiles[nextUser.uid] = nextUser;
+          setUser(nextUser);
+        }
+
+        // Default logged-in navigation & smart redirect to pending shortId post if stored
+        const pendingShortId = safeSessionStorage.getItem('pending_redirect_short_id');
+        if (pendingShortId && /^\d{6}$/.test(pendingShortId)) {
+          safeSessionStorage.removeItem('pending_redirect_short_id');
+          runCachedQuery(
+            `post_shortId_${pendingShortId}`,
+            { table: 'posts', shortId: pendingShortId },
+            async () => await supabaseDb.getPostIdByShortId(pendingShortId),
+            { ttlMs: 5 * 60 * 1000 }
+          )
+            .then((matchedPostId) => {
+              if (matchedPostId) {
+                setSelectedPostId(matchedPostId);
+                setRoute('post-detail');
+              } else {
+                setRoute('home');
+              }
+            })
+            .catch(() => {
+              setRoute('home');
+            });
+        } else if (routeRef.current === 'login' || routeRef.current === 'register') {
+          setRoute('home');
+        }
+
+        setProfileLoading(false);
+        setAuthLoading(false);
+        setBackendError(null);
+      } catch (err: any) {
+        if (disposed) return;
+        setProfileLoading(false);
+        setAuthLoading(false);
+
+        if (isBackendNetworkOrTransientError(err)) {
+          pauseAndScheduleReconnect('user_profile', err);
+          if (localCacheRef.current.userProfiles[uid] || userRef.current?.uid === uid) {
+            return;
+          }
+        } else {
+          console.error('Claiming/loading user profile failed:', err);
+        }
+        setBackendError(err?.message || String(err));
+      }
+    };
+
+    void fetchOrClaimProfile();
+
+    return () => {
+      disposed = true;
+    };
+  }, [authUser?.id, subscriptionsPaused, subscriptionEpoch, pauseAndScheduleReconnect, runCachedQuery]);
 
   // Listen to custom event for inner author profile routing
   useEffect(() => {
@@ -436,19 +932,21 @@ export default function App() {
 
       if (targetShortId) {
         // If user is unauthenticated, save shortId to session storage and redirect to login
-        if (!firebaseUser) {
+        if (!authUser) {
           safeSessionStorage.setItem('pending_redirect_short_id', targetShortId);
           setRoute('login');
           return;
         }
 
         try {
-          const postsRef = collection(db, 'posts');
-          const q = query(postsRef, where('shortId', '==', targetShortId));
-          const snap = await getDocs(q);
-          if (!snap.empty) {
-            const matchedPostDoc = snap.docs[0];
-            setSelectedPostId(matchedPostDoc.id);
+          const matchedPostId = await runCachedQuery(
+            `post_shortId_${targetShortId}`,
+            { table: 'posts', shortId: targetShortId },
+            async () => await supabaseDb.getPostIdByShortId(targetShortId!),
+            { ttlMs: 5 * 60 * 1000 }
+          );
+          if (matchedPostId) {
+            setSelectedPostId(matchedPostId);
             setRoute('post-detail');
             safeSessionStorage.removeItem('pending_redirect_short_id');
           } else {
@@ -470,7 +968,7 @@ export default function App() {
       }
     };
     handleUrlRoute();
-  }, [authLoading, firebaseUser]);
+  }, [authLoading, authUser, runCachedQuery]);
 
   // Sync state changes with browser history and support popstate (Back/Forward buttons)
   useEffect(() => {
@@ -583,11 +1081,16 @@ export default function App() {
             ? pathParts[0]
             : null;
 
-      if (maybeShortId && firebaseUser) {
+      if (maybeShortId && authUser) {
         try {
-          const snap = await getDocs(query(collection(db, 'posts'), where('shortId', '==', maybeShortId)));
-          if (!snap.empty) {
-            setSelectedPostId(snap.docs[0].id);
+          const matchedPostId = await runCachedQuery(
+            `post_shortId_${maybeShortId}`,
+            { table: 'posts', shortId: maybeShortId },
+            async () => await supabaseDb.getPostIdByShortId(maybeShortId),
+            { ttlMs: 5 * 60 * 1000 }
+          );
+          if (matchedPostId) {
+            setSelectedPostId(matchedPostId);
             setRoute('post-detail');
             return;
           }
@@ -596,12 +1099,12 @@ export default function App() {
         }
       }
 
-      setRoute(firebaseUser ? 'home' : 'login');
+      setRoute(authUser ? 'home' : 'login');
     };
 
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, [firebaseUser]);
+  }, [authUser, runCachedQuery]);
 
   const handleSelectAuthor = (authorId: string) => {
     setPrevRoute(route);
@@ -693,7 +1196,7 @@ export default function App() {
     showNotifications,
     isMobileMenuOpen,
     isFocusMode,
-    hasUser: Boolean(firebaseUser),
+    hasUser: Boolean(authUser),
   });
 
   useEffect(() => {
@@ -707,7 +1210,7 @@ export default function App() {
       showNotifications,
       isMobileMenuOpen,
       isFocusMode,
-      hasUser: Boolean(firebaseUser),
+      hasUser: Boolean(authUser),
     };
   }, [
     route,
@@ -719,7 +1222,7 @@ export default function App() {
     showNotifications,
     isMobileMenuOpen,
     isFocusMode,
-    firebaseUser,
+    authUser,
   ]);
 
   // Handle Capacitor Android hardware back button / gesture navigation
@@ -831,26 +1334,81 @@ export default function App() {
     };
   }, []);
 
+  const pendingSafeModeRef = React.useRef<{ uid: string; payload: Record<string, unknown> } | null>(null);
+
+  const debouncedSyncSafeMode = React.useMemo(
+    () =>
+      debounce(() => {
+        const pending = pendingSafeModeRef.current;
+        pendingSafeModeRef.current = null;
+        if (!pending || !pending.uid || pending.uid.startsWith('mock-') || isQuotaPaused()) return;
+        if (activeAuthUidRef.current && activeAuthUidRef.current !== pending.uid) return;
+        supabaseDb.updateUser(pending.uid, pending.payload as Partial<AppUser>).catch((err) => {
+          if (isSupabaseTransientOrRateLimitError(err)) {
+            markQuotaPaused(false);
+            return;
+          }
+          console.warn('Failed to persist Safe Mode settings to Supabase:', err);
+        });
+      }, 800),
+    []
+  );
+
+  useEffect(() => {
+    const flushSafeModeIfValid = () => {
+      const pending = pendingSafeModeRef.current;
+      if (
+        pending &&
+        userRef.current?.uid === pending.uid &&
+        (!activeAuthUidRef.current || activeAuthUidRef.current === pending.uid)
+      ) {
+        debouncedSyncSafeMode.flush();
+      } else {
+        pendingSafeModeRef.current = null;
+        debouncedSyncSafeMode.cancel();
+      }
+    };
+
+    const handlePageHide = () => flushSafeModeIfValid();
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
+
+    return () => {
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handlePageHide);
+      flushSafeModeIfValid();
+    };
+  }, [debouncedSyncSafeMode]);
+
   const handleLogout = async () => {
+    pendingSafeModeRef.current = null;
+    debouncedSyncSafeMode.cancel();
+    resetConnectionManager();
+    activeAuthUidRef.current = null;
     setAuthLoading(true);
     
-    // 1. Perform Firebase client signOut (and native Capacitor session signOut if applicable)
+    // 1. Perform Supabase Auth signOut
     try {
-      if (Capacitor.isNativePlatform()) {
-        await FirebaseAuthentication.signOut().catch(() => {});
-      }
-      await signOut(auth);
+      await supabase.auth.signOut();
     } catch (err) {
-      console.error("Firebase sign out error:", err);
+      console.error("Supabase sign out error:", err);
     }
 
-    // 2. Clear standard memory states
+    // 2. Clear standard memory states, localCacheRef, queryCacheRef & client cache
+    clearClientDataCache();
+    localCacheRef.current = {
+      userProfiles: {},
+      notificationsByUid: {},
+      notifiedIds: new Set<string>(),
+    };
+    queryCacheRef.current = {};
+    setNotifications([]);
     setUser(null);
-    setFirebaseUser(null);
+    setAuthUser(null);
     setSelectedPostId(null);
     setEditingPostId(null);
     
-    // 3. Clear localStorage and sessionStorage entirely to purge active states
+    // 3. Clear localStorage and sessionStorage entirely to purge active states (including sb-* tokens)
     try {
       safeLocalStorage.clear();
       safeSessionStorage.clear();
@@ -858,35 +1416,21 @@ export default function App() {
       console.error("Error clearing local/session storage:", storageErr);
     }
 
-    // 4. Forcefully purge IndexedDB databases (especially Firebase & Firestore persistence)
+    // 4. Purge any residual IndexedDB databases
     try {
       if (window.indexedDB && typeof window.indexedDB.databases === 'function') {
         const dbs = await window.indexedDB.databases();
         for (const dbInfo of dbs) {
           if (dbInfo.name) {
-            console.log(`Deleting IndexedDB database: ${dbInfo.name}`);
             window.indexedDB.deleteDatabase(dbInfo.name);
           }
-        }
-      } else if (window.indexedDB) {
-        // Fallback for browsers or clients without window.indexedDB.databases support
-        window.indexedDB.deleteDatabase('firebaseLocalStorageDb');
-        const candidateNames = Array.from(
-          new Set([
-            `firestore/[DEFAULT]/${FIRESTORE_PROJECT_ID}/${FIRESTORE_DATABASE_ID}`,
-            `firestore/[DEFAULT]/${FIRESTORE_PROJECT_ID}/main`,
-            `firestore/[DEFAULT]/${FIRESTORE_PROJECT_ID}`,
-          ])
-        );
-        for (const dbName of candidateNames) {
-          window.indexedDB.deleteDatabase(dbName);
         }
       }
     } catch (idbErr) {
       console.error("Error purging IndexedDB databases:", idbErr);
     }
     
-    // 5. Navigate softly to the clean login screen and fully reload to wipe any remaining contexts
+    // 5. Navigate softly to the clean login screen and reload to wipe any remaining contexts
     setRoute('login');
     setAuthLoading(false);
     window.location.reload();
@@ -906,29 +1450,83 @@ export default function App() {
     setRoute('write');
   };
 
+  const handleActivateSafeMode = React.useCallback(() => {
+    triggerSafeModeReset();
+    setIsBossMode(false);
+    setShowNotifications(false);
+    setIsMobileMenuOpen(false);
+    setIsFocusMode(false);
+
+    if (user) {
+      const needsFilterUpdate = user.filterR18 !== true;
+      const needsAutoBlurUpdate = user.autoBlurR18 !== true;
+      if (needsFilterUpdate || needsAutoBlurUpdate) {
+        setUser((prev) =>
+          prev ? { ...prev, filterR18: true, autoBlurR18: true } : prev
+        );
+        try {
+          mongoClient.saveUserSettings(user.uid, {
+            username: user.username,
+            avatar: user.avatar,
+            email: user.email,
+            role: user.role,
+            filterR18: true,
+          });
+        } catch {
+          // Ignore local mongo mirror failures
+        }
+        if (user.uid && !user.uid.startsWith('mock-')) {
+          const existingPayload =
+            pendingSafeModeRef.current && pendingSafeModeRef.current.uid === user.uid
+              ? pendingSafeModeRef.current.payload
+              : {};
+          pendingSafeModeRef.current = {
+            uid: user.uid,
+            payload: { ...existingPayload, filterR18: true, autoBlurR18: true },
+          };
+          debouncedSyncSafeMode();
+        }
+      }
+    }
+
+    if (route === 'write') {
+      showAppToast('已开启安全模式，R18 内容已隐藏保护（当前编辑内容已保留）', 'success');
+      return;
+    }
+
+    if (route === 'post-detail' && activePostMeta?.id === selectedPostId && activePostMeta?.isR18) {
+      setSelectedPostId(null);
+      setRoute('home');
+      showAppToast('已开启一键安全模式，已退出 R18 详情并恢复保护视图', 'success');
+      return;
+    }
+
+    showAppToast('已开启一键安全模式，R18 内容已隐藏并恢复保护', 'success');
+  }, [user, route, activePostMeta, selectedPostId]);
+
   // Rendering screen based on state
   const renderContent = () => {
-    if (firestoreError) {
+    if (backendError) {
       return (
-        <div className="max-w-2xl mx-auto px-4 py-12" id="firestore-offline-troubleshooter">
+        <div className="max-w-2xl mx-auto px-4 py-12" id="supabase-offline-troubleshooter">
           <div className="bg-white rounded-3xl p-8 border border-amber-100 shadow-md space-y-6">
             <div className="flex items-start gap-4">
               <div className="p-3 bg-amber-50 rounded-2xl text-amber-600">
                 <Shield className="h-6 w-6" />
               </div>
               <div>
-                <h3 className="text-xl font-bold text-gray-900">Firestore 数据库连接受阻</h3>
+                <h3 className="text-xl font-bold text-gray-900">Supabase 云端数据库连接受阻</h3>
                 <p className="text-xs font-semibold text-amber-600 mt-1 uppercase tracking-wider font-mono">
-                  Error Code: Client Offline / Network Blocked
+                  Error Code: Client Offline / RLS or Schema Pending
                 </p>
               </div>
             </div>
 
             <div className="text-sm text-gray-600 space-y-3 leading-relaxed">
               <p>
-                已成功通过 Google 账户验证，但在向您的 Firebase Firestore 数据库获取或注册个人轮廓时失败。返回的错误信息为：<br />
+                已通过 Google 账户验证，但在向 Supabase PostgreSQL 获取或认领个人档案时返回异常：<br />
                 <code className="block bg-gray-50 border border-gray-100 p-2.5 rounded-lg text-xs font-mono text-rose-600 font-bold overflow-x-auto my-2">
-                  {firestoreError}
+                  {backendError}
                 </code>
               </p>
               
@@ -936,19 +1534,16 @@ export default function App() {
                 <h4 className="font-bold text-gray-900">🛠️ 解决此问题的核心自查步骤：</h4>
                 <ol className="list-decimal list-inside space-y-3 text-xs text-gray-500 font-medium">
                   <li>
-                    <strong className="text-gray-800">确认已在 Firebase 项目中开通 Cloud Firestore：</strong><br />
-                    进入 <a href="https://console.firebase.google.com/" target="_blank" rel="noopener noreferrer" className="text-indigo-600 hover:underline">Firebase Console</a> ➔ 选中您的项目 <span className="font-mono bg-zinc-100 px-1 py-0.5 rounded text-zinc-800 font-bold">{FIRESTORE_PROJECT_ID}</span> ➔ 点击左侧“Firestore Database” ➔ 确认已创建并启用数据库 <span className="font-mono bg-zinc-100 px-1 py-0.5 rounded text-zinc-800 font-bold">{FIRESTORE_DATABASE_ID}</span>。
+                    <strong className="text-gray-800">确认已在 Supabase SQL Editor 执行建表脚本：</strong><br />
+                    进入 <a href={`https://supabase.com/dashboard/project/${SUPABASE_PROJECT_REF}/sql/new`} target="_blank" rel="noopener noreferrer" className="text-indigo-600 hover:underline">Supabase Dashboard</a> ➔ SQL Editor ➔ 粘贴并运行仓库根目录的 <span className="font-mono bg-zinc-100 px-1 py-0.5 rounded text-zinc-800 font-bold">supabase/schema.sql</span>（包含表结构、RLS 策略及 <span className="font-mono">claim_or_create_user_profile</span> 函数）。
                   </li>
                   <li>
-                    <strong className="text-gray-800">检查安全规则 (Rules) 是否处于拒绝状态：</strong><br />
-                    点击 Firestore 里的 “Rules” 标签，确保没有被全盘拒绝。测试及轻量开发时，您可以临时配置为：<br />
-                    <code className="block bg-zinc-50 p-2 rounded text-[11px] font-mono mt-1 text-gray-600 border border-zinc-100 leading-normal">
-                      {"rules_version = '2';\nservice cloud.firestore {\n  match /databases/{database}/documents {\n    match /{document=**} {\n      allow read, write: if request.auth != null;\n    }\n  }\n}"}
-                    </code>
+                    <strong className="text-gray-800">确认 Auth URL Configuration 回调白名单已配置：</strong><br />
+                    在 Authentication ➔ URL Configuration ➔ Redirect URLs 中添加当前域 <span className="font-mono bg-zinc-100 px-1 py-0.5 rounded text-zinc-800 font-bold">{window.location.origin}/**</span>、<span className="font-mono bg-zinc-100 px-1 py-0.5 rounded text-zinc-800 font-bold">https://yuhengge.vercel.app/**</span> 与 <span className="font-mono bg-zinc-100 px-1 py-0.5 rounded text-zinc-800 font-bold">com.secret.reading://auth-callback</span>。
                   </li>
                   <li>
-                    <strong className="text-gray-800">核对 Authorized Domains (授权域名)：</strong><br />
-                    在 Firebase Console ➔ <strong>Authentication</strong> ➔ <strong>Settings</strong> ➔ <strong>Authorized domains</strong> 下，确保将当前所在的域名 <span className="font-mono bg-zinc-100 px-1 py-0.5 rounded text-zinc-800 font-bold">{window.location.hostname}</span> 与 <span className="font-mono bg-zinc-100 px-1 py-0.5 rounded text-zinc-800 font-bold">yuhengge.vercel.app</span> 添加进去。
+                    <strong className="text-gray-800">检查 Google Provider 是否启用：</strong><br />
+                    在 Authentication ➔ Providers ➔ Google 中开启并填写 Google Client ID / Secret。
                   </li>
                 </ol>
               </div>
@@ -957,14 +1552,9 @@ export default function App() {
             <div className="flex flex-col sm:flex-row gap-3 pt-4 border-t border-gray-100">
               <button
                 onClick={() => {
-                  setFirestoreError(null);
-                  setAuthLoading(true);
-                  // Quick reload trick for profile watcher
-                  const currentFbUser = firebaseUser;
-                  setFirebaseUser(null);
-                  setTimeout(() => {
-                    setFirebaseUser(currentFbUser);
-                  }, 100);
+                  setBackendError(null);
+                  resetConnectionManager();
+                  setSubscriptionEpoch((n) => n + 1);
                 }}
                 className="flex-1 py-3 px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-2xl text-xs transition-all shadow-sm shadow-indigo-600/15 flex items-center justify-center gap-2 cursor-pointer"
               >
@@ -973,18 +1563,20 @@ export default function App() {
               
               <button
                 onClick={() => {
-                  // Bypass with elegant local sandbox mock user
+                  const emailVal = (authUser?.email || 'zhoyilee@gmail.com').toLowerCase().trim();
+                  const meta = (authUser?.user_metadata || {}) as Record<string, unknown>;
                   const mockDevUser: AppUser = {
-                    firebaseUid: firebaseUser?.uid || 'mock-admin-uid',
-                    email: firebaseUser?.email || 'zhoyilee@gmail.com',
-                    username: firebaseUser?.displayName || '特邀体验官 (本地沙盒)',
+                    uid: authUser?.id || 'mock-admin-uid',
+                    email: emailVal,
+                    username: String(meta.full_name || meta.name || '特邀体验官 (本地沙盒)'),
                     birthday: '2026-06-22',
-                    avatar: firebaseUser?.photoURL || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80',
-                    role: (firebaseUser?.email || '').toLowerCase().trim() === 'zhoyilee@gmail.com' ? 'owner' : 'reader',
-                    createdAt: new Date().toISOString()
+                    avatar: String(meta.avatar_url || meta.picture || DEFAULT_AVATAR_URL),
+                    role: isBootstrapOwnerEmail(emailVal) ? 'owner' : 'reader',
+                    createdAt: new Date().toISOString(),
+                    onboarded: true,
                   };
                   setUser(mockDevUser);
-                  setFirestoreError(null);
+                  setBackendError(null);
                   setProfileLoading(false);
                   setAuthLoading(false);
                   setRoute('home');
@@ -1057,7 +1649,7 @@ export default function App() {
       case 'register':
         return <Register onNavigate={setRoute} onSuccess={handleAuthSuccess} />;
       case 'home':
-        return <Home user={user} onNavigate={setRoute} onSelectPost={handleSelectPost} onSelectAuthor={handleSelectAuthor} />;
+        return <Home user={user} onNavigate={setRoute} onSelectPost={handleSelectPost} onSelectAuthor={handleSelectAuthor} queryWithCache={runCachedQuery} />;
       case 'write':
         return <Write user={user} draftId={editingPostId} onNavigate={setRoute} />;
       case 'post-detail':
@@ -1076,6 +1668,7 @@ export default function App() {
             onSelectAuthor={handleSelectAuthor}
             isFocusMode={isFocusMode}
             onToggleFocusMode={setIsFocusMode}
+            onPostLoaded={setActivePostMeta}
           />
         );
       case 'author-profile':
@@ -1131,7 +1724,7 @@ export default function App() {
       case 'messages':
         return <Messages user={user} onNavigate={setRoute} recipientId={activeMessageUserId} />;
       default:
-        return <Home user={user} onNavigate={setRoute} onSelectPost={handleSelectPost} onSelectAuthor={handleSelectAuthor} />;
+        return <Home user={user} onNavigate={setRoute} onSelectPost={handleSelectPost} onSelectAuthor={handleSelectAuthor} queryWithCache={runCachedQuery} />;
     }
   };
 
@@ -1226,6 +1819,33 @@ export default function App() {
                 onClick={() => setShowDownloadModal(true)}
                 className="hidden lg:inline-flex whitespace-nowrap shrink-0"
               />
+
+              {/* One-Click Safe Mode Quick Control */}
+              {(() => {
+                const isSafeModeOn = user.filterR18 !== false;
+                return (
+                  <button
+                    type="button"
+                    onClick={handleActivateSafeMode}
+                    title={
+                      isSafeModeOn
+                        ? '安全模式已启用（点击可立即重置所有 R18 遮罩）'
+                        : '点击一键开启安全模式：隐藏 R18 内容并恢复模糊遮罩'
+                    }
+                    className={`inline-flex items-center justify-center gap-1.5 min-h-[40px] px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 border transition-all cursor-pointer ${
+                      isSafeModeOn
+                        ? 'bg-emerald-50/80 text-emerald-700 border-emerald-200/70 hover:bg-emerald-100/80'
+                        : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100 shadow-2xs'
+                    }`}
+                    id="quick-safe-mode-btn"
+                  >
+                    <ShieldCheck className="h-4 w-4 shrink-0" />
+                    <span className="hidden min-[380px]:inline">
+                      {isSafeModeOn ? '安全模式' : '一键安全'}
+                    </span>
+                  </button>
+                );
+              })()}
 
               {/* Notification Bell with Badge */}
               <div className="relative">
@@ -1551,6 +2171,24 @@ export default function App() {
                   <div className="h-px bg-gray-100 my-3"></div>
 
                   <button
+                    type="button"
+                    onClick={handleActivateSafeMode}
+                    className={`w-full flex items-center justify-between gap-3 px-4 py-3 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                      user.filterR18 !== false
+                        ? 'bg-emerald-50/80 text-emerald-700 border-emerald-200/70 hover:bg-emerald-100/80'
+                        : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                    }`}
+                  >
+                    <span className="flex items-center gap-3">
+                      <ShieldCheck className="h-4.5 w-4.5 shrink-0" />
+                      <span>{user.filterR18 !== false ? '安全模式（保护中）' : '一键开启安全模式'}</span>
+                    </span>
+                    <span className="text-[10px] font-semibold opacity-80">
+                      {user.filterR18 !== false ? '重置遮罩' : '立即隐藏'}
+                    </span>
+                  </button>
+
+                  <button
                     onClick={() => { setRoute('settings'); }}
                     className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl text-xs font-bold transition-all cursor-pointer ${route === 'settings' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-600 hover:bg-gray-50'}`}
                   >
@@ -1655,7 +2293,7 @@ export default function App() {
               </div>
               
               <p className="text-sm text-gray-500 mb-6 leading-relaxed" id="logout-modal-desc">
-                您确定要安全退出当前阅读账号吗？此操作将妥善关闭当前的 Firebase 回话并跳转回至登录界面。
+                您确定要安全退出当前阅读账号吗？此操作将妥善关闭当前的登录会话并跳转回至登录界面。
               </p>
               
               <div className="flex gap-3">

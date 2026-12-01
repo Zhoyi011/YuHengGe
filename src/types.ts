@@ -1,5 +1,5 @@
 export interface AppUser {
-  firebaseUid: string;
+  uid: string;
   email: string;
   username: string;
   birthday?: string;
@@ -8,6 +8,7 @@ export interface AppUser {
   createdAt: string;
   onboarded?: boolean;
   filterR18?: boolean;
+  autoBlurR18?: boolean;
   status?: 'active' | 'frozen';
   level?: 'normal' | 'signed' | 'vip'; // Author contracts levels
   updatePlan?: string; // Author update plan / schedule
@@ -70,6 +71,7 @@ export interface Post {
   seriesId?: string; // Associated Series ID
   seriesTitle?: string; // Associated Series Title
   seriesOrder?: number; // Order index within the series
+  minLevel?: number; // Minimum reader level required
 }
 
 export interface Follow {
@@ -89,7 +91,7 @@ export interface Notification {
   senderId: string;
   senderName: string;
   senderAvatar?: string;
-  type: 'new_post' | 'follow' | 'like' | 'system';
+  type: 'new_post' | 'follow' | 'like' | 'system' | 'private_message';
   title: string;
   body: string;
   postId?: string;
@@ -104,8 +106,12 @@ export interface Bookmark {
   postId: string;
   postTitle: string;
   authorName: string;
+  postAuthor?: string;
   coverImage?: string;
+  postCover?: string;
   state: 'want' | 'reading' | 'read'; // 想读 / 在读 / 已读
+  status?: 'want' | 'reading' | 'read';
+  isR18?: boolean;
   progress: number; // Reading progress %
   updatedAt: string;
 }
@@ -117,6 +123,7 @@ export interface HistoryItem {
   postTitle: string;
   authorName: string;
   coverImage?: string;
+  isR18?: boolean;
   progress: number; // scroll progress percentage
   updatedAt: string;
 }
@@ -160,6 +167,7 @@ export interface AuthorApplication {
   bio: string;
   sampleContent: string;
   status: 'pending' | 'approved' | 'rejected';
+  rejectReason?: string;
   createdAt: string;
 }
 
@@ -178,7 +186,11 @@ export interface Message {
   senderAvatar?: string;
   recipientId: string;
   recipientName: string;
-  content: string;
+  recipientAvatar?: string;
+  body?: string;
+  content?: string;
+  read?: boolean;
+  isSilent?: boolean;
   createdAt: string;
 }
 

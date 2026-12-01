@@ -1,9 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import { collection, query, where, getDocs, addDoc, doc, updateDoc, arrayUnion, arrayRemove, increment, onSnapshot } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
-import { AppUser, Booklist, Post, Bookmark } from '../types';
-import { Plus, Search, BookOpen, Heart, User, Calendar, Trash2, Check, X, Bookmark as BookmarkIcon, List, Sparkles, ChevronRight } from 'lucide-react';
+import * as supabaseDb from '../lib/supabaseDb';
+import { AppUser, Booklist, Post } from '../types';
+import { Plus, Search, BookOpen, Heart, User, Calendar, Check, X, Sparkles, ChevronRight } from 'lucide-react';
 import { showAppToast } from '../utils/toast';
+import { getCachedBooklists, getCachedPublishedPostsPool, setCachedBooklists } from '../utils/dataCache';
 
 interface BooklistsSectionProps {
   user: AppUser | null;
@@ -24,51 +24,48 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
   const [availablePosts, setAvailablePosts] = useState<Post[]>([]);
   const [postSearch, setPostSearch] = useState('');
   
-  // Load booklists
+  // Load booklists from TTL cache (bounded)
   useEffect(() => {
+    let cancelled = false;
     setLoading(true);
-    const booklistsRef = collection(db, 'booklists');
-    let q = query(booklistsRef);
+    getCachedBooklists(user?.uid, personalOnly)
+      .then((loaded) => {
+        if (!cancelled) {
+          setBooklists(loaded);
+        }
+      })
+      .catch((err) => {
+        console.warn("Failed to load booklists:", err);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
 
-    if (personalOnly && user) {
-      q = query(booklistsRef, where('userId', '==', user.firebaseUid));
-    }
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid, personalOnly]);
 
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const loaded = snapshot.docs.map(docSnap => ({
-        id: docSnap.id,
-        ...docSnap.data()
-      })) as Booklist[];
-      
-      // Sort by likes, then date
-      loaded.sort((a, b) => (b.likes || 0) - (a.likes || 0) || new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-      setBooklists(loaded);
-      setLoading(false);
-    }, (err) => {
-      console.warn("Failed to load booklists from Firestore:", err);
-      setLoading(false);
-    });
-
-    return () => unsubscribe();
-  }, [user, personalOnly]);
-
-  // Load available posts for selection
+  // Load available posts for selection from shared cache
   useEffect(() => {
     if (!isCreating) return;
+    let cancelled = false;
 
-    const loadPosts = async () => {
-      try {
-        const postsRef = collection(db, 'posts');
-        const q = query(postsRef, where('status', '==', 'published'));
-        const snap = await getDocs(q);
-        const posts = snap.docs.map(d => ({ id: d.id, ...d.data() })) as Post[];
-        setAvailablePosts(posts);
-      } catch (err) {
+    getCachedPublishedPostsPool()
+      .then((posts) => {
+        if (!cancelled) {
+          setAvailablePosts(posts);
+        }
+      })
+      .catch((err) => {
         console.warn("Failed to load available posts for booklist creation:", err);
-      }
-    };
+      });
 
-    loadPosts();
+    return () => {
+      cancelled = true;
+    };
   }, [isCreating]);
 
   // Toggle post selection
@@ -104,8 +101,8 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
         };
       });
 
-      const payload: Omit<Booklist, 'id'> = {
-        userId: user.firebaseUid,
+      const createdBooklist = await supabaseDb.createBooklist({
+        userId: user.uid,
         username: user.username,
         userAvatar: user.avatar || '',
         title: newTitle.trim(),
@@ -115,9 +112,13 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
         likes: 0,
         likers: [],
         createdAt: new Date().toISOString()
-      };
+      });
 
-      await addDoc(collection(db, 'booklists'), payload);
+      setBooklists((prev) => {
+        const next = [createdBooklist, ...prev];
+        setCachedBooklists(next, user.uid, personalOnly);
+        return next;
+      });
       showAppToast("书单创建成功！已向社区公开分享 ✨", "success");
       
       // Reset
@@ -131,28 +132,29 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
     }
   };
 
-  // Like / Unlike booklist
-  const handleLikeBooklist = async (booklistId: string, currentLikers: string[] = []) => {
+  // Like / Unlike booklist via atomic RPC
+  const handleLikeBooklist = async (booklistId: string) => {
     if (!user) {
       showAppToast("请登录后再点赞推荐书单。", "warning");
       return;
     }
 
     try {
-      const docRef = doc(db, 'booklists', booklistId);
-      const isLiking = !currentLikers.includes(user.firebaseUid);
+      const res = await supabaseDb.toggleBooklistLikeRpc(booklistId);
 
-      if (isLiking) {
-        await updateDoc(docRef, {
-          likes: increment(1),
-          likers: arrayUnion(user.firebaseUid)
-        });
-      } else {
-        await updateDoc(docRef, {
-          likes: increment(-1),
-          likers: arrayRemove(user.firebaseUid)
-        });
-      }
+      setBooklists((prev) => {
+        const next = prev.map((b) =>
+          b.id === booklistId
+            ? {
+                ...b,
+                likes: res.likes,
+                likers: res.likers,
+              }
+            : b
+        );
+        setCachedBooklists(next, user.uid, personalOnly);
+        return next;
+      });
     } catch (err: any) {
       console.error("Failed to like booklist:", err);
       showAppToast("操作失败: " + (err?.message || "网络异常，请重试"), "error");
@@ -327,7 +329,7 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-left">
           {filteredBooklists.map((booklist) => {
-            const hasLiked = user && booklist.likers?.includes(user.firebaseUid);
+            const hasLiked = user && booklist.likers?.includes(user.uid);
             return (
               <div
                 key={booklist.id}
@@ -352,7 +354,7 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
                     </div>
                     
                     <button
-                      onClick={() => handleLikeBooklist(booklist.id, booklist.likers)}
+                      onClick={() => handleLikeBooklist(booklist.id)}
                       className={`px-2.5 py-1 rounded-lg text-[10px] font-black border transition-all flex items-center gap-1 shrink-0 ${
                         hasLiked
                           ? 'bg-rose-50 text-rose-600 border-rose-200'

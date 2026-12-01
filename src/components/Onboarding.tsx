@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
-import { doc, updateDoc } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import * as supabaseDb from '../lib/supabaseDb';
 import { AppUser } from '../types';
 import ImageUploader from './ImageUploader';
 import { 
@@ -36,7 +35,7 @@ export default function Onboarding({ user, onComplete }: OnboardingProps) {
   const [step, setStep] = useState(1);
   const totalSteps = 3;
 
-  // Profile Form States initialized with existing firebase SSO details if available
+  // Profile Form States initialized with existing SSO details if available
   const [username, setUsername] = useState(user.username || '');
   const [birthday, setBirthday] = useState(user.birthday || '');
   const [filterR18, setFilterR18] = useState<boolean>(user.filterR18 !== false); // default true (filter enabled)
@@ -77,21 +76,18 @@ export default function Onboarding({ user, onComplete }: OnboardingProps) {
     setError(null);
 
     try {
-      // 1. Sync profile updates directly to FireStore
-      const userRef = doc(db, 'users', user.firebaseUid);
-      const updatePayload = {
+      // 1. Sync profile updates to Supabase PostgreSQL
+      await supabaseDb.updateUser(user.uid, {
         username: username.trim(),
         birthday: birthday || '',
         avatar: avatar,
         filterR18: filterR18,
-        onboarded: true, // Mark user as fully onboarded
-      };
+        onboarded: true,
+      });
 
-      await updateDoc(userRef, updatePayload);
-
-      // 2. Refresh local client-simulated MongoDB cluster as well to ensure parity
+      // 2. Refresh local mirror to ensure parity
       try {
-        mongoClient.saveUserSettings(user.firebaseUid, {
+        mongoClient.saveUserSettings(user.uid, {
           username: username.trim(),
           birthday: birthday,
           avatar: avatar,
@@ -107,7 +103,6 @@ export default function Onboarding({ user, onComplete }: OnboardingProps) {
     } catch (err: any) {
       console.error("Failed to complete onboarding profile setup:", err);
       setError("保存您的首选配置失败，请检校后重试：" + (err.message || String(err)));
-      handleFirestoreError(err, OperationType.WRITE, `users/${user.firebaseUid}`);
     } finally {
       setLoading(false);
     }
@@ -174,7 +169,7 @@ export default function Onboarding({ user, onComplete }: OnboardingProps) {
                 <div className="space-y-1">
                   <h4 className="text-xs font-bold text-gray-800">本地双模融合数据库</h4>
                   <p className="text-[11px] leading-relaxed text-gray-400">
-                    整合了 Cloud Firestore 的高可靠性云服务与本地模拟沙盒双层备份。离线或网速恶劣下，仍支持无损缓存及自动本地排序。
+                    整合了 Supabase PostgreSQL 的高可靠性云服务与本地沙盒双层备份。离线或网速恶劣下，仍支持无损缓存及自动本地排序。
                   </p>
                 </div>
               </div>

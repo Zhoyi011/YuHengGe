@@ -27,7 +27,7 @@ export default function SeriesDirectory({
 
   if (chapters.length === 0) return null;
 
-  const isR18FilterActive = Boolean(user && user.filterR18 === true);
+  const isR18FilterActive = user?.filterR18 !== false;
   const hasR18Chapters = chapters.some(ch => ch.isR18);
   const hiddenR18Count = isR18FilterActive ? chapters.filter(ch => ch.isR18).length : 0;
 

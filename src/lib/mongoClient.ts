@@ -5,7 +5,7 @@
 
 export interface MongoUserDoc {
   _id: string; // MongoDB ObjectId format
-  firebaseUid: string;
+  uid: string;
   email: string;
   username: string;
   birthday: string;
@@ -50,17 +50,19 @@ class MongoClientSimulator {
   /**
    * MongoDB collection.findOne()
    */
-  public findUserById(firebaseUid: string): MongoUserDoc | null {
+  public findUserById(uid: string): MongoUserDoc | null {
     const users = this.getCollection<MongoUserDoc>("users");
-    return users.find(u => u.firebaseUid === firebaseUid) || null;
+    const found = users.find(u => u.uid === uid);
+    if (!found) return null;
+    return { ...found, uid: found.uid || uid };
   }
 
   /**
    * MongoDB collection.findOneAndUpdate() / save()
    */
-  public saveUserSettings(firebaseUid: string, updates: Partial<MongoUserDoc>): MongoUserDoc {
+  public saveUserSettings(uid: string, updates: Partial<MongoUserDoc>): MongoUserDoc {
     const users = this.getCollection<MongoUserDoc>("users");
-    const existingIndex = users.findIndex(u => u.firebaseUid === firebaseUid);
+    const existingIndex = users.findIndex(u => u.uid === uid);
 
     const now = new Date().toISOString();
 
@@ -70,20 +72,20 @@ class MongoClientSimulator {
       const updated: MongoUserDoc = {
         ...current,
         ...updates,
+        uid,
         updatedAt: now,
         __v: (current.__v || 0) + 1
       };
       users[existingIndex] = updated;
       this.saveCollection("users", users);
-      console.log(`[MongoDB Engine] users.updateOne({firebaseUid: "${firebaseUid}"}, { $set: updates }) successful.`);
       return updated;
     } else {
       // Insert new document ($setOnInsert)
       const newUser: MongoUserDoc = {
         _id: this.generateObjectId(),
-        firebaseUid,
+        uid,
         email: updates.email || "",
-        username: updates.username || `读者_${firebaseUid.slice(0, 6)}`,
+        username: updates.username || `读者_${uid.slice(0, 6)}`,
         birthday: updates.birthday || "",
         avatar: updates.avatar || "https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80",
         role: updates.role || "reader",
@@ -92,7 +94,6 @@ class MongoClientSimulator {
       };
       users.push(newUser);
       this.saveCollection("users", users);
-      console.log(`[MongoDB Engine] users.insertOne(doc) successful with _id: ${newUser._id}`);
       return newUser;
     }
   }

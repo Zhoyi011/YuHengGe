@@ -78,8 +78,8 @@ function isAuthPopupUrl(urlString) {
       urlString === 'about:blank' ||
       host === 'accounts.google.com' ||
       host.endsWith('.google.com') ||
-      host.endsWith('.firebaseapp.com') ||
-      host.endsWith('.web.app') ||
+      host.endsWith('.supabase.co') ||
+      host === 'yuhengge.vercel.app' ||
       host === 'localhost' ||
       host === '127.0.0.1'
     );
@@ -155,7 +155,7 @@ function tryListenOnPort(port) {
 
 async function startStaticServer() {
   let lastError = null;
-  // Bind fixed localhost ports first so Firebase Auth origin, callbacks, and IndexedDB session persist across launches.
+  // Bind fixed localhost ports first so Supabase OAuth origin, callbacks, and local session storage persist across launches.
   for (const port of PREFERRED_DESKTOP_PORTS) {
     try {
       return await tryListenOnPort(port);
@@ -211,6 +211,16 @@ function createWindow(startUrl) {
       shell.openExternal(url);
     }
     return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('did-create-window', (childWindow, details) => {
+    if (isAuthPopupUrl(details?.url || '')) {
+      const cleanUa = childWindow.webContents
+        .getUserAgent()
+        .replace(/Electron\/\S+\s*/gi, '')
+        .replace(/yuhengge-reading\/\S+\s*/gi, '');
+      childWindow.webContents.setUserAgent(cleanUa);
+    }
   });
 
   mainWindow.loadURL(startUrl);

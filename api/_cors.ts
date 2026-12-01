@@ -21,11 +21,11 @@ const EXACT_ALLOWED_ORIGINS = new Set([
 
 const LOCALHOST_PORT_REGEX = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/i;
 const VERCEL_PREVIEW_REGEX = /^https:\/\/yuhengge(?:-[a-z0-9-]+)?\.vercel\.app$/i;
-const RUN_APP_REGEX = /^https:\/\/[a-z0-9-]+\.run\.app$/i;
+const RUN_APP_REGEX = /^https:\/\/(?:[a-z0-9-]+\.)+run\.app$/i;
 
 export function isAllowedCorsOrigin(origin: string): boolean {
   const normalized = origin.trim().replace(/\/+$/, "");
-  if (!normalized) return false;
+  if (!normalized || normalized === "null") return true;
   if (EXACT_ALLOWED_ORIGINS.has(normalized)) return true;
   if (LOCALHOST_PORT_REGEX.test(normalized)) return true;
   if (VERCEL_PREVIEW_REGEX.test(normalized)) return true;
@@ -33,41 +33,28 @@ export function isAllowedCorsOrigin(origin: string): boolean {
   return false;
 }
 
-function getOriginHeader(req: ApiRequest): string {
-  const raw = req.headers?.origin ?? req.headers?.Origin;
-  if (Array.isArray(raw)) return raw[0] || "";
-  return typeof raw === "string" ? raw : "";
+export function setApiCorsHeaders(_req: ApiRequest, res: ApiResponse): void {
+  res.setHeader?.("Access-Control-Allow-Origin", "*");
+  res.setHeader?.("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader?.(
+    "Access-Control-Allow-Headers",
+    "Content-Type, Authorization, X-Requested-With"
+  );
+  res.setHeader?.("Access-Control-Max-Age", "86400");
 }
 
 /**
- * Applies strict origin-allowlisted CORS headers and handles OPTIONS preflight.
- * Returns `true` if the response has already been sent (e.g. OPTIONS or rejected origin).
+ * Applies CORS headers uniformly across all /api/* responses and terminates OPTIONS preflight immediately.
+ * Returns `true` if the response has already been sent.
  */
 export function applyApiCors(req: ApiRequest, res: ApiResponse): boolean {
-  const origin = getOriginHeader(req);
-  res.setHeader?.("Vary", "Origin");
+  setApiCorsHeaders(req, res);
 
-  if (origin) {
-    if (!isAllowedCorsOrigin(origin)) {
-      if (req.method === "OPTIONS") {
-        res.status(403).json({ error: "不允许的跨域来源请求。" });
-        return true;
-      }
-      res.status(403).json({ error: "不允许的跨域来源请求。" });
-      return true;
-    }
-
-    res.setHeader?.("Access-Control-Allow-Origin", origin);
-    res.setHeader?.("Access-Control-Allow-Methods", "POST, OPTIONS");
-    res.setHeader?.("Access-Control-Allow-Headers", "Content-Type, Authorization");
-    res.setHeader?.("Access-Control-Max-Age", "86400");
-  }
-
-  if (req.method === "OPTIONS") {
+  if (req.method?.toUpperCase() === "OPTIONS") {
     if (typeof res.end === "function") {
-      res.status(204).end();
+      res.status(200).end();
     } else {
-      res.status(204).json({});
+      res.status(200).json({ ok: true });
     }
     return true;
   }

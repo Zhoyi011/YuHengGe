@@ -1,10 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { db } from '../firebase';
-import { collection, query, where, getDocs, addDoc } from 'firebase/firestore';
+import * as supabaseDb from '../lib/supabaseDb';
 import { AppUser } from '../types';
-import { MessageSquare, Send, Loader2, ArrowLeft, Bot, HelpCircle, User, Headphones, Check, ShieldAlert } from 'lucide-react';
+import { MessageSquare, Send, Loader2, ArrowLeft, Bot, HelpCircle, Headphones, Check, ShieldAlert } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { postApiJson } from '../utils/apiClient';
+import { getCachedOwnerInfo } from '../utils/dataCache';
 
 interface CustomerServiceProps {
   user: AppUser | null;
@@ -87,46 +87,29 @@ export default function CustomerService({ user, onNavigate, onStartChat }: Custo
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isTyping]);
 
-  // Fetch Owner / Founder details from database on load
+  // Fetch Owner / Founder details from shared cache
   useEffect(() => {
-    const fetchOwner = async () => {
-      try {
-        const q = query(collection(db, 'users'), where('role', '==', 'owner'));
-        const querySnapshot = await getDocs(q);
-        if (!querySnapshot.empty) {
-          const ownerDoc = querySnapshot.docs[0];
-          const data = ownerDoc.data();
-          setOwnerInfo({
-            uid: ownerDoc.id,
-            username: data.username || 'zhoyilee',
-            avatar: data.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80'
-          });
+    let cancelled = false;
+    getCachedOwnerInfo()
+      .then((info) => {
+        if (cancelled) return;
+        if (info) {
+          setOwnerInfo(info);
         } else {
-          // Query by email zhoyilee@gmail.com
-          const q2 = query(collection(db, 'users'), where('email', '==', 'zhoyilee@gmail.com'));
-          const querySnapshot2 = await getDocs(q2);
-          if (!querySnapshot2.empty) {
-            const ownerDoc = querySnapshot2.docs[0];
-            const data = ownerDoc.data();
-            setOwnerInfo({
-              uid: ownerDoc.id,
-              username: data.username || 'zhoyilee',
-              avatar: data.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80'
-            });
-          } else {
-            // Sensible fallback
-            setOwnerInfo({
-              uid: 'mock-owner-uid',
-              username: '平台创办者 (zhoyilee)',
-              avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80'
-            });
-          }
+          setOwnerInfo({
+            uid: 'mock-owner-uid',
+            username: '平台创办者 (zhoyilee)',
+            avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80'
+          });
         }
-      } catch (err) {
+      })
+      .catch((err) => {
         console.error("Error fetching owner details:", err);
-      }
+      });
+
+    return () => {
+      cancelled = true;
     };
-    fetchOwner();
   }, []);
 
   const triggerToast = (type: 'success' | 'error' | 'info', text: string) => {
@@ -235,30 +218,29 @@ export default function CustomerService({ user, onNavigate, onStartChat }: Custo
 【客服最后解答】：
 「${lastBotA}」`;
 
-      await addDoc(collection(db, 'messages'), {
-        senderId: user.firebaseUid,
+      await supabaseDb.sendMessage({
+        senderId: user.uid,
         senderName: user.username,
         senderAvatar: user.avatar || '',
         recipientId: ownerInfo.uid,
         recipientName: ownerInfo.username,
         recipientAvatar: ownerInfo.avatar,
         body: pmBody,
-        createdAt: new Date().toISOString(),
         read: false,
-        isSilent: false
+        isSilent: false,
       });
 
       // 2. Create notification for the founder
-      await addDoc(collection(db, 'notifications'), {
+      await supabaseDb.createNotification({
         recipientId: ownerInfo.uid,
-        senderId: user.firebaseUid,
+        senderId: user.uid,
         senderName: user.username,
         senderAvatar: user.avatar || '',
         type: 'system',
         title: '收到智能客服转人工来信申请',
         body: `用户「${user.username}」在智能客服提问时，系统已自动为您生成私信工单。`,
         createdAt: new Date().toISOString(),
-        read: false
+        read: false,
       });
 
       triggerToast('success', "已为您成功建立人工客服来信！系统已将您的诉求与记录发送给平台创办者。");

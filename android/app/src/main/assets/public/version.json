@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "versionCode": 10000,
   "releaseTag": "v1.0.0",
-  "buildTime": "2026-11-29T08:33:54.119Z",
+  "buildTime": "2026-12-01T10:09:18.059Z",
   "mandatory": false,
   "releaseNotes": "全平台稳定性优化与版本自动更新机制升级，提升离线缓存可靠性与跨端阅读体验。",
   "repo": "Zhoyi011/YuHengGe",

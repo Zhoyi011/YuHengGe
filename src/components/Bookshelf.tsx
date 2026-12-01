@@ -1,11 +1,16 @@
 import React, { useState, useEffect } from 'react';
-import { collection, query, where, getDocs, onSnapshot, deleteDoc, doc } from 'firebase/firestore';
-import { db } from '../firebase';
+import * as supabaseDb from '../lib/supabaseDb';
 import { AppUser } from '../types';
 import { Bookmark, BookOpen, Trash2, ArrowLeft, Loader2, Heart, Calendar, Clock, AlertTriangle, X, Smartphone } from 'lucide-react';
 import ImageWrapper from './ImageWrapper';
 import { safeLocalStorage } from '../utils/safeStorage';
 import { motion, AnimatePresence } from 'motion/react';
+import {
+  getCachedUserBookmarks,
+  getCachedUserHistory,
+  removeCachedUserBookmark,
+  removeCachedUserHistory,
+} from '../utils/dataCache';
 
 interface BookshelfProps {
   user: AppUser | null;
@@ -17,11 +22,15 @@ interface BookmarkItem {
   id: string;
   postId: string;
   userId: string;
-  status: 'want' | 'reading' | 'read';
+  status?: 'want' | 'reading' | 'read';
+  state?: 'want' | 'reading' | 'read';
   progress: number;
   postTitle: string;
-  postCover: string;
-  postAuthor: string;
+  postCover?: string;
+  coverImage?: string;
+  postAuthor?: string;
+  authorName?: string;
+  isR18?: boolean;
   updatedAt: string;
 }
 
@@ -32,6 +41,7 @@ interface HistoryItem {
   postTitle: string;
   authorName: string;
   coverImage: string;
+  isR18?: boolean;
   progress: number;
   updatedAt: string;
 }
@@ -87,46 +97,52 @@ export default function Bookshelf({ user, onNavigate, onSelectPost }: BookshelfP
     });
   };
 
+  const [historyLoaded, setHistoryLoaded] = useState(false);
+
   useEffect(() => {
-    if (!user) {
+    const uid = user?.uid;
+    if (!uid) {
+      setBookmarks([]);
       setLoading(false);
       return;
     }
 
+    let cancelled = false;
     setLoading(true);
-    const bookmarksRef = collection(db, 'bookmarks');
-    const q = query(bookmarksRef, where('userId', '==', user.firebaseUid));
+    getCachedUserBookmarks(uid)
+      .then((items) => {
+        if (!cancelled) {
+          setBookmarks(items as BookmarkItem[]);
+        }
+      })
+      .catch((error) => {
+        console.error("Error reading bookmarks shelf:", error);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
 
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const items = snapshot.docs.map(docSnap => ({
-        id: docSnap.id,
-        ...docSnap.data()
-      })) as BookmarkItem[];
-      
-      // Sort by last updated
-      items.sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime());
-      setBookmarks(items);
-      setLoading(false);
-    }, (error) => {
-      console.error("Error reading bookmarks shelf:", error);
-      setLoading(false);
-    });
-
-    return () => unsubscribe();
-  }, [user]);
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid]);
 
   const removeBookmark = async (bookmarkId: string, e: React.MouseEvent) => {
     e.stopPropagation();
     e.preventDefault();
-    console.log("Initiating bookmark removal for ID:", bookmarkId);
     setConfirmDialog({
       isOpen: true,
       title: '移出书架',
       message: '确定要将本文章移出您的书架吗？',
       onConfirm: async () => {
         try {
-          await deleteDoc(doc(db, 'bookmarks', bookmarkId));
-          console.log("Successfully deleted bookmark:", bookmarkId);
+          await supabaseDb.deleteBookmark(bookmarkId);
+          setBookmarks((prev) => prev.filter((item) => item.id !== bookmarkId));
+          if (user?.uid) {
+            removeCachedUserBookmark(user.uid, bookmarkId);
+          }
         } catch (err) {
           console.error("Failed to remove bookmark:", err);
         }
@@ -136,45 +152,52 @@ export default function Bookshelf({ user, onNavigate, onSelectPost }: BookshelfP
   };
 
   useEffect(() => {
-    if (!user) {
+    const uid = user?.uid;
+    if (!uid) {
+      setHistoryItems([]);
+      setHistoryLoaded(false);
       setHistoryLoading(false);
       return;
     }
+    if (activeTab !== 'history') return;
 
+    let cancelled = false;
     setHistoryLoading(true);
-    const historyRef = collection(db, 'history');
-    const q = query(historyRef, where('userId', '==', user.firebaseUid));
+    getCachedUserHistory(uid)
+      .then((items) => {
+        if (!cancelled) {
+          setHistoryItems(items as HistoryItem[]);
+          setHistoryLoaded(true);
+        }
+      })
+      .catch((error) => {
+        console.error("Error reading reading history:", error);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setHistoryLoading(false);
+        }
+      });
 
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const items = snapshot.docs.map(docSnap => ({
-        id: docSnap.id,
-        ...docSnap.data()
-      })) as HistoryItem[];
-      
-      // Sort by last updated
-      items.sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime());
-      setHistoryItems(items);
-      setHistoryLoading(false);
-    }, (error) => {
-      console.error("Error reading reading history:", error);
-      setHistoryLoading(false);
-    });
-
-    return () => unsubscribe();
-  }, [user]);
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid, activeTab]);
 
   const removeHistoryItem = async (historyId: string, e: React.MouseEvent) => {
     e.stopPropagation();
     e.preventDefault();
-    console.log("Initiating history removal for ID:", historyId);
     setConfirmDialog({
       isOpen: true,
       title: '删除阅读历史',
       message: '确定要删除这条阅读历史记录吗？',
       onConfirm: async () => {
         try {
-          await deleteDoc(doc(db, 'history', historyId));
-          console.log("Successfully deleted history document:", historyId);
+          await supabaseDb.deleteHistoryItem(historyId);
+          setHistoryItems((prev) => prev.filter((item) => item.id !== historyId));
+          if (user?.uid) {
+            removeCachedUserHistory(user.uid, historyId);
+          }
         } catch (err) {
           console.error("Failed to remove history item:", err);
         }
@@ -185,7 +208,7 @@ export default function Bookshelf({ user, onNavigate, onSelectPost }: BookshelfP
 
   const filteredBookmarks = bookmarks.filter(item => {
     if (activeTab === 'all') return true;
-    return item.status === activeTab;
+    return (item.status || item.state) === activeTab;
   });
 
   return (
@@ -229,7 +252,7 @@ export default function Bookshelf({ user, onNavigate, onSelectPost }: BookshelfP
               : 'text-gray-500 hover:text-gray-800 hover:bg-gray-50'
           }`}
         >
-          想读 ({bookmarks.filter(b => b.status === 'want').length})
+          想读 ({bookmarks.filter(b => (b.status || b.state) === 'want').length})
         </button>
         <button
           onClick={() => setActiveTab('reading')}
@@ -239,7 +262,7 @@ export default function Bookshelf({ user, onNavigate, onSelectPost }: BookshelfP
               : 'text-gray-500 hover:text-gray-800 hover:bg-gray-50'
           }`}
         >
-          在读 ({bookmarks.filter(b => b.status === 'reading').length})
+          在读 ({bookmarks.filter(b => (b.status || b.state) === 'reading').length})
         </button>
         <button
           onClick={() => setActiveTab('read')}
@@ -249,7 +272,7 @@ export default function Bookshelf({ user, onNavigate, onSelectPost }: BookshelfP
               : 'text-gray-500 hover:text-gray-800 hover:bg-gray-50'
           }`}
         >
-          已读 ({bookmarks.filter(b => b.status === 'read').length})
+          已读 ({bookmarks.filter(b => (b.status || b.state) === 'read').length})
         </button>
         <button
           onClick={() => setActiveTab('history')}
@@ -260,7 +283,7 @@ export default function Bookshelf({ user, onNavigate, onSelectPost }: BookshelfP
           }`}
         >
           <Clock className="h-3.5 w-3.5 shrink-0" />
-          <span>阅读历史 ({historyItems.length})</span>
+          <span>阅读历史{historyLoaded ? ` (${historyItems.length})` : ''}</span>
         </button>
         <button
           onClick={() => setActiveTab('offline')}
@@ -310,13 +333,15 @@ export default function Bookshelf({ user, onNavigate, onSelectPost }: BookshelfP
                 <div className="space-y-3.5">
                   <div className="aspect-video rounded-xl overflow-hidden border border-gray-100 bg-gray-50 relative shrink-0">
                     <ImageWrapper
-                      src={item.coverImage}
+                      src={item.coverImage || 'https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=400&q=80'}
                       alt={item.title}
                       width={400}
-                      className="w-full h-full object-cover transition-transform group-hover:scale-102"
+                      isR18={Boolean(item.isR18)}
+                      enableLightbox={false}
+                      className="w-full h-full object-cover object-center transition-transform group-hover:scale-102"
                       placeholderClassName="w-full h-full"
                     />
-                    <span className="absolute top-2 left-2 text-[9px] font-bold px-2 py-0.5 rounded-full shadow-2xs text-white bg-emerald-600/95 backdrop-blur-xs flex items-center gap-1">
+                    <span className="absolute top-2 left-2 z-20 pointer-events-none text-[9px] font-bold px-2 py-0.5 rounded-full shadow-2xs text-white bg-emerald-600/95 backdrop-blur-xs flex items-center gap-1">
                       <Smartphone className="h-2.5 w-2.5" />
                       <span>本地已缓存</span>
                     </span>
@@ -380,13 +405,15 @@ export default function Bookshelf({ user, onNavigate, onSelectPost }: BookshelfP
                   <div className="space-y-3.5">
                     <div className="aspect-video rounded-xl overflow-hidden border border-gray-100 bg-gray-50 relative shrink-0">
                       <ImageWrapper
-                        src={item.coverImage}
+                        src={item.coverImage || 'https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=400&q=80'}
                         alt={item.postTitle}
                         width={400}
-                        className="w-full h-full object-cover transition-transform group-hover:scale-102"
+                        isR18={Boolean(item.isR18)}
+                        enableLightbox={false}
+                        className="w-full h-full object-cover object-center transition-transform group-hover:scale-102"
                         placeholderClassName="w-full h-full"
                       />
-                      <span className="absolute top-2 left-2 text-[9px] font-bold px-2 py-0.5 rounded-full shadow-2xs text-white bg-zinc-700/90 backdrop-blur-xs flex items-center gap-1">
+                      <span className="absolute top-2 left-2 z-20 pointer-events-none text-[9px] font-bold px-2 py-0.5 rounded-full shadow-2xs text-white bg-zinc-700/90 backdrop-blur-xs flex items-center gap-1">
                         <Clock className="h-2.5 w-2.5" />
                         <span>阅读足迹</span>
                       </span>
@@ -464,19 +491,21 @@ export default function Bookshelf({ user, onNavigate, onSelectPost }: BookshelfP
                 <div className="space-y-3.5">
                   <div className="aspect-video rounded-xl overflow-hidden border border-gray-100 bg-gray-50 relative shrink-0">
                     <ImageWrapper
-                      src={item.postCover}
+                      src={item.postCover || item.coverImage || 'https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=400&q=80'}
                       alt={item.postTitle}
                       width={400}
-                      className="w-full h-full object-cover transition-transform group-hover:scale-102"
+                      isR18={Boolean(item.isR18)}
+                      enableLightbox={false}
+                      className="w-full h-full object-cover object-center transition-transform group-hover:scale-102"
                       placeholderClassName="w-full h-full"
                     />
-                    <span className={`absolute top-2 left-2 text-[9px] font-bold px-2 py-0.5 rounded-full shadow-2xs text-white ${
-                      item.status === 'want' ? 'bg-amber-500' :
-                      item.status === 'reading' ? 'bg-indigo-600 animate-pulse' :
+                    <span className={`absolute top-2 left-2 z-20 pointer-events-none text-[9px] font-bold px-2 py-0.5 rounded-full shadow-2xs text-white ${
+                      (item.status || item.state) === 'want' ? 'bg-amber-500' :
+                      (item.status || item.state) === 'reading' ? 'bg-indigo-600 animate-pulse' :
                       'bg-emerald-600'
                     }`}>
-                      {item.status === 'want' ? '想读' :
-                       item.status === 'reading' ? '在读' : '已读'}
+                      {(item.status || item.state) === 'want' ? '想读' :
+                       (item.status || item.state) === 'reading' ? '在读' : '已读'}
                     </span>
                   </div>
 
@@ -485,7 +514,7 @@ export default function Bookshelf({ user, onNavigate, onSelectPost }: BookshelfP
                       {item.postTitle}
                     </h3>
                     <div className="flex items-center justify-between text-[10px] text-gray-400">
-                      <span>作者：{item.postAuthor}</span>
+                      <span>作者：{item.postAuthor || item.authorName || '匿名作者'}</span>
                       <span className="font-mono">{new Date(item.updatedAt).toLocaleDateString()} 更新</span>
                     </div>
                   </div>

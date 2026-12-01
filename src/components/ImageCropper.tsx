@@ -341,12 +341,22 @@ export default function ImageCropper({
           height: h,
         };
       }
-      // Clamp existing cropBox inside updated bounds
-      const w = Math.min(prev.width, bounds.width);
-      const h = Math.min(prev.height, bounds.height);
+      // Clamp existing cropBox inside updated bounds while preserving locked aspect ratio
+      const targetRatio = getAspectRatioValue(aspectMode);
+      let w = Math.min(prev.width, bounds.width);
+      let h = Math.min(prev.height, bounds.height);
+      if (targetRatio) {
+        if (w / h > targetRatio) {
+          w = h * targetRatio;
+        } else {
+          h = w / targetRatio;
+        }
+      }
+      w = Math.max(36, Math.min(bounds.width, w));
+      h = Math.max(36, Math.min(bounds.height, h));
       const x = Math.min(Math.max(prev.x, bounds.left), bounds.right - w);
       const y = Math.min(Math.max(prev.y, bounds.top), bounds.bottom - h);
-      return { x, y, width: Math.max(36, w), height: Math.max(36, h) };
+      return { x, y, width: w, height: h };
     });
     // Only run on stageSize/transformedDims/zoom/pan updates
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -598,10 +608,12 @@ export default function ImageCropper({
       const scaleX = srcCanvas.width / renderedImgRect.width;
       const scaleY = srcCanvas.height / renderedImgRect.height;
 
-      const sx = Math.max(0, (cropBox.x - renderedImgRect.left) * scaleX);
-      const sy = Math.max(0, (cropBox.y - renderedImgRect.top) * scaleY);
-      const sw = Math.max(1, Math.min(srcCanvas.width - sx, cropBox.width * scaleX));
-      const sh = Math.max(1, Math.min(srcCanvas.height - sy, cropBox.height * scaleY));
+      const rawSw = Math.min(srcCanvas.width, Math.max(1, cropBox.width * scaleX));
+      const rawSh = Math.min(srcCanvas.height, Math.max(1, cropBox.height * scaleY));
+      const sx = Math.max(0, Math.min(srcCanvas.width - rawSw, (cropBox.x - renderedImgRect.left) * scaleX));
+      const sy = Math.max(0, Math.min(srcCanvas.height - rawSh, (cropBox.y - renderedImgRect.top) * scaleY));
+      const sw = Math.max(1, Math.min(srcCanvas.width - sx, rawSw));
+      const sh = Math.max(1, Math.min(srcCanvas.height - sy, rawSh));
 
       let outW = Math.round(sw);
       let outH = Math.round(sh);
@@ -989,7 +1001,7 @@ export default function ImageCropper({
           <div className="space-y-4">
             {/* Compact Result Preview */}
             <div className="bg-gray-50/80 border border-gray-100 rounded-2xl p-3.5 flex md:flex-col items-center gap-3.5">
-              <div className="w-16 h-16 md:w-24 md:h-24 flex items-center justify-center shrink-0">
+              <div className="w-20 h-16 md:w-28 md:h-20 flex items-center justify-center shrink-0">
                 <canvas
                   ref={previewCanvasRef}
                   className={`max-w-full max-h-full border border-gray-200 bg-white shadow-xs object-contain ${

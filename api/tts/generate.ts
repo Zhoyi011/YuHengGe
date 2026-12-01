@@ -1,5 +1,5 @@
 import { GoogleGenAI } from "@google/genai";
-import { applyApiCors, parseRequestBody, type ApiRequest, type ApiResponse } from "../_cors";
+import { applyApiCors, parseRequestBody, setApiCorsHeaders, type ApiRequest, type ApiResponse } from "../_cors";
 
 const ALLOWED_VOICES = new Set(["Zephyr", "Puck", "Charon", "Kore", "Fenrir"]);
 const ALLOWED_TONE_STYLES = new Set(["calm", "emotional", "passionate", "whispering"]);
@@ -110,6 +110,7 @@ ${boundedText}`;
       cleanedText,
     });
   } catch (error: any) {
+    setApiCorsHeaders(req, res);
     console.error("Vercel TTS Generation Error:", error);
     return res.status(500).json({ error: error?.message || "语音合成处理失败。" });
   }

@@ -1,8 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { collection, query, where, getDocs, onSnapshot, setDoc, doc, addDoc } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import * as supabaseDb from '../lib/supabaseDb';
 import { AppUser, Post, Follow, AuthorApplication, UserStreak } from '../types';
-import { User, Calendar, BookOpen, Clock, Edit2, Shield, Heart, HeartOff, PenTool, Users, X, Loader2, Sparkles, Cloud, CheckCircle, AlertCircle, BarChart3, Flame, Award, Check } from 'lucide-react';
+import { User, BookOpen, Clock, Edit2, Heart, PenTool, X, Loader2, Sparkles, Cloud, CheckCircle, AlertCircle, BarChart3, Flame, Award, Check } from 'lucide-react';
 import ImageWrapper from './ImageWrapper';
 import AuthorReportSection from './AuthorReportSection';
 import { performDailyCheckIn, getLocalDateString } from '../utils/checkInHelper';
@@ -10,6 +9,16 @@ import { getDriveAccessToken, connectGoogleDrive, searchOrCreateFolder, backupPo
 import { motion, AnimatePresence } from 'motion/react';
 import ConfirmModal from './ConfirmModal';
 import { showAppToast } from '../utils/toast';
+import {
+  getCachedAuthorAllPosts,
+  getCachedAuthorApplication,
+  getCachedAuthorsDirectory,
+  getCachedFollowRelations,
+  getCachedOwnerInfo,
+  getCachedUserProfilesByIds,
+  getCachedUserStreak,
+  setCachedAuthorApplication,
+} from '../utils/dataCache';
 
 interface ProfileProps {
   user: AppUser | null;
@@ -47,28 +56,33 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
   const [isCheckingIn, setIsCheckingIn] = useState(false);
 
   useEffect(() => {
-    if (!user) {
+    const uid = user?.uid;
+    if (!uid) {
       setStreakInfo(null);
       return;
     }
-    const streakDocRef = doc(db, 'user_streaks', user.firebaseUid);
-    const unsub = onSnapshot(streakDocRef, (snap) => {
-      if (snap.exists()) {
-        setStreakInfo(snap.data() as UserStreak);
-      } else {
-        setStreakInfo(null);
-      }
-    }, (err) => {
-      console.warn("Failed to listen to user streak in Profile:", err);
-    });
-    return () => unsub();
-  }, [user]);
+    let cancelled = false;
+    getCachedUserStreak(uid)
+      .then((streak) => {
+        if (!cancelled) {
+          setStreakInfo(streak);
+        }
+      })
+      .catch((err) => {
+        console.warn("Failed to load user streak in Profile:", err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid]);
 
   const handleCheckIn = async () => {
     if (!user) return;
     setIsCheckingIn(true);
     try {
       const res = await performDailyCheckIn(user);
+      const updatedStreak = await getCachedUserStreak(user.uid);
+      setStreakInfo(updatedStreak);
       showAppToast(res.message, "success");
     } catch (err: any) {
       showAppToast("打卡失败: " + (err?.message || "网络异常"), "error");
@@ -85,26 +99,31 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
   const [applySample, setApplySample] = useState(''); // 创作简介
   const [isSubmittingApp, setIsSubmittingApp] = useState(false);
 
-  // Listen to author application status
+  // Load author application status from cache (only needed for readers)
   useEffect(() => {
-    if (!user) return;
+    const uid = user?.uid;
+    if (!uid || user?.role !== 'reader') {
+      setLoadingApp(false);
+      return;
+    }
+    let cancelled = false;
     setLoadingApp(true);
-    const q = query(collection(db, 'author_applications'), where('userId', '==', user.firebaseUid));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      if (!snapshot.empty) {
-        const apps = snapshot.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() })) as AuthorApplication[];
-        apps.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-        setApplication(apps[0]);
-      } else {
-        setApplication(null);
-      }
-      setLoadingApp(false);
-    }, (error) => {
-      console.error("Failed to load author application:", error);
-      setLoadingApp(false);
-    });
-    return () => unsubscribe();
-  }, [user]);
+    getCachedAuthorApplication(uid)
+      .then((app) => {
+        if (!cancelled) {
+          setApplication(app);
+        }
+      })
+      .catch((error) => {
+        console.error("Failed to load author application:", error);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingApp(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid, user?.role]);
 
   const handleApplySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -117,8 +136,8 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
     try {
       const now = new Date().toISOString();
       const payload: AuthorApplication = {
-        id: user.firebaseUid,
-        userId: user.firebaseUid,
+        id: user.uid,
+        userId: user.uid,
         username: user.username,
         email: user.email,
         bio: applyBio,
@@ -127,25 +146,36 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
         createdAt: now,
       };
 
-      await setDoc(doc(db, 'author_applications', user.firebaseUid), payload);
+      const saved = await supabaseDb.submitAuthorApplication(payload);
+      setApplication(saved);
+      setCachedAuthorApplication(user.uid, saved);
 
-      // Notify all owners
-      const ownersQuery = query(collection(db, 'users'), where('role', '==', 'owner'));
-      const ownersSnap = await getDocs(ownersQuery);
-      const notifyPromises = ownersSnap.docs.map((ownerDoc) => {
-        return addDoc(collection(db, 'notifications'), {
-          recipientId: ownerDoc.id,
-          senderId: user.firebaseUid,
-          senderName: user.username,
-          senderAvatar: user.avatar || '',
-          type: 'system',
-          title: '收到新的作者入驻申请 📝',
-          body: `用户「${user.username}」申请成为作者，理由：${applyBio}`,
-          read: false,
-          createdAt: now
-        });
-      });
-      await Promise.all(notifyPromises);
+      // Notify owners using cached directory / owner lookup
+      try {
+        const authorsDir = await getCachedAuthorsDirectory();
+        const ownerIds = authorsDir.filter((u) => u.role === 'owner').map((u) => u.uid);
+        if (ownerIds.length === 0) {
+          const ownerInfo = await getCachedOwnerInfo();
+          if (ownerInfo?.uid) ownerIds.push(ownerInfo.uid);
+        }
+        if (ownerIds.length > 0) {
+          await supabaseDb.createNotificationsBulk(
+            ownerIds.map((ownerId) => ({
+              recipientId: ownerId,
+              senderId: user.uid,
+              senderName: user.username,
+              senderAvatar: user.avatar || '',
+              type: 'system' as const,
+              title: '收到新的作者入驻申请 📝',
+              body: `用户「${user.username}」申请成为作者，理由：${applyBio}`,
+              read: false,
+              createdAt: now,
+            }))
+          );
+        }
+      } catch (notifyErr) {
+        console.warn("Failed to notify owners of author application:", notifyErr);
+      }
 
       showAppToast("申请提交成功！站长将会在24小时内为您审核。", "success");
       setShowApplyModal(false);
@@ -158,28 +188,32 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
   };
 
   useEffect(() => {
-    if (!user) return;
+    const uid = user?.uid;
+    if (!uid) {
+      setMyPosts([]);
+      setLoading(false);
+      return;
+    }
 
+    let cancelled = false;
     setLoading(true);
-    const postsRef = collection(db, 'posts');
-    const q = query(postsRef, where('authorId', '==', user.firebaseUid));
+    getCachedAuthorAllPosts(uid)
+      .then((loaded) => {
+        if (!cancelled) {
+          setMyPosts(loaded);
+        }
+      })
+      .catch((error) => {
+        console.warn("Failed to load user posts:", error);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
 
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const loaded = snapshot.docs.map((doc) => ({
-        id: doc.id,
-        ...doc.data(),
-      })) as Post[];
-      // Sort descending by creation date
-      loaded.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-      setMyPosts(loaded);
-      setLoading(false);
-    }, (error) => {
-      console.warn("Failed to load user posts:", error);
-      setLoading(false);
-    });
-
-    return () => unsubscribe();
-  }, [user]);
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid]);
 
   const handleConnectDrive = async () => {
     try {
@@ -254,72 +288,53 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
   };
 
   useEffect(() => {
-    if (!user) return;
+    const uid = user?.uid;
+    if (!uid) return;
+    let cancelled = false;
 
-    // Listen to followers count and list
-    const followersQuery = query(collection(db, 'follows'), where('followingId', '==', user.firebaseUid));
-    const unsubFollowers = onSnapshot(followersQuery, (snapshot) => {
-      setFollowersCount(snapshot.size);
-      const list = snapshot.docs.map(docSnap => ({
-        id: docSnap.id,
-        ...docSnap.data()
-      })) as Follow[];
-      setFollowersList(list);
-    }, (err) => console.error("Failed to fetch followers:", err));
-
-    // Listen to following count and list
-    const followingQuery = query(collection(db, 'follows'), where('followerId', '==', user.firebaseUid));
-    const unsubFollowing = onSnapshot(followingQuery, (snapshot) => {
-      setFollowingCount(snapshot.size);
-      const list = snapshot.docs.map(docSnap => ({
-        id: docSnap.id,
-        ...docSnap.data()
-      })) as Follow[];
-      setFollowingList(list);
-    }, (err) => console.error("Failed to fetch following:", err));
+    getCachedFollowRelations(uid)
+      .then(({ followers, following }) => {
+        if (cancelled) return;
+        setFollowersCount(followers.length);
+        setFollowersList(followers);
+        setFollowingCount(following.length);
+        setFollowingList(following);
+      })
+      .catch((err) => {
+        console.error("Failed to fetch follow relations:", err);
+      });
 
     return () => {
-      unsubFollowers();
-      unsubFollowing();
+      cancelled = true;
     };
-  }, [user]);
+  }, [user?.uid]);
 
-  // Dynamically fetch and cache target users profiles to display real-time usernames/avatars
+  // Dynamically fetch and cache target users profiles only when followers/following modal is opened
   useEffect(() => {
+    if (!showFollowersModal && !showFollowingModal) return;
+
     const idsToFetch = new Set<string>();
     followersList.forEach(f => { if (f.followerId) idsToFetch.add(f.followerId); });
     followingList.forEach(f => { if (f.followingId) idsToFetch.add(f.followingId); });
 
-    if (idsToFetch.size === 0) return;
-
-    // Filter out IDs we already fetched
     const newIds = Array.from(idsToFetch).filter(id => !profilesMap[id]);
     if (newIds.length === 0) return;
 
-    const fetchProfiles = async () => {
-      try {
-        const usersRef = collection(db, 'users');
-        const q = query(usersRef, where('firebaseUid', 'in', newIds));
-        const querySnapshot = await getDocs(q);
-        const newProfiles: Record<string, { username: string; avatar: string }> = {};
-        querySnapshot.forEach((docSnap) => {
-          const data = docSnap.data();
-          newProfiles[docSnap.id] = {
-            username: data.username || '',
-            avatar: data.avatar || '',
-          };
-        });
-        setProfilesMap(prev => ({
-          ...prev,
-          ...newProfiles
-        }));
-      } catch (err) {
+    let cancelled = false;
+    getCachedUserProfilesByIds(newIds)
+      .then((newProfiles) => {
+        if (!cancelled && Object.keys(newProfiles).length > 0) {
+          setProfilesMap(prev => ({ ...prev, ...newProfiles }));
+        }
+      })
+      .catch((err) => {
         console.error("Failed to batch fetch user profiles for follows list:", err);
-      }
-    };
+      });
 
-    fetchProfiles();
-  }, [followersList, followingList]);
+    return () => {
+      cancelled = true;
+    };
+  }, [showFollowersModal, showFollowingModal, followersList, followingList]);
 
   if (!user) {
     return (
@@ -916,7 +931,9 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
                       alt={post.title}
                       width={150}
                       isR18={post.isR18}
-                      className="w-full h-full object-cover"
+                      blurVariant="compact"
+                      enableLightbox={false}
+                      className="w-full h-full object-cover object-center"
                       placeholderClassName="w-full h-full"
                     />
                   </div>

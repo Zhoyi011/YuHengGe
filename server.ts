@@ -2,9 +2,8 @@ import express from "express";
 import http from "node:http";
 import path from "path";
 import dotenv from "dotenv";
-import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
-import { applyApiCors } from "./api/_cors";
+import { applyApiCors, setApiCorsHeaders } from "./api/_cors";
 import { sanitizeChangelogBatches, summarizeChangelogWithFallback } from "./api/_changelogAi";
 
 dotenv.config();
@@ -16,18 +15,22 @@ app.use("/api", (req, res, next) => {
   if (applyApiCors(req, res)) return;
   next();
 });
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
-// Initialize Gemini Client
-// Using the recommended server-side pattern with Named parameters and User-Agent telemetry
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    }
+let cachedAi: GoogleGenAI | null = null;
+function getGeminiClient(): GoogleGenAI {
+  if (!cachedAi) {
+    cachedAi = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
   }
-});
+  return cachedAi;
+}
 
 // AI Customer Service Chat API Endpoint
 app.post("/api/customer-service/chat", async (req, res) => {
@@ -78,7 +81,7 @@ b) 用非常诚恳、温暖且尊重的语气向用户致歉，并明确告知�
     });
 
     // Call Gemini 3.5 Flash as recommended for basic Q&A
-    const response = await ai.models.generateContent({
+    const response = await getGeminiClient().models.generateContent({
       model: "gemini-3.5-flash",
       contents: contents,
       config: {
@@ -125,7 +128,7 @@ app.post("/api/tts/generate", async (req, res) => {
 请处理以下文本：
 ${text}`;
 
-      const cleanResponse = await ai.models.generateContent({
+      const cleanResponse = await getGeminiClient().models.generateContent({
         model: "gemini-3.5-flash",
         contents: preprocessPrompt,
         config: {
@@ -161,7 +164,7 @@ ${text}`;
     const ttsPrompt = `${styleDirection}${cleanedText}`;
 
     // 3. Generate Speech Audio via gemini-3.1-flash-tts-preview
-    const ttsResponse = await ai.models.generateContent({
+    const ttsResponse = await getGeminiClient().models.generateContent({
       model: "gemini-3.1-flash-tts-preview",
       contents: [{ parts: [{ text: ttsPrompt }] }],
       config: {
@@ -244,7 +247,7 @@ ${safeFullContent || cleanSelected}
 2. 三条建议应体现不同但都贴合全文文风的思路（例如：一条贴近原意微调得更妥帖自然，一条强化动作/神态/氛围细节或文字凝练度，一条富有文学意象与情绪余韵），避免千篇一律。
 3. 如果选中文本仅是单个词、短语或半句，replacement 也请保持相应体量或句式协调，切勿无故扩写成整段。`;
 
-    const response = await ai.models.generateContent({
+    const response = await getGeminiClient().models.generateContent({
       model: "gemini-4-hydrogen",
       contents: prompt,
       config: {
@@ -354,7 +357,7 @@ ${safeContent || "（正文尚未展开，请结合系列设定与原标题构�
 2. 每个标题建议干净利落，不要外加书名号《》或序号前缀（除非系列过往标题本身习惯带章节式格式且十分自然）。
 3. 每条给出简短的 styleTag（如：延续系列韵味 / 诗意留白 / 情绪张力 / 凝练切题）及 1 句精准的命名理由 reason。`;
 
-    const response = await ai.models.generateContent({
+    const response = await getGeminiClient().models.generateContent({
       model: "gemini-4-hydrogen",
       contents: prompt,
       config: {
@@ -432,13 +435,24 @@ app.use("/api", (_req, res) => {
   res.status(404).json({ error: "API 接口不存在或后端尚未更新。" });
 });
 
+// Ensure /api/* middleware errors (e.g., malformed JSON body) still return CORS headers + JSON
+app.use("/api", (err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  setApiCorsHeaders(req, res);
+  console.error("Express API Error:", err);
+  res.status(err?.status || 500).json({
+    error: err?.message || "服务端接口处理异常，请稍后重试。",
+  });
+});
+
 // Configure Vite middleware for development or Static Serving for production
 async function setupVite(httpServer: http.Server) {
-  if (process.env.NODE_ENV !== "production") {
+  const isProd = process.env.NODE_ENV === "production" || Boolean(process.env.K_SERVICE);
+  if (!isProd) {
     const hmrDisabled = process.env.DISABLE_HMR === "true";
     console.log(
       `Starting server in DEVELOPMENT mode with Vite Middleware (HMR ${hmrDisabled ? "disabled" : "enabled"})...`
     );
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -502,8 +516,13 @@ async function setupVite(httpServer: http.Server) {
 
 const httpServer = http.createServer(app);
 
-setupVite(httpServer).then(() => {
-  httpServer.listen(PORT, "0.0.0.0", () => {
-    console.log(`[Full-Stack Server] Server running at http://localhost:${PORT}`);
+setupVite(httpServer)
+  .then(() => {
+    httpServer.listen(PORT, "0.0.0.0", () => {
+      console.log(`[Full-Stack Server] Server running at http://0.0.0.0:${PORT}`);
+    });
+  })
+  .catch((err) => {
+    console.error("[Full-Stack Server] Fatal startup error:", err);
+    process.exit(1);
   });
-});

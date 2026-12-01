@@ -1,8 +1,8 @@
-import React, { useState, useEffect } from 'react';
-import { collection, query, where, onSnapshot, getDocs } from 'firebase/firestore';
-import { db } from '../firebase';
+import React, { useState, useEffect, useMemo } from 'react';
+import * as supabaseDb from '../lib/supabaseDb';
 import { AppUser, Post, Comment } from '../types';
 import { TrendingUp, Users, Heart, Eye, ArrowLeft, BarChart3, Sparkles, Award, RefreshCw, ChevronRight, MessageSquare } from 'lucide-react';
+import { getCachedAuthorAllPosts } from '../utils/dataCache';
 
 interface AuthorReportSectionProps {
   user: AppUser;
@@ -11,6 +11,7 @@ interface AuthorReportSectionProps {
 
 export default function AuthorReportSection({ user, onBack }: AuthorReportSectionProps) {
   const [posts, setPosts] = useState<Post[]>([]);
+  const [commentsList, setCommentsList] = useState<Comment[]>([]);
   const [loading, setLoading] = useState(true);
   const [reportType, setReportType] = useState<'weekly' | 'monthly'>('weekly');
   const [refreshIndex, setRefreshIndex] = useState(0);
@@ -22,29 +23,19 @@ export default function AuthorReportSection({ user, onBack }: AuthorReportSectio
   const [avgReadingDuration, setAvgReadingDuration] = useState(0); // minutes
   const [uniqueReadersCount, setUniqueReadersCount] = useState(0);
 
-  // Dynamic 7-day / 4-week trend series
-  const [trendPoints, setTrendPoints] = useState<number[]>([0, 0, 0, 0, 0, 0, 0]);
-  const [trendDates, setTrendDates] = useState<string[]>([]);
-
   // Dynamic CP tag preferences from actual post tags
   const [tagStats, setTagStats] = useState<{ tag: string; count: number; percentage: number }[]>([]);
 
   useEffect(() => {
-    if (!user?.firebaseUid) return;
+    if (!user?.uid) return;
+    let cancelled = false;
 
-    setLoading(true);
-    const postsRef = collection(db, 'posts');
-    const postsQuery = query(postsRef, where('authorId', '==', user.firebaseUid));
-
-    const unsubscribe = onSnapshot(postsQuery, async (snap) => {
+    const loadReportData = async () => {
+      setLoading(true);
       try {
-        const loadedPosts = snap.docs.map(docSnap => ({
-          id: docSnap.id,
-          ...docSnap.data()
-        })) as Post[];
+        const loadedPosts = await getCachedAuthorAllPosts(user.uid, refreshIndex > 0);
+        if (cancelled) return;
 
-        // Sort newest first
-        loadedPosts.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
         setPosts(loadedPosts);
 
         // 1. Calculate views and likes
@@ -70,32 +61,28 @@ export default function AuthorReportSection({ user, onBack }: AuthorReportSectio
         if (loadedPosts.length > 0) {
           const totalChars = loadedPosts.reduce((acc, p) => acc + (p.content?.length || 0), 0);
           const avgChars = totalChars / loadedPosts.length;
-          // ~300 characters per minute reading speed
           setAvgReadingDuration(Math.round((avgChars / 300) * 10) / 10);
         } else {
           setAvgReadingDuration(0);
         }
 
-        // 3. Query real comments for author's posts
+        // 3. Query real comments for author's posts (once per load/refresh)
         let commentsSum = 0;
         const allCommenters = new Set<string>();
-        const commentsList: Comment[] = [];
+        const loadedComments: Comment[] = [];
 
         if (postIds.length > 0) {
           const chunkSize = 30;
           for (let i = 0; i < postIds.length; i += chunkSize) {
             const chunk = postIds.slice(i, i + chunkSize);
             try {
-              const commentsRef = collection(db, 'comments');
-              const commentsQ = query(commentsRef, where('postId', 'in', chunk));
-              const commentsSnap = await getDocs(commentsQ);
-              commentsSum += commentsSnap.size;
-              commentsSnap.docs.forEach(docSnap => {
-                const data = docSnap.data() as Comment;
-                if (data.userId) {
-                  allCommenters.add(data.userId);
+              const chunkComments = await supabaseDb.getCommentsForPosts(chunk, 300);
+              commentsSum += chunkComments.length;
+              chunkComments.forEach((c) => {
+                if (c.userId) {
+                  allCommenters.add(c.userId);
                 }
-                commentsList.push(data);
+                loadedComments.push(c);
               });
             } catch (e) {
               console.warn("Failed querying comments chunk in author report:", e);
@@ -103,6 +90,8 @@ export default function AuthorReportSection({ user, onBack }: AuthorReportSectio
           }
         }
 
+        if (cancelled) return;
+        setCommentsList(loadedComments);
         setTotalComments(commentsSum);
 
         // 4. Distinct Readers
@@ -134,75 +123,72 @@ export default function AuthorReportSection({ user, onBack }: AuthorReportSectio
           .slice(0, 5);
 
         setTagStats(aggregatedTags);
-
-        // 6. Generate real Trend Data for past 7 days / 4 weeks
-        if (reportType === 'weekly') {
-          const past7Days: string[] = [];
-          const dateLabels: string[] = [];
-          const dayPoints: number[] = [];
-
-          for (let i = 6; i >= 0; i--) {
-            const d = new Date();
-            d.setDate(d.getDate() - i);
-            const dateKey = d.toISOString().slice(0, 10); // YYYY-MM-DD
-            past7Days.push(dateKey);
-            dateLabels.push(`${d.getMonth() + 1}/${d.getDate()}`);
-
-            let dayActivity = 0;
-            loadedPosts.forEach(p => {
-              if (p.createdAt && p.createdAt.slice(0, 10) === dateKey) {
-                dayActivity += Math.max(1, p.views || 0) + (p.likes || 0) * 2;
-              }
-            });
-
-            commentsList.forEach(c => {
-              if (c.createdAt && c.createdAt.slice(0, 10) === dateKey) {
-                dayActivity += 3;
-              }
-            });
-
-            dayPoints.push(dayActivity);
-          }
-
-          setTrendPoints(dayPoints);
-          setTrendDates(dateLabels);
-        } else {
-          // 4 Weeks trend
-          const weekLabels = ['4周前', '3周前', '2周前', '本周'];
-          const weekPoints = [0, 0, 0, 0];
-          const now = new Date().getTime();
-
-          loadedPosts.forEach(p => {
-            const postTime = new Date(p.createdAt || 0).getTime();
-            const daysAgo = Math.floor((now - postTime) / (1000 * 60 * 60 * 24));
-            const activity = Math.max(1, p.views || 0) + (p.likes || 0) * 2;
-
-            if (daysAgo <= 7) {
-              weekPoints[3] += activity;
-            } else if (daysAgo <= 14) {
-              weekPoints[2] += activity;
-            } else if (daysAgo <= 21) {
-              weekPoints[1] += activity;
-            } else if (daysAgo <= 28) {
-              weekPoints[0] += activity;
-            }
-          });
-
-          setTrendPoints(weekPoints);
-          setTrendDates(weekLabels);
-        }
       } catch (err) {
         console.warn("Failed processing author report data:", err);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
-    }, (error) => {
-      console.warn("Firestore error in AuthorReportSection listener:", error);
-      setLoading(false);
+    };
+
+    loadReportData();
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid, refreshIndex]);
+
+  // Compute weekly/monthly trend purely in memory with 0 DB reads when toggling reportType
+  const { trendPoints, trendDates } = useMemo(() => {
+    if (reportType === 'weekly') {
+      const dateLabels: string[] = [];
+      const dayPoints: number[] = [];
+
+      for (let i = 6; i >= 0; i--) {
+        const d = new Date();
+        d.setDate(d.getDate() - i);
+        const dateKey = d.toISOString().slice(0, 10);
+        dateLabels.push(`${d.getMonth() + 1}/${d.getDate()}`);
+
+        let dayActivity = 0;
+        posts.forEach(p => {
+          if (p.createdAt && p.createdAt.slice(0, 10) === dateKey) {
+            dayActivity += Math.max(1, p.views || 0) + (p.likes || 0) * 2;
+          }
+        });
+
+        commentsList.forEach(c => {
+          if (c.createdAt && c.createdAt.slice(0, 10) === dateKey) {
+            dayActivity += 3;
+          }
+        });
+
+        dayPoints.push(dayActivity);
+      }
+
+      return { trendPoints: dayPoints, trendDates: dateLabels };
+    }
+
+    const weekLabels = ['4周前', '3周前', '2周前', '本周'];
+    const weekPoints = [0, 0, 0, 0];
+    const now = Date.now();
+
+    posts.forEach(p => {
+      const postTime = new Date(p.createdAt || 0).getTime();
+      const daysAgo = Math.floor((now - postTime) / (1000 * 60 * 60 * 24));
+      const activity = Math.max(1, p.views || 0) + (p.likes || 0) * 2;
+
+      if (daysAgo <= 7) {
+        weekPoints[3] += activity;
+      } else if (daysAgo <= 14) {
+        weekPoints[2] += activity;
+      } else if (daysAgo <= 21) {
+        weekPoints[1] += activity;
+      } else if (daysAgo <= 28) {
+        weekPoints[0] += activity;
+      }
     });
 
-    return () => unsubscribe();
-  }, [user, reportType, refreshIndex]);
+    return { trendPoints: weekPoints, trendDates: weekLabels };
+  }, [posts, commentsList, reportType]);
 
   // SVG Chart Geometry Calculation
   const maxVal = Math.max(...trendPoints);
@@ -229,7 +215,7 @@ export default function AuthorReportSection({ user, onBack }: AuthorReportSectio
           </button>
           <div>
             <h3 className="text-base font-bold text-gray-900 font-display">创作者数据洞察 & 分析</h3>
-            <p className="text-xs text-gray-400">基于 Firestore 实时聚合 posts 与 comments 集合，绝无模拟或硬编码数据。</p>
+            <p className="text-xs text-gray-400">基于 Supabase PostgreSQL 实时聚合 posts 与 comments 表，绝无模拟或硬编码数据。</p>
           </div>
         </div>
 

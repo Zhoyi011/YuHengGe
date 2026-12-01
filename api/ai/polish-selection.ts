@@ -1,5 +1,5 @@
 import { GoogleGenAI, Type } from "@google/genai";
-import { applyApiCors, parseRequestBody, type ApiRequest, type ApiResponse } from "../_cors";
+import { applyApiCors, parseRequestBody, setApiCorsHeaders, type ApiRequest, type ApiResponse } from "../_cors";
 
 export default async function handler(req: ApiRequest, res: ApiResponse) {
   if (applyApiCors(req, res)) return;
@@ -116,6 +116,7 @@ ${safeFullContent || cleanSelected}
 
     return res.status(200).json({ suggestions });
   } catch (error: any) {
+    setApiCorsHeaders(req, res);
     console.error("Vercel AI Polish Selection Error:", error);
     return res.status(500).json({ error: error?.message || "AI 词句润色失败，请稍后重试。" });
   }
