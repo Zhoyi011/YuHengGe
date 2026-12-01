@@ -446,12 +446,39 @@ app.use("/api", (err: any, req: express.Request, res: express.Response, _next: e
 
 // Configure Vite middleware for development or Static Serving for production
 async function setupVite(httpServer: http.Server) {
-  const isProd = process.env.NODE_ENV === "production" || Boolean(process.env.K_SERVICE);
+  const kService = process.env.K_SERVICE || "";
+  const isAiStudioDevPreview =
+    process.env.NODE_ENV === "development" || kService.startsWith("ais-dev-");
+  const isProd =
+    !isAiStudioDevPreview &&
+    (process.env.NODE_ENV === "production" ||
+      Boolean(kService) ||
+      Boolean(process.argv[1]?.endsWith("server.cjs")));
+
   if (!isProd) {
     const hmrDisabled = process.env.DISABLE_HMR === "true";
     console.log(
       `Starting server in DEVELOPMENT mode with Vite Middleware (HMR ${hmrDisabled ? "disabled" : "enabled"})...`
     );
+
+    // Self-destruct any previously registered PWA Service Worker on dev/preview origins
+    // so browsers never serve stale cached index.html or old hashed JS chunks.
+    app.get("/sw.js", (_req, res) => {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      res.type("application/javascript; charset=utf-8").send(
+        `self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.map((key) => caches.delete(key))))
+      .then(() => self.registration.unregister())
+      .then(() => self.clients.matchAll({ type: 'window' }))
+      .then((clients) => clients.forEach((client) => client.navigate(client.url)))
+  );
+});`
+      );
+    });
+
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: {
@@ -500,7 +527,12 @@ async function setupVite(httpServer: http.Server) {
     const distPath = path.join(process.cwd(), "dist");
     app.use(express.static(distPath, {
       setHeaders: (res, filePath) => {
-        if (filePath.endsWith("version.json") || filePath.endsWith("sw.js") || filePath.endsWith("manifest.webmanifest")) {
+        if (
+          filePath.endsWith("index.html") ||
+          filePath.endsWith("version.json") ||
+          filePath.endsWith("sw.js") ||
+          filePath.endsWith("manifest.webmanifest")
+        ) {
           res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
         }
       },
@@ -509,6 +541,13 @@ async function setupVite(httpServer: http.Server) {
       if (req.path.startsWith("/api/")) {
         return res.status(404).json({ error: "API 接口不存在。" });
       }
+      if (
+        req.path.startsWith("/assets/") ||
+        /\.(?:js|mjs|css|map|png|jpe?g|gif|webp|svg|ico|json|woff2?|webmanifest)$/i.test(req.path)
+      ) {
+        return res.status(404).send("Not Found");
+      }
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
       res.sendFile(path.join(distPath, "index.html"));
     });
   }
