@@ -1,7 +1,7 @@
 {
   "name": "yuhengge-reading",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "欲衡阁 · 精品私密阅读专栏与个人书架平台",
   "author": "YuHengGe",
   "main": "electron/main.cjs",
