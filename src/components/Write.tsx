@@ -64,9 +64,18 @@ import ImageCropper from './ImageCropper';
 import MarkdownRenderer from './MarkdownRenderer';
 import { motion, AnimatePresence } from 'motion/react';
 import { TAG_CATEGORIES, AVAILABLE_TAGS } from '../utils/tagConstants';
-import { IMAGE_ACCEPT_TYPES, isSupportedImageFile, normalizeImageUrl, processImageFileForWeb } from '../utils/imageUtils';
+import { IMAGE_ACCEPT_TYPES, isSupportedImageFile } from '../utils/imageUtils';
+import {
+  containsDataImageUri,
+  getDisplayImageUrl,
+  isDataImageUri,
+  isPersistedImageUrl,
+  sanitizePersistedImageUrl,
+  uploadImageToCloudinary,
+} from '../utils/cloudinary';
 import { postApiJson } from '../utils/apiClient';
 import { safeLocalStorage } from '../utils/safeStorage';
+import { useOverlayBackHandler } from '../utils/backNavigation';
 
 // Chinese number parsing helper for chapter detection
 function chineseToNumber(str: string): number {
@@ -113,6 +122,7 @@ interface WriteProps {
   user: AppUser | null;
   draftId?: string | null;
   onNavigate: (route: string) => void;
+  onBack?: () => void;
 }
 
 interface SeriesChapterRef {
@@ -142,7 +152,7 @@ interface ContextMenuState {
   selectedText: string;
 }
 
-export default function Write({ user, draftId, onNavigate }: WriteProps) {
+export default function Write({ user, draftId, onNavigate, onBack }: WriteProps) {
   const isOwner = user && (user.role === 'owner' || user.email === 'zhoyilee@gmail.com');
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
@@ -154,6 +164,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [coverImage, setCoverImage] = useState('');
   const [croppingTarget, setCroppingTarget] = useState<{ url: string; mode: 'cover' | 'gallery'; index?: number } | null>(null);
+  const [isUploadingCroppedImage, setIsUploadingCroppedImage] = useState(false);
   const [activeTab, setActiveTab] = useState<'edit' | 'preview'>('edit');
 
   // Toast feedback state (replaces window.alert)
@@ -274,6 +285,34 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
   const [newSeriesDesc, setNewSeriesDesc] = useState('');
   const [newSeriesStatus, setNewSeriesStatus] = useState<'ongoing' | 'completed' | 'hiatus'>('ongoing');
   const [creatingSeriesLoading, setCreatingSeriesLoading] = useState(false);
+
+  useOverlayBackHandler(
+    aiSelectionModal.open,
+    () => setAiSelectionModal((prev) => ({ ...prev, open: false })),
+    { closeOnEscape: true }
+  );
+  useOverlayBackHandler(
+    aiTitlePanel.open,
+    () => setAiTitlePanel((prev) => ({ ...prev, open: false })),
+    { closeOnEscape: true }
+  );
+  useOverlayBackHandler(
+    contextMenu.open,
+    () => setContextMenu((prev) => ({ ...prev, open: false })),
+    { closeOnEscape: true }
+  );
+  useOverlayBackHandler(showTagModal, () => setShowTagModal(false), { closeOnEscape: true });
+  useOverlayBackHandler(showQuickImageModal, () => setShowQuickImageModal(false), {
+    closeOnEscape: true,
+  });
+  useOverlayBackHandler(showFindReplace, () => setShowFindReplace(false), { closeOnEscape: true });
+  useOverlayBackHandler(showSeriesChaptersList, () => setShowSeriesChaptersList(false), {
+    closeOnEscape: true,
+  });
+  useOverlayBackHandler(isCreatingNewSeries, () => setIsCreatingNewSeries(false), {
+    closeOnEscape: true,
+  });
+  useOverlayBackHandler(isFocusMode, () => setIsFocusMode(false), { closeOnEscape: true });
 
   // Smart series recognition & order recommendation states
   const [suggestedSeries, setSuggestedSeries] = useState<{ series: any; order: number } | null>(null);
@@ -665,13 +704,18 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
       }
       const existingShortId = shortIdRef.current;
 
+      if (isDataImageUri(coverImage) || images.some(isDataImageUri) || containsDataImageUri(content)) {
+        setSaveStatus('error');
+        return false;
+      }
+
       const payload = {
         id: currentPostIdRef.current,
         title: title || '未命名草稿',
         content: content || '',
         authorId: user.uid,
         authorName: user.username,
-        authorAvatar: user.avatar || '',
+        authorAvatar: sanitizePersistedImageUrl(user.avatar),
         images: images,
         coverImage: coverImage,
         status: status === 'published' ? ('published' as const) : ('draft' as const),
@@ -753,6 +797,10 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
       setShowTagModal(true);
       return;
     }
+    if (isDataImageUri(coverImage) || images.some(isDataImageUri) || containsDataImageUri(content)) {
+      showToast('检测到未上传的本地 Base64 图片编码，请改用图片上传或外部链接后再发布。', 'error');
+      return;
+    }
 
     setIsSaving(true);
     try {
@@ -792,7 +840,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
         content,
         authorId: user.uid,
         authorName: user.username,
-        authorAvatar: user.avatar || '',
+        authorAvatar: sanitizePersistedImageUrl(user.avatar),
         images: images,
         coverImage: coverImage,
         likes,
@@ -876,7 +924,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
     }
   };
 
-  // Upload or normalize an image file and insert Markdown at cursor
+  // Upload an image file to Cloudinary and insert Markdown at cursor
   const uploadAndInsertEditorImage = async (file: File, customAlt?: string) => {
     if (!isSupportedImageFile(file)) {
       showToast('不支持此图片格式，请选择 JPG / PNG / WebP / GIF / AVIF / BMP / SVG。', 'error');
@@ -884,44 +932,18 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
     }
     setIsUploadingEditorImage(true);
     try {
-      const processed = await processImageFileForWeb(file, {
+      const uploaded = await uploadImageToCloudinary(file, {
+        scene: 'post',
+        filename: file.name,
         maxDimension: 1800,
-        maxBytes: 400 * 1024,
       });
 
-      let finalUrl = processed.dataUrl;
-      const cloudName = safeLocalStorage.getItem('CLOUDINARY_CLOUD_NAME') || '';
-      const uploadPreset = safeLocalStorage.getItem('CLOUDINARY_UPLOAD_PRESET') || '';
-
-      if (cloudName && uploadPreset) {
-        try {
-          const blobRes = await fetch(processed.dataUrl);
-          const uploadBlob = await blobRes.blob();
-          const uploadFile = new File([uploadBlob], file.name || 'upload.webp', {
-            type: uploadBlob.type || file.type || 'image/webp',
-          });
-          const formData = new FormData();
-          formData.append('file', uploadFile);
-          formData.append('upload_preset', uploadPreset);
-          const response = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/image/upload`, {
-            method: 'POST',
-            body: formData,
-          });
-          if (response.ok) {
-            const data = await response.json();
-            if (data.secure_url) finalUrl = data.secure_url;
-          }
-        } catch (cloudErr) {
-          console.warn('Cloudinary paste/drop fallback to local normalized image:', cloudErr);
-        }
-      }
-
       const altText = (customAlt || file.name.replace(/\.[^/.]+$/, '') || '插图').trim();
-      insertTextAtCursor(`\n![${altText}](${finalUrl})\n`);
-      setImages((prev) => (prev.includes(finalUrl) ? prev : [...prev, finalUrl]));
-      showToast('图片已插入正文', 'success');
+      insertTextAtCursor(`\n![${altText}](${uploaded.secureUrl})\n`);
+      setImages((prev) => (prev.includes(uploaded.secureUrl) ? prev : [...prev, uploaded.secureUrl]));
+      showToast('图片已上传至云端并插入正文', 'success');
     } catch (err: any) {
-      showToast(err?.message || '图片读取失败，请尝试换一张图片。', 'error');
+      showToast(err?.message || '图片上传失败，请稍后重试。', 'error');
     } finally {
       setIsUploadingEditorImage(false);
     }
@@ -1256,10 +1278,10 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
         <h3 className="text-lg font-bold text-zinc-900 font-display">无权访问</h3>
         <p className="text-zinc-500 mt-2 text-sm">写作页仅限作者 (Author) 或管理员 (Owner) 访问。请联系站长开通权限。</p>
         <button
-          onClick={() => onNavigate('home')}
+          onClick={() => (onBack ? onBack() : onNavigate('home'))}
           className="mt-6 px-4 py-2 bg-indigo-600 text-white rounded-xl text-sm font-semibold hover:bg-indigo-500 transition-colors cursor-pointer"
         >
-          返回首页
+          返回上一页
         </button>
       </div>
     );
@@ -1309,9 +1331,9 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
         <div className="flex items-center gap-3">
           <button
             type="button"
-            onClick={() => onNavigate('home')}
+            onClick={() => (onBack ? onBack() : onNavigate('home'))}
             className="p-2.5 rounded-xl bg-white border border-zinc-200/80 text-zinc-600 hover:text-zinc-900 transition-colors shadow-2xs cursor-pointer"
-            title="返回列表"
+            title="返回上一页"
           >
             <ArrowLeft className="h-4 w-4" />
           </button>
@@ -2052,13 +2074,13 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
                       <button
                         type="button"
                         onClick={() => {
-                          const normalized = normalizeImageUrl(quickImageUrl);
-                          if (!normalized) {
-                            showToast('请输入有效的 http(s) 或 Data URL 图片地址', 'error');
+                          const trimmed = quickImageUrl.trim();
+                          if (!isPersistedImageUrl(trimmed)) {
+                            showToast('请输入有效的 http:// 或 https:// 图片地址（不支持 Base64 编码）', 'error');
                             return;
                           }
-                          insertTextAtCursor(`\n![${quickImageAlt.trim() || '插图'}](${normalized})\n`);
-                          setImages((prev) => (prev.includes(normalized) ? prev : [...prev, normalized]));
+                          insertTextAtCursor(`\n![${quickImageAlt.trim() || '插图'}](${trimmed})\n`);
+                          setImages((prev) => (prev.includes(trimmed) ? prev : [...prev, trimmed]));
                           setQuickImageUrl('');
                           setQuickImageAlt('');
                           setShowQuickImageModal(false);
@@ -2269,6 +2291,7 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
               <ImageUploader
                 label="添加配图或贴图链接（支持多选）"
                 onUploadSuccess={handleAuxImageAdded}
+                scene="post"
                 enableCrop={false}
                 multiple={true}
                 allowUrlInput={true}
@@ -2286,11 +2309,12 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
                       {(coverImage || images[0]) && (
                         <button
                           type="button"
+                          disabled={isUploadingCroppedImage}
                           onClick={() => setCroppingTarget({ url: coverImage || images[0], mode: 'cover' })}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[10px] font-bold cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[10px] font-bold cursor-pointer disabled:opacity-50"
                         >
                           <Crop className="h-3 w-3" />
-                          裁切封面
+                          {isUploadingCroppedImage ? '上传中...' : '裁切封面'}
                         </button>
                       )}
                       {coverImage && (
@@ -2308,9 +2332,14 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
 
                   <div className="relative aspect-video w-full rounded-xl overflow-hidden border border-zinc-200 bg-zinc-100">
                     <img
-                      src={coverImage || images[0]}
+                      src={getDisplayImageUrl(coverImage || images[0], {
+                        width: 800,
+                        crop: 'limit',
+                        quality: 'auto:good',
+                      })}
                       alt="Current Cover"
                       className="w-full h-full object-cover object-center"
+                      referrerPolicy="no-referrer"
                     />
                     <span className="absolute top-2 left-2 bg-zinc-900/75 backdrop-blur-xs text-white text-[10px] font-bold px-2 py-0.5 rounded-md">
                       封面图
@@ -2336,7 +2365,16 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
                               onClick={() => setCoverImage(img)}
                               className="relative aspect-video rounded-lg overflow-hidden bg-zinc-200 cursor-pointer"
                             >
-                              <img src={img} alt={`配图 ${idx + 1}`} className="w-full h-full object-cover" />
+                              <img
+                                src={getDisplayImageUrl(img, {
+                                  width: 400,
+                                  crop: 'limit',
+                                  quality: 'auto:good',
+                                })}
+                                alt={`配图 ${idx + 1}`}
+                                className="w-full h-full object-cover"
+                                referrerPolicy="no-referrer"
+                              />
                               {isSelected && (
                                 <span className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[9px] font-bold">
                                   封面
@@ -2910,22 +2948,39 @@ export default function Write({ user, draftId, onNavigate }: WriteProps) {
             title={croppingTarget.mode === 'cover' ? '裁切文章封面图' : '裁切文章配图'}
             defaultAspectRatio={croppingTarget.mode === 'cover' ? '16:9' : 'free'}
             maxOutputDim={1600}
-            onCropComplete={(croppedBase64) => {
-              if (croppingTarget.mode === 'cover') {
-                setCoverImage(croppedBase64);
-                showToast('封面图片已裁切更新', 'success');
-              } else if (typeof croppingTarget.index === 'number') {
-                const oldUrl = images[croppingTarget.index];
-                setImages((prev) => prev.map((item, i) => (i === croppingTarget.index ? croppedBase64 : item)));
-                if (coverImage === oldUrl) {
-                  setCoverImage(croppedBase64);
-                }
-                if (oldUrl && content.includes(oldUrl)) {
-                  applyContentChange(content.split(oldUrl).join(croppedBase64), true);
-                }
-                showToast('配图裁切完成并已同步更新', 'success');
-              }
+            onCropComplete={async (croppedBase64) => {
+              const target = croppingTarget;
               setCroppingTarget(null);
+              setIsUploadingCroppedImage(true);
+              showToast('正在将裁切后的图片上传至云端...', 'info');
+
+              try {
+                const uploaded = await uploadImageToCloudinary(croppedBase64, {
+                  scene: target.mode === 'cover' ? 'cover' : 'post',
+                  filename: `${target.mode}_${currentPostIdRef.current}_${Date.now()}`,
+                  maxDimension: 1600,
+                });
+                const nextUrl = uploaded.secureUrl;
+
+                if (target.mode === 'cover') {
+                  setCoverImage(nextUrl);
+                  showToast('封面图片已裁切并上传同步', 'success');
+                } else if (typeof target.index === 'number') {
+                  const oldUrl = images[target.index];
+                  setImages((prev) => prev.map((item, i) => (i === target.index ? nextUrl : item)));
+                  if (coverImage === oldUrl) {
+                    setCoverImage(nextUrl);
+                  }
+                  if (oldUrl && content.includes(oldUrl)) {
+                    applyContentChange(content.split(oldUrl).join(nextUrl), true);
+                  }
+                  showToast('配图裁切完成并已上传同步', 'success');
+                }
+              } catch (err: any) {
+                showToast(err?.message || '裁切图片上传失败，请稍后重试', 'error');
+              } finally {
+                setIsUploadingCroppedImage(false);
+              }
             }}
             onCancel={() => {
               setCroppingTarget(null);

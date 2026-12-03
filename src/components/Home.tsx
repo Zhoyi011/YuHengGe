@@ -14,6 +14,8 @@ import { showAppToast } from '../utils/toast';
 import { safeLocalStorage } from '../utils/safeStorage';
 import { detectPlatformEnvironment, isSafeHttpUrl, openExternalUrl } from '../utils/platform';
 import { useR18Privacy } from '../utils/r18Privacy';
+import { getDisplayImageUrl } from '../utils/cloudinary';
+import { useOverlayBackHandler } from '../utils/backNavigation';
 import {
   getCachedActiveCampaignEvents,
   getCachedActiveCpPoll,
@@ -106,6 +108,22 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor, q
   const [claimSubmitting, setClaimSubmitting] = useState(false);
   const [pendingDeleteBountyId, setPendingDeleteBountyId] = useState<string | null>(null);
   const [deletingBounty, setDeletingBounty] = useState(false);
+
+  useOverlayBackHandler(showTagModal, () => setShowTagModal(false), { closeOnEscape: true });
+  useOverlayBackHandler(
+    showBountyModal,
+    () => {
+      if (!bountySubmitting) setShowBountyModal(false);
+    },
+    { closeOnEscape: true }
+  );
+  useOverlayBackHandler(
+    Boolean(claimingBountyId),
+    () => {
+      if (!claimSubmitting) setClaimingBountyId(null);
+    },
+    { closeOnEscape: true }
+  );
 
   // 4. Reader Fan List & Trending
   const [topFansList, setTopFansList] = useState<{ userId: string; username: string; avatar: string; score: number }[]>([]);
@@ -1267,9 +1285,10 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor, q
                         >
                           {post.authorAvatar ? (
                             <img
-                              src={post.authorAvatar}
+                              src={getDisplayImageUrl(post.authorAvatar, { width: 80, height: 80, crop: 'fill', quality: 'auto:good' })}
                               alt={post.authorName}
                               className="h-5 w-5 rounded-full object-cover border border-gray-100 shadow-3xs group-hover:scale-105 transition-all"
+                              referrerPolicy="no-referrer"
                             />
                           ) : (
                             <span className="p-0.5 bg-indigo-50 text-indigo-500 rounded-full">
@@ -1656,7 +1675,12 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor, q
                         <div className="flex gap-2.5 items-center min-w-0 text-left">
                           <div className="h-8 w-8 rounded-full bg-gray-100 overflow-hidden shrink-0">
                             {bounty.avatar ? (
-                              <img src={bounty.avatar} alt={bounty.username} className="h-full w-full object-cover" referrerPolicy="no-referrer" />
+                              <img
+                                src={getDisplayImageUrl(bounty.avatar, { width: 96, height: 96, crop: 'fill', quality: 'auto:good' })}
+                                alt={bounty.username}
+                                className="h-full w-full object-cover"
+                                referrerPolicy="no-referrer"
+                              />
                             ) : (
                               <div className="h-full w-full flex items-center justify-center bg-amber-50 text-amber-600 text-xs font-bold">
                                 {bounty.username.slice(0, 1)}
@@ -1719,7 +1743,12 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor, q
                                   <div className="flex gap-1.5 items-center font-sans">
                                     <div className="h-5 w-5 rounded-full overflow-hidden shrink-0 bg-gray-100">
                                       {claim.avatar ? (
-                                        <img src={claim.avatar} alt={claim.username} className="h-full w-full object-cover" referrerPolicy="no-referrer" />
+                                        <img
+                                          src={getDisplayImageUrl(claim.avatar, { width: 80, height: 80, crop: 'fill', quality: 'auto:good' })}
+                                          alt={claim.username}
+                                          className="h-full w-full object-cover"
+                                          referrerPolicy="no-referrer"
+                                        />
                                       ) : (
                                         <div className="h-full w-full flex items-center justify-center bg-indigo-50 text-indigo-600 text-[8px] font-bold">
                                           {claim.username.slice(0, 1)}
@@ -1915,7 +1944,12 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor, q
 
                           <div className="h-7 w-7 rounded-full bg-gray-150 overflow-hidden shrink-0">
                             {fan.avatar ? (
-                              <img src={fan.avatar} alt={fan.username} className="h-full w-full object-cover" referrerPolicy="no-referrer" />
+                              <img
+                                src={getDisplayImageUrl(fan.avatar, { width: 96, height: 96, crop: 'fill', quality: 'auto:good' })}
+                                alt={fan.username}
+                                className="h-full w-full object-cover"
+                                referrerPolicy="no-referrer"
+                              />
                             ) : (
                               <div className="h-full w-full flex items-center justify-center bg-indigo-50 text-indigo-650 text-[10px] font-bold">
                                 {fan.username.slice(0, 1)}

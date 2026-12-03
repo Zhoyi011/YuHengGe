@@ -5,6 +5,7 @@ import { Bookmark, BookOpen, Trash2, ArrowLeft, Loader2, Heart, Calendar, Clock,
 import ImageWrapper from './ImageWrapper';
 import { safeLocalStorage } from '../utils/safeStorage';
 import { motion, AnimatePresence } from 'motion/react';
+import { useOverlayBackHandler } from '../utils/backNavigation';
 import {
   getCachedUserBookmarks,
   getCachedUserHistory,
@@ -16,6 +17,7 @@ interface BookshelfProps {
   user: AppUser | null;
   onNavigate: (route: string) => void;
   onSelectPost: (postId: string) => void;
+  onBack?: () => void;
 }
 
 interface BookmarkItem {
@@ -46,7 +48,7 @@ interface HistoryItem {
   updatedAt: string;
 }
 
-export default function Bookshelf({ user, onNavigate, onSelectPost }: BookshelfProps) {
+export default function Bookshelf({ user, onNavigate, onSelectPost, onBack }: BookshelfProps) {
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<'all' | 'want' | 'reading' | 'read' | 'history' | 'offline'>('all');
@@ -59,6 +61,10 @@ export default function Bookshelf({ user, onNavigate, onSelectPost }: BookshelfP
     message: string;
     onConfirm: () => void;
   } | null>(null);
+
+  useOverlayBackHandler(Boolean(confirmDialog?.isOpen), () => setConfirmDialog(null), {
+    closeOnEscape: true,
+  });
 
   // Load offline saved posts from local storage
   useEffect(() => {
@@ -216,8 +222,9 @@ export default function Bookshelf({ user, onNavigate, onSelectPost }: BookshelfP
       {/* Header */}
       <div className="flex items-center gap-3 mb-6 sm:mb-8">
         <button
-          onClick={() => onNavigate('home')}
+          onClick={() => (onBack ? onBack() : onNavigate('home'))}
           className="min-h-[40px] min-w-[40px] flex items-center justify-center p-2 rounded-xl bg-white border border-gray-100 text-gray-500 hover:text-gray-700 transition-colors shadow-sm cursor-pointer shrink-0"
+          title="返回上一页"
         >
           <ArrowLeft className="h-4 w-4" />
         </button>

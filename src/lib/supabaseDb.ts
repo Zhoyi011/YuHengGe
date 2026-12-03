@@ -25,6 +25,12 @@ import {
   mapRowToWritingSubscription,
   mapSeriesToRow,
 } from './supabase';
+import {
+  assertNoDataImageUri,
+  assertSafeMarkdownImages,
+  isPersistedImageUrl,
+  sanitizePersistedImageUrl,
+} from '../utils/cloudinary';
 
 export const mapNotificationRowFromRealtime = mapRowToNotification;
 import {
@@ -92,7 +98,9 @@ export async function getAuthorsDirectory(limitCount = 100): Promise<AppUser[]> 
     .in('role', ['author', 'owner'])
     .limit(limitCount);
   if (error) throw error;
-  return (data || []).map(mapRowToAppUser);
+  return (data || [])
+    .map(mapRowToAppUser)
+    .filter((u) => !u.isDeactivated && u.status !== 'deactivated');
 }
 
 export async function getUsersForMessaging(limitCount = 100): Promise<AppUser[]> {
@@ -101,7 +109,9 @@ export async function getUsersForMessaging(limitCount = 100): Promise<AppUser[]>
     .select('*')
     .limit(limitCount);
   if (error) throw error;
-  return (data || []).map(mapRowToAppUser);
+  return (data || [])
+    .map(mapRowToAppUser)
+    .filter((u) => !u.isDeactivated && u.status !== 'deactivated');
 }
 
 export async function getUsersByIds(ids: string[]): Promise<AppUser[]> {
@@ -135,14 +145,190 @@ export async function getOwnerUser(): Promise<AppUser | null> {
 }
 
 export async function updateUser(uid: string, patch: Partial<AppUser>): Promise<void> {
-  const payload = mapAppUserPatchToRow(patch);
+  if (patch.avatar !== undefined) {
+    assertNoDataImageUri(patch.avatar, '用户头像');
+  }
+
+  const normalizedPatch: Partial<AppUser> = { ...patch };
+  if (normalizedPatch.birthday) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(normalizedPatch.birthday).trim());
+    if (match) {
+      const y = Number(match[1]);
+      const m = Number(match[2]);
+      const d = Number(match[3]);
+      const bd = new Date(y, m - 1, d);
+      if (bd.getFullYear() === y && bd.getMonth() === m - 1 && bd.getDate() === d) {
+        const now = new Date();
+        let age = now.getFullYear() - y;
+        const diff = now.getMonth() + 1 - m;
+        if (diff < 0 || (diff === 0 && now.getDate() < d)) age -= 1;
+        if (age < 18) {
+          normalizedPatch.filterR18 = true;
+          normalizedPatch.autoBlurR18 = true;
+        }
+      }
+    }
+  }
+
+  const payload = mapAppUserPatchToRow(normalizedPatch);
   if (Object.keys(payload).length === 0) return;
   const { error } = await supabase.from('users').update(payload).eq('id', uid);
-  if (error) throw error;
+  if (error) {
+    const code = String((error as any).code || '').toUpperCase();
+    const msg = String(error.message || '').toLowerCase();
+    const isMissingColumn =
+      code === '42703' ||
+      code === 'PGRST204' ||
+      msg.includes('column') ||
+      msg.includes('schema cache');
+
+    if (isMissingColumn) {
+      if (normalizedPatch.status === 'active') {
+        const { error: fallbackErr } = await supabase
+          .from('users')
+          .update({ status: 'active' })
+          .eq('id', uid);
+        if (fallbackErr) throw fallbackErr;
+      } else if (
+        normalizedPatch.bannedUntil !== undefined ||
+        normalizedPatch.banReason !== undefined ||
+        normalizedPatch.isBanned !== undefined
+      ) {
+        throw new Error(
+          '数据库尚未更新封禁理由与封禁时长字段，请先在 Supabase SQL Editor 运行最新的 supabase/schema.sql 脚本'
+        );
+      } else {
+        // Strip optional newly introduced author-metadata columns if schema migration hasn't run yet
+        const optionalKeys = [
+          'author_tag',
+          'author_note_theme',
+          'author_schedule',
+          'is_deactivated',
+          'deactivated_at',
+        ];
+        const strippedPayload = { ...payload };
+        let removedAny = false;
+        for (const k of optionalKeys) {
+          if (k in strippedPayload) {
+            delete strippedPayload[k];
+            removedAny = true;
+          }
+        }
+        if (removedAny) {
+          if (Object.keys(strippedPayload).length > 0) {
+            const { error: retryErr } = await supabase
+              .from('users')
+              .update(strippedPayload)
+              .eq('id', uid);
+            if (retryErr) throw retryErr;
+          }
+        } else {
+          throw error;
+        }
+      }
+    } else {
+      throw error;
+    }
+  }
   if (typeof window !== 'undefined') {
     window.dispatchEvent(
-      new CustomEvent('yuhengge:user-updated', { detail: { uid, patch } })
+      new CustomEvent('yuhengge:user-updated', { detail: { uid, patch: normalizedPatch } })
     );
+  }
+}
+
+export async function deactivateCurrentAccount(uid: string): Promise<void> {
+  if (!uid) {
+    throw new Error('缺少当前账号标识，无法注销');
+  }
+
+  const { data, error } = await supabase.rpc('deactivate_my_account');
+  if (!error) {
+    if (data && typeof data === 'object' && (data as Record<string, any>).success === false) {
+      throw new Error('注销失败，请稍后重试');
+    }
+    return;
+  }
+
+  const code = String((error as any).code || '').toUpperCase();
+  const msg = String(error.message || '');
+  const isMissingRpc =
+    code === '42883' ||
+    code === 'PGRST202' ||
+    msg.toLowerCase().includes('could not find the function') ||
+    msg.toLowerCase().includes('does not exist');
+
+  if (!isMissingRpc) {
+    throw new Error(msg || '账号注销失败，请稍后重试');
+  }
+
+  // Fallback client cleanup if deactivate_my_account RPC is not deployed yet
+  const safeDelete = async (table: string, filterFn: (q: any) => any) => {
+    try {
+      await filterFn(supabase.from(table).delete());
+    } catch {
+      // Ignore individual cleanup errors on optional/missing rows
+    }
+  };
+
+  await Promise.all([
+    safeDelete('bookmarks', (q) => q.eq('user_id', uid)),
+    safeDelete('history', (q) => q.eq('user_id', uid)),
+    safeDelete('follows', (q) => q.eq('follower_id', uid)),
+    safeDelete('follows', (q) => q.eq('following_id', uid)),
+    safeDelete('writing_subscriptions', (q) => q.eq('user_id', uid)),
+    safeDelete('writing_subscriptions', (q) => q.eq('author_id', uid)),
+    safeDelete('notifications', (q) => q.eq('recipient_id', uid)),
+    safeDelete('notifications', (q) => q.eq('sender_id', uid)),
+    safeDelete('messages', (q) => q.eq('sender_id', uid)),
+    safeDelete('messages', (q) => q.eq('recipient_id', uid)),
+    safeDelete('user_streaks', (q) => q.eq('user_id', uid)),
+    safeDelete('reading_time_stats', (q) => q.eq('user_id', uid)),
+    safeDelete('user_night_owl_counts', (q) => q.eq('user_id', uid)),
+    safeDelete('author_applications', (q) => q.eq('user_id', uid)),
+    safeDelete('booklists', (q) => q.eq('user_id', uid)),
+    safeDelete('cp_voter_logs', (q) => q.eq('user_id', uid)),
+    safeDelete('short_reviews', (q) => q.eq('user_id', uid)),
+    safeDelete('questions', (q) => q.eq('user_id', uid)),
+    safeDelete('comments', (q) => q.eq('user_id', uid)),
+    safeDelete('story_bounties', (q) => q.eq('user_id', uid)),
+    safeDelete('posts', (q) => q.eq('author_id', uid)),
+    safeDelete('series', (q) => q.eq('author_id', uid)),
+  ]);
+
+  const scrubPayload: Record<string, unknown> = {
+    email: '',
+    username: '已注销用户',
+    birthday: '',
+    avatar: '',
+    onboarded: false,
+    filter_r18: true,
+    auto_blur_r18: true,
+    update_plan: '',
+    badges: [],
+    age_confirmed: false,
+    status: 'deactivated',
+    is_deactivated: true,
+    deactivated_at: new Date().toISOString(),
+  };
+
+  const { error: scrubErr } = await supabase.from('users').update(scrubPayload).eq('id', uid);
+  if (scrubErr) {
+    // Fallback if older schema check constraint lacks 'deactivated'
+    const minimalScrub: Record<string, unknown> = {
+      email: '',
+      username: '已注销用户',
+      birthday: '',
+      avatar: '',
+      onboarded: false,
+      filter_r18: true,
+      auto_blur_r18: true,
+      update_plan: '',
+      badges: [],
+      age_confirmed: false,
+    };
+    const { error: minErr } = await supabase.from('users').update(minimalScrub).eq('id', uid);
+    if (minErr) throw minErr;
   }
 }
 
@@ -232,12 +418,20 @@ export async function getPublishedPostsBySeries(seriesId: string, limitCount = 1
 }
 
 export async function upsertPost(post: Partial<Post> & { id: string }): Promise<void> {
+  assertNoDataImageUri(post.coverImage, '文章封面');
+  assertNoDataImageUri(post.images, '文章配图');
+  assertNoDataImageUri(post.authorAvatar, '作者头像');
+  assertSafeMarkdownImages(post.content, '文章正文');
   const row = mapPostToRow(post);
   const { error } = await supabase.from('posts').upsert(row, { onConflict: 'id' });
   if (error) throw error;
 }
 
 export async function updatePost(postId: string, patch: Partial<Post>): Promise<void> {
+  assertNoDataImageUri(patch.coverImage, '文章封面');
+  assertNoDataImageUri(patch.images, '文章配图');
+  assertNoDataImageUri(patch.authorAvatar, '作者头像');
+  assertSafeMarkdownImages(patch.content, '文章正文');
   const row = mapPostToRow(patch);
   if (Object.keys(row).length === 0) return;
   const { error } = await supabase.from('posts').update(row).eq('id', postId);
@@ -254,6 +448,9 @@ export async function updatePostsAuthorMeta(
   authorName: string,
   authorAvatar?: string
 ): Promise<void> {
+  if (authorAvatar !== undefined) {
+    assertNoDataImageUri(authorAvatar, '作者头像');
+  }
   const patch: Record<string, unknown> = { author_name: authorName };
   if (authorAvatar !== undefined) {
     patch.author_avatar = authorAvatar;
@@ -321,6 +518,7 @@ export async function getSeriesByAuthor(authorId: string, limitCount = 30): Prom
 }
 
 export async function createSeries(series: Series): Promise<Series> {
+  assertNoDataImageUri(series.coverImage, '系列封面');
   const row = mapSeriesToRow(series);
   const { data, error } = await supabase
     .from('series')
@@ -332,6 +530,7 @@ export async function createSeries(series: Series): Promise<Series> {
 }
 
 export async function updateSeries(seriesId: string, patch: Partial<Series>): Promise<void> {
+  assertNoDataImageUri(patch.coverImage, '系列封面');
   const row = mapSeriesToRow(patch);
   const { error } = await supabase.from('series').update(row).eq('id', seriesId);
   if (error) throw error;
@@ -391,10 +590,10 @@ export async function followUser(payload: Omit<Follow, 'id'>): Promise<Follow> {
     id,
     follower_id: payload.followerId,
     follower_name: payload.followerName,
-    follower_avatar: payload.followerAvatar,
+    follower_avatar: sanitizePersistedImageUrl(payload.followerAvatar),
     following_id: payload.followingId,
     following_name: payload.followingName,
-    following_avatar: payload.followingAvatar,
+    following_avatar: sanitizePersistedImageUrl(payload.followingAvatar),
     created_at: payload.createdAt || new Date().toISOString(),
   };
   const { data, error } = await supabase
@@ -490,7 +689,7 @@ export async function createNotification(
     recipient_id: payload.recipientId,
     sender_id: payload.senderId,
     sender_name: payload.senderName,
-    sender_avatar: payload.senderAvatar || '',
+    sender_avatar: sanitizePersistedImageUrl(payload.senderAvatar),
     type: payload.type,
     title: payload.title,
     body: payload.body,
@@ -517,7 +716,7 @@ export async function createNotificationsBulk(
     recipient_id: payload.recipientId,
     sender_id: payload.senderId,
     sender_name: payload.senderName,
-    sender_avatar: payload.senderAvatar || '',
+    sender_avatar: sanitizePersistedImageUrl(payload.senderAvatar),
     type: payload.type,
     title: payload.title,
     body: payload.body,
@@ -593,7 +792,7 @@ export async function getBookmarkState(
 export async function upsertBookmark(payload: Bookmark): Promise<Bookmark> {
   const st = payload.state || payload.status || 'want';
   const author = payload.authorName || payload.postAuthor || '';
-  const cover = payload.coverImage || payload.postCover || '';
+  const cover = sanitizePersistedImageUrl(payload.coverImage || payload.postCover || '');
   const row = {
     id: payload.id || `${payload.userId}_${payload.postId}`,
     user_id: payload.userId,
@@ -641,7 +840,7 @@ export async function upsertHistory(payload: HistoryItem): Promise<HistoryItem> 
     post_id: payload.postId,
     post_title: payload.postTitle,
     author_name: payload.authorName,
-    cover_image: payload.coverImage || '',
+    cover_image: sanitizePersistedImageUrl(payload.coverImage),
     is_r18: Boolean(payload.isR18),
     progress: Number(payload.progress ?? 0),
     updated_at: payload.updatedAt || new Date().toISOString(),
@@ -702,7 +901,7 @@ export async function createComment(payload: Omit<Comment, 'id'> & { id?: string
     post_id: payload.postId,
     user_id: payload.userId,
     username: payload.username,
-    avatar: payload.avatar || '',
+    avatar: sanitizePersistedImageUrl(payload.avatar),
     content: payload.content,
     created_at: payload.createdAt || new Date().toISOString(),
     replies: payload.replies || [],
@@ -749,7 +948,7 @@ export async function createShortReview(
     post_id: payload.postId,
     user_id: payload.userId,
     username: payload.username,
-    avatar: payload.avatar || '',
+    avatar: sanitizePersistedImageUrl(payload.avatar),
     content: payload.content,
     is_featured: Boolean(payload.isFeatured),
     created_at: payload.createdAt || new Date().toISOString(),
@@ -795,7 +994,7 @@ export async function createQuestion(
     post_id: payload.postId,
     user_id: payload.userId,
     username: payload.username,
-    avatar: payload.avatar || '',
+    avatar: sanitizePersistedImageUrl(payload.avatar),
     question: payload.question,
     answer: payload.answer || null,
     answered_at: payload.answeredAt || null,
@@ -858,10 +1057,10 @@ export async function sendMessage(
     id: payload.id || generateId(),
     sender_id: payload.senderId,
     sender_name: payload.senderName,
-    sender_avatar: payload.senderAvatar || '',
+    sender_avatar: sanitizePersistedImageUrl(payload.senderAvatar),
     recipient_id: payload.recipientId,
     recipient_name: payload.recipientName,
-    recipient_avatar: payload.recipientAvatar || '',
+    recipient_avatar: sanitizePersistedImageUrl(payload.recipientAvatar),
     body: payload.body ?? payload.content ?? '',
     read: Boolean(payload.read ?? false),
     is_silent: Boolean(payload.isSilent ?? false),
@@ -973,12 +1172,118 @@ export async function createReport(payload: Omit<Report, 'id'> & { id?: string }
   return mapRowToReport(data);
 }
 
-export async function updateReportStatus(reportId: string, status: Report['status']): Promise<void> {
+export async function updateReportStatus(
+  reportId: string,
+  status: Report['status'],
+  adminNote?: string
+): Promise<void> {
+  const payload: Record<string, unknown> = { status };
+  if (adminNote !== undefined) {
+    payload.admin_note = adminNote;
+  }
+  if (status === 'resolved' || status === 'invalid') {
+    payload.handled_at = new Date().toISOString();
+  }
   const { error } = await supabase
     .from('reports')
-    .update({ status })
+    .update(payload)
     .eq('id', reportId);
-  if (error) throw error;
+  if (error) {
+    const code = String((error as any).code || '').toUpperCase();
+    const msg = String(error.message || '').toLowerCase();
+    if (
+      code === '42703' ||
+      code === 'PGRST204' ||
+      msg.includes('column') ||
+      msg.includes('schema cache')
+    ) {
+      const { error: fallbackErr } = await supabase
+        .from('reports')
+        .update({ status })
+        .eq('id', reportId);
+      if (fallbackErr) throw fallbackErr;
+      return;
+    }
+    throw error;
+  }
+}
+
+export interface SubmitUserReportParams {
+  targetUserId: string;
+  reportCategory: 'normal' | 'secondary_ban_evasion';
+  reason: string;
+  details: string;
+  evidenceUrls: string[];
+}
+
+export interface SubmitUserReportResult {
+  autoBanned: boolean;
+  reportId: string;
+  matchedBannedUserId: string | null;
+  matchedBannedUsername: string | null;
+  bannedUntil: string | null;
+  banReason: string | null;
+  message: string;
+}
+
+export async function submitUserReport(
+  params: SubmitUserReportParams
+): Promise<SubmitUserReportResult> {
+  assertNoDataImageUri(params.evidenceUrls, '举报截图证据');
+  const cleanUrls = (params.evidenceUrls || [])
+    .map((u) => String(u || '').trim())
+    .filter((u) => u && isPersistedImageUrl(u) && /^https?:\/\//i.test(u));
+
+  if (params.reportCategory === 'secondary_ban_evasion') {
+    if (!params.details.trim()) {
+      throw new Error('请填写情况说明或原封禁账号线索');
+    }
+    if (cleanUrls.length === 0) {
+      throw new Error('二次举报请至少上传一张截图作为关联证据');
+    }
+  } else if (!params.reason.trim()) {
+    throw new Error('请选择或填写举报原因');
+  }
+
+  const { data, error } = await supabase.rpc('submit_user_report', {
+    p_target_user_id: params.targetUserId,
+    p_report_category: params.reportCategory,
+    p_reason: params.reason.trim(),
+    p_details: params.details.trim(),
+    p_evidence_urls: cleanUrls,
+  });
+
+  if (error) {
+    const code = String((error as any).code || '').toUpperCase();
+    const msg = String(error.message || '');
+    if (
+      code === '42883' ||
+      code === 'PGRST202' ||
+      msg.toLowerCase().includes('could not find the function') ||
+      msg.toLowerCase().includes('does not exist')
+    ) {
+      throw new Error(
+        '数据库尚未更新用户举报与二次封禁联动函数，请先在 Supabase SQL Editor 运行最新的 supabase/schema.sql 脚本'
+      );
+    }
+    throw new Error(msg || '提交举报失败，请稍后重试');
+  }
+
+  const payload = (data || {}) as Record<string, any>;
+  return {
+    autoBanned: Boolean(payload.auto_banned),
+    reportId: String(payload.report_id || ''),
+    matchedBannedUserId: payload.matched_banned_user_id ? String(payload.matched_banned_user_id) : null,
+    matchedBannedUsername: payload.matched_banned_username ? String(payload.matched_banned_username) : null,
+    bannedUntil: payload.banned_until ? String(payload.banned_until) : null,
+    banReason: payload.ban_reason ? String(payload.ban_reason) : null,
+    message: String(
+      payload.message ||
+        (payload.auto_banned
+          ? '系统已核实其关联封禁记录并自动处理'
+          : '举报已提交至管理后台人工核查')
+    ),
+  };
 }
 
 export async function getUserLatestApplication(userId: string): Promise<AuthorApplication | null> {
@@ -1059,7 +1364,7 @@ export async function createStoryBounty(
     id: payload.id || generateId(),
     user_id: payload.userId,
     username: payload.username,
-    avatar: payload.avatar || '',
+    avatar: sanitizePersistedImageUrl(payload.avatar),
     title: payload.title,
     description: payload.description,
     reward_amount: Number(payload.rewardAmount || 50),
@@ -1207,7 +1512,7 @@ export async function createBooklist(
     id: payload.id || generateId(),
     user_id: payload.userId,
     username: payload.username,
-    user_avatar: payload.userAvatar || '',
+    user_avatar: sanitizePersistedImageUrl(payload.userAvatar),
     title: payload.title,
     description: payload.description,
     post_ids: payload.postIds || [],

@@ -40,6 +40,7 @@ import {
 import { ArrowLeft, Heart, Calendar, User, Trash2, Edit, Loader2, Sparkles, AlertTriangle, CheckCircle, X, Copy, UserPlus, UserCheck, MessageSquare, Bookmark as BookmarkIcon, Check, AlertCircle, ChevronDown, Download, Star, BookOpen, Wifi, WifiOff, Smartphone, Cloud, Play, Pause, Square, Volume2, Headphones, Settings, ChevronRight, ChevronLeft, Award } from 'lucide-react';
 import ImageWrapper, { isSaveDataEnabled } from './ImageWrapper';
 import { safeLocalStorage } from '../utils/safeStorage';
+import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/cloudinary';
 import { getDriveAccessToken, connectGoogleDrive, searchOrCreateFolder, backupPostToDrive } from '../utils/googleDrive';
 import {
   buildPostShareUrl,
@@ -49,6 +50,7 @@ import {
 import { copyTextToClipboard } from '../utils/clipboard';
 import { motion, AnimatePresence } from 'motion/react';
 import { useR18Privacy } from '../utils/r18Privacy';
+import { useOverlayBackHandler } from '../utils/backNavigation';
 
 interface PostDetailProps {
   postId: string;
@@ -1094,6 +1096,31 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
   const [submittingReport, setSubmittingReport] = useState(false);
   const [reasonDropdownOpen, setReasonDropdownOpen] = useState(false);
 
+  useOverlayBackHandler(
+    showDeleteModal,
+    () => {
+      if (!deleting) setShowDeleteModal(false);
+    },
+    { closeOnEscape: true }
+  );
+  useOverlayBackHandler(showDriveAuthModal, () => setShowDriveAuthModal(false), {
+    closeOnEscape: true,
+  });
+  useOverlayBackHandler(
+    showReportModal,
+    () => {
+      if (!submittingReport) setShowReportModal(false);
+    },
+    { closeOnEscape: true }
+  );
+  useOverlayBackHandler(showTtsSettings, () => setShowTtsSettings(false), { closeOnEscape: true });
+  useOverlayBackHandler(authorMenuOpen, () => setAuthorMenuOpen(false), { closeOnEscape: true });
+  useOverlayBackHandler(
+    Boolean(showR18Warning && post?.isR18 && !isR18Expanded),
+    () => onBack(),
+    { closeOnEscape: false }
+  );
+
   // Recommendations (raw pool cached once per post, R18 filtered synchronously in memory)
   const [recommendationPool, setRecommendationPool] = useState<Post[]>([]);
   const [loadingRecommendations, setLoadingRecommendations] = useState(true);
@@ -1268,7 +1295,13 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
             }
           }
 
-          window.history.pushState(null, '', `/${encodeURIComponent(fullPost.authorName)}/${currentShortId}`);
+          try {
+            const prettyPath = `/${encodeURIComponent(fullPost.authorName)}/${currentShortId}`;
+            window.history.replaceState(window.history.state, '', prettyPath);
+            window.dispatchEvent(new CustomEvent('yuhengge:url-updated', { detail: prettyPath }));
+          } catch {
+            // Ignore in restricted environments
+          }
 
           // Increment views count once per day (skip author's own views & paused quota)
           if (user && user.uid !== fullPost.authorId && !hasCountedPostView(postId) && !isQuotaPaused()) {
@@ -3088,7 +3121,18 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
                             <div className="space-y-2">
                               <div className="flex items-center gap-2">
                                 {review.avatar ? (
-                                  <img src={review.avatar} alt={review.username} className="h-5.5 w-5.5 rounded-full object-cover border border-gray-100" referrerPolicy="no-referrer" />
+                                  <img
+                                    src={getDisplayImageUrl(review.avatar, {
+                                      fallback: DEFAULT_AVATAR_FALLBACK_URL,
+                                      width: 80,
+                                      height: 80,
+                                      crop: 'fill',
+                                      quality: 'auto:good',
+                                    })}
+                                    alt={review.username}
+                                    className="h-5.5 w-5.5 rounded-full object-cover border border-gray-100"
+                                    referrerPolicy="no-referrer"
+                                  />
                                 ) : (
                                   <div className="h-5.5 w-5.5 rounded-full bg-indigo-50 text-indigo-500 flex items-center justify-center text-[10px] font-bold">
                                     {review.username.charAt(0)}
@@ -3316,7 +3360,13 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
                             <div className="flex items-center justify-between">
                               <div className="flex items-center gap-2.5">
                                 <img
-                                  src={comment.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=120&q=80'}
+                                  src={getDisplayImageUrl(comment.avatar, {
+                                    fallback: DEFAULT_AVATAR_FALLBACK_URL,
+                                    width: 96,
+                                    height: 96,
+                                    crop: 'fill',
+                                    quality: 'auto:good',
+                                  })}
                                   alt={comment.username}
                                   className="h-7 w-7 rounded-full object-cover border border-gray-100"
                                   referrerPolicy="no-referrer"

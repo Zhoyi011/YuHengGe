@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Shield, ExternalLink, RefreshCw, X, FileText, Search, Globe, ChevronRight, BookOpen } from 'lucide-react';
+import { useOverlayBackHandler } from '../utils/backNavigation';
 
 interface BossKeyOverlayProps {
   isOpen: boolean;
@@ -11,6 +12,8 @@ export default function BossKeyOverlay({ isOpen, onClose }: BossKeyOverlayProps)
   const [activeDoc, setActiveDoc] = useState<'wiki' | 'rfc' | 'react'>('wiki');
   const [searchQuery, setSearchQuery] = useState('Quantum computing and state superposition');
   const [clockTime, setClockTime] = useState('');
+
+  useOverlayBackHandler(isOpen, onClose, { closeOnEscape: true });
 
   useEffect(() => {
     const updateTime = () => {

@@ -48,12 +48,48 @@ export const BOOTSTRAP_OWNER_EMAILS = [
   'omnige.noreply@gmail.com',
 ];
 
+const memoryAuthStorageFallback = new Map<string, string>();
+
+const safeAuthStorage = {
+  getItem(key: string): string | null {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        return window.localStorage.getItem(key);
+      }
+    } catch {
+      // Fallback to in-memory storage inside strict sandboxed iframes
+    }
+    return memoryAuthStorageFallback.get(key) ?? null;
+  },
+  setItem(key: string, value: string): void {
+    memoryAuthStorageFallback.set(key, value);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(key, value);
+      }
+    } catch {
+      // Ignore storage write errors in strict sandboxed iframes
+    }
+  },
+  removeItem(key: string): void {
+    memoryAuthStorageFallback.delete(key);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.removeItem(key);
+      }
+    } catch {
+      // Ignore storage removal errors in strict sandboxed iframes
+    }
+  },
+};
+
 export const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
   auth: {
     flowType: 'pkce',
     detectSessionInUrl: true,
     persistSession: true,
     autoRefreshToken: true,
+    storage: safeAuthStorage,
   },
 });
 
@@ -91,6 +127,17 @@ export function getWebOAuthRedirectUrl(): string {
     return 'https://yuhengge.vercel.app';
   }
   return window.location.origin;
+}
+
+export function getEmailAuthRedirectUrl(): string {
+  try {
+    if (Capacitor.isNativePlatform()) {
+      return NATIVE_OAUTH_REDIRECT_URL;
+    }
+  } catch {
+    // ignore non-native runtime
+  }
+  return getWebOAuthRedirectUrl();
 }
 
 function shouldUsePopupForWebOAuth(): boolean {
@@ -369,7 +416,7 @@ export function buildFallbackProfileFromAuthUser(authUser: SupabaseAuthUser): Ap
   const email = (authUser.email || '').toLowerCase().trim();
   const meta = (authUser.user_metadata || {}) as Record<string, unknown>;
   const displayName =
-    String(meta.full_name || meta.name || '').trim() ||
+    String(meta.username || meta.full_name || meta.name || '').trim() ||
     `读者_${authUser.id.slice(0, 6)}`;
   const avatar =
     String(meta.avatar_url || meta.picture || '').trim() || DEFAULT_AVATAR_URL;
@@ -390,19 +437,121 @@ export function buildFallbackProfileFromAuthUser(authUser: SupabaseAuthUser): Ap
 // ============================================================================
 
 export function mapRowToAppUser(row: Record<string, any>): AppUser {
+  const rawStatus = String(row.status || 'active').toLowerCase().trim();
+  const isDeactivated = Boolean(
+    row.is_deactivated ?? row.isDeactivated ?? rawStatus === 'deactivated'
+  );
+
+  if (isDeactivated) {
+    return {
+      uid: String(row.id || row.uid || ''),
+      email: '',
+      username: '已注销用户',
+      birthday: '',
+      avatar: '',
+      role: 'reader',
+      createdAt: String(row.created_at || row.createdAt || new Date().toISOString()),
+      onboarded: false,
+      filterR18: true,
+      autoBlurR18: true,
+      status: 'deactivated',
+      isDeactivated: true,
+      deactivatedAt: row.deactivated_at ?? row.deactivatedAt ?? null,
+      isBanned: false,
+      wasBanned: Boolean(row.was_banned ?? row.wasBanned ?? false),
+      banReason: undefined,
+      bannedUntil: null,
+      level: 'normal',
+      authorTag: 'all_ages',
+      authorNoteTheme: 'warm_paper',
+      authorSchedule: '',
+      updatePlan: '',
+      badges: [],
+      ageConfirmed: false,
+      isMuted: false,
+    };
+  }
+
+  const rawBannedUntil = row.banned_until ?? row.bannedUntil ?? null;
+  const parsedUntilMs = rawBannedUntil ? Date.parse(String(rawBannedUntil)) : NaN;
+  const isExpiredTimedBan = Boolean(rawBannedUntil) && Number.isFinite(parsedUntilMs) && parsedUntilMs <= Date.now();
+
+  const rawIsBanned = Boolean(
+    row.is_banned ?? row.isBanned ?? (rawStatus === 'frozen' || rawStatus === 'banned')
+  );
+  const isBanned = rawIsBanned && !isExpiredTimedBan;
+  const status: AppUser['status'] = !isBanned
+    ? 'active'
+    : rawStatus === 'banned'
+      ? 'banned'
+      : 'frozen';
+  const banReason = isBanned
+    ? String(row.ban_reason ?? row.banReason ?? row.frozen_reason ?? row.frozenReason ?? '').trim()
+    : '';
+  const bannedUntil =
+    isBanned && rawBannedUntil && Number.isFinite(parsedUntilMs)
+      ? new Date(parsedUntilMs).toISOString()
+      : null;
+
+  const birthday = row.birthday ? String(row.birthday).trim() : '';
+  const isMinor = (() => {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(birthday);
+    if (!match) return false;
+    const y = Number(match[1]);
+    const m = Number(match[2]);
+    const d = Number(match[3]);
+    const bd = new Date(y, m - 1, d);
+    if (bd.getFullYear() !== y || bd.getMonth() !== m - 1 || bd.getDate() !== d) return false;
+    const now = new Date();
+    let age = now.getFullYear() - y;
+    const diff = now.getMonth() + 1 - m;
+    if (diff < 0 || (diff === 0 && now.getDate() < d)) age -= 1;
+    return age < 18;
+  })();
+
+  const rawAuthorTag = String(row.author_tag ?? row.authorTag ?? 'all_ages').trim().toLowerCase();
+  const authorTag: AppUser['authorTag'] = rawAuthorTag === 'r18' ? 'r18' : 'all_ages';
+
+  const rawNoteTheme = String(row.author_note_theme ?? row.authorNoteTheme ?? 'warm_paper').trim();
+  const authorNoteTheme: AppUser['authorNoteTheme'] =
+    rawNoteTheme === 'ink_gold' || rawNoteTheme === 'indigo_mist' || rawNoteTheme === 'rose_silk'
+      ? rawNoteTheme
+      : 'warm_paper';
+
   return {
     uid: String(row.id || row.uid || row.auth_id || ''),
-    email: String(row.email || ''),
+    email: String(row.email || '').trim().toLowerCase(),
     username: String(row.username || '读者'),
-    birthday: row.birthday ? String(row.birthday) : '',
+    birthday,
     avatar: String(row.avatar || DEFAULT_AVATAR_URL),
     role: (row.role as AppUser['role']) || 'reader',
     createdAt: String(row.created_at || row.createdAt || new Date().toISOString()),
     onboarded: Boolean(row.onboarded),
-    filterR18: row.filter_r18 !== undefined ? Boolean(row.filter_r18) : row.filterR18 !== undefined ? Boolean(row.filterR18) : true,
-    autoBlurR18: row.auto_blur_r18 !== undefined ? Boolean(row.auto_blur_r18) : row.autoBlurR18 !== undefined ? Boolean(row.autoBlurR18) : true,
-    status: (row.status as AppUser['status']) || 'active',
+    filterR18: isMinor
+      ? true
+      : row.filter_r18 !== undefined
+        ? Boolean(row.filter_r18)
+        : row.filterR18 !== undefined
+          ? Boolean(row.filterR18)
+          : true,
+    autoBlurR18: isMinor
+      ? true
+      : row.auto_blur_r18 !== undefined
+        ? Boolean(row.auto_blur_r18)
+        : row.autoBlurR18 !== undefined
+          ? Boolean(row.autoBlurR18)
+          : true,
+    status,
+    isDeactivated: false,
+    deactivatedAt: null,
+    isBanned,
+    wasBanned: Boolean(row.was_banned ?? row.wasBanned ?? false),
+    banReason: banReason || undefined,
+    bannedUntil,
     level: (row.level as AppUser['level']) || 'normal',
+    authorTag,
+    authorNoteTheme,
+    authorSchedule: String(row.author_schedule ?? row.authorSchedule ?? ''),
     updatePlan: row.update_plan ?? row.updatePlan ?? '',
     lastPunchIn: row.last_punch_in ?? row.lastPunchIn ?? undefined,
     punchInStreak: Number(row.punch_in_streak ?? row.punchInStreak ?? 0),
@@ -416,7 +565,7 @@ export function mapRowToAppUser(row: Record<string, any>): AppUser {
 
 export function mapAppUserPatchToRow(patch: Partial<AppUser>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  if (patch.email !== undefined) out.email = patch.email;
+  if (patch.email !== undefined) out.email = patch.email.trim().toLowerCase();
   if (patch.username !== undefined) out.username = patch.username;
   if (patch.birthday !== undefined) out.birthday = patch.birthday;
   if (patch.avatar !== undefined) out.avatar = patch.avatar;
@@ -425,7 +574,15 @@ export function mapAppUserPatchToRow(patch: Partial<AppUser>): Record<string, un
   if (patch.filterR18 !== undefined) out.filter_r18 = patch.filterR18;
   if (patch.autoBlurR18 !== undefined) out.auto_blur_r18 = patch.autoBlurR18;
   if (patch.status !== undefined) out.status = patch.status;
+  if (patch.isDeactivated !== undefined) out.is_deactivated = patch.isDeactivated;
+  if (patch.deactivatedAt !== undefined) out.deactivated_at = patch.deactivatedAt;
+  if (patch.isBanned !== undefined) out.is_banned = patch.isBanned;
+  if (patch.banReason !== undefined) out.ban_reason = patch.banReason;
+  if (patch.bannedUntil !== undefined) out.banned_until = patch.bannedUntil;
   if (patch.level !== undefined) out.level = patch.level;
+  if (patch.authorTag !== undefined) out.author_tag = patch.authorTag;
+  if (patch.authorNoteTheme !== undefined) out.author_note_theme = patch.authorNoteTheme;
+  if (patch.authorSchedule !== undefined) out.author_schedule = patch.authorSchedule;
   if (patch.updatePlan !== undefined) out.update_plan = patch.updatePlan;
   if (patch.lastPunchIn !== undefined) out.last_punch_in = patch.lastPunchIn;
   if (patch.punchInStreak !== undefined) out.punch_in_streak = patch.punchInStreak;
@@ -599,10 +756,33 @@ export function mapRowToHistoryItem(row: Record<string, any>): HistoryItem {
 }
 
 export function mapRowToReport(row: Record<string, any>): Report {
+  const rawTargetType = String(row.target_type ?? row.targetType ?? '').trim().toLowerCase();
+  const targetUserId = String(row.target_user_id ?? row.targetUserId ?? '').trim();
+  const inferredTargetType: Report['targetType'] =
+    rawTargetType === 'user' || (!rawTargetType && targetUserId && !row.post_id && !row.postId)
+      ? 'user'
+      : 'post';
+  const rawCategory = String(row.report_category ?? row.reportCategory ?? '').trim().toLowerCase();
+  const reportCategory: Report['reportCategory'] =
+    rawCategory === 'secondary_ban_evasion' ? 'secondary_ban_evasion' : 'normal';
+  const evidenceRaw = row.evidence_urls ?? row.evidenceUrls;
+
   return {
     id: String(row.id),
+    targetType: inferredTargetType,
     postId: String(row.post_id ?? row.postId ?? ''),
     postTitle: String(row.post_title ?? row.postTitle ?? ''),
+    targetUserId: targetUserId || undefined,
+    targetUsername: String(row.target_username ?? row.targetUsername ?? '').trim() || undefined,
+    targetUserAvatar: String(row.target_user_avatar ?? row.targetUserAvatar ?? '').trim() || undefined,
+    targetUserRole: (row.target_user_role ?? row.targetUserRole) as AppUser['role'] | undefined,
+    reportCategory,
+    evidenceUrls: Array.isArray(evidenceRaw) ? evidenceRaw.map((u) => String(u || '').trim()).filter(Boolean) : [],
+    autoHandled: Boolean(row.auto_handled ?? row.autoHandled ?? false),
+    matchedBannedUserId: String(row.matched_banned_user_id ?? row.matchedBannedUserId ?? '').trim() || undefined,
+    matchedBannedUsername: String(row.matched_banned_username ?? row.matchedBannedUsername ?? '').trim() || undefined,
+    adminNote: String(row.admin_note ?? row.adminNote ?? '').trim() || undefined,
+    handledAt: row.handled_at ?? row.handledAt ?? null,
     reporterId: String(row.reporter_id ?? row.reporterId ?? ''),
     reporterName: String(row.reporter_name ?? row.reporterName ?? ''),
     reason: String(row.reason || ''),

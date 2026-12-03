@@ -1,10 +1,14 @@
 import React, { useState, useEffect } from 'react';
 import * as supabaseDb from '../lib/supabaseDb';
 import { AppUser, Post, Follow, Series } from '../types';
-import { ArrowLeft, User, Calendar, BookOpen, Clock, Shield, Heart, Eye, MessageSquare, Loader2, Bookmark, CheckCircle2, X, Sparkles, Trash2, Layers, AlertTriangle, ShieldAlert, Check, ChevronRight, Filter, AlertCircle } from 'lucide-react';
+import { ArrowLeft, User, Calendar, BookOpen, Clock, Shield, Heart, Eye, MessageSquare, Loader2, Bookmark, CheckCircle2, X, Sparkles, Trash2, Layers, AlertTriangle, ShieldAlert, Check, ChevronRight, Filter, AlertCircle, Flag, Camera } from 'lucide-react';
 import ImageWrapper from './ImageWrapper';
+import ImageUploader from './ImageUploader';
 import { motion, AnimatePresence } from 'motion/react';
 import { showAppToast } from '../utils/toast';
+import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl, isPersistedImageUrl } from '../utils/cloudinary';
+import { extractBanStatusFromRecord } from '../lib/authService';
+import { useOverlayBackHandler } from '../utils/backNavigation';
 import {
   getCachedAuthorPosts,
   getCachedAuthorProfile,
@@ -51,6 +55,39 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
   const [isDeletingSeries, setIsDeletingSeries] = useState(false);
   const [selectedChaptersToRemove, setSelectedChaptersToRemove] = useState<string[]>([]);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  // User report & secondary ban-evasion modal state
+  const [showReportModal, setShowReportModal] = useState(false);
+  const [reportCategory, setReportCategory] = useState<'normal' | 'secondary_ban_evasion'>('normal');
+  const [reportReason, setReportReason] = useState('发布违规/低质内容');
+  const [reportCustomReason, setReportCustomReason] = useState('');
+  const [reportDetails, setReportDetails] = useState('');
+  const [reportEvidenceUrls, setReportEvidenceUrls] = useState<string[]>([]);
+  const [reportSubmitting, setReportSubmitting] = useState(false);
+  const [reportError, setReportError] = useState<string | null>(null);
+
+  useOverlayBackHandler(showFollowersModal, () => setShowFollowersModal(false), { closeOnEscape: true });
+  useOverlayBackHandler(showFollowingModal, () => setShowFollowingModal(false), { closeOnEscape: true });
+  useOverlayBackHandler(Boolean(viewingSeries), () => setViewingSeries(null), { closeOnEscape: true });
+  useOverlayBackHandler(
+    Boolean(deleteSeriesTarget),
+    () => {
+      if (!isDeletingSeries) {
+        setDeleteSeriesTarget(null);
+      }
+    },
+    { closeOnEscape: true }
+  );
+  useOverlayBackHandler(
+    showReportModal,
+    () => {
+      if (!reportSubmitting) {
+        setShowReportModal(false);
+        setReportError(null);
+      }
+    },
+    { closeOnEscape: true }
+  );
 
   const isOwnerOrAuthor = Boolean(user && (user.uid === authorId || user.role === 'owner' || user.email === 'zhoyilee@gmail.com'));
 
@@ -194,11 +231,90 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
     }
   };
 
+  const openReportModal = () => {
+    setReportCategory('normal');
+    setReportReason('发布违规/低质内容');
+    setReportCustomReason('');
+    setReportDetails('');
+    setReportEvidenceUrls([]);
+    setReportError(null);
+    setShowReportModal(true);
+  };
+
+  const handleSubmitUserReport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !author || reportSubmitting) return;
+
+    const cleanDetails = reportDetails.trim();
+    const resolvedReason =
+      reportCategory === 'secondary_ban_evasion'
+        ? '二次举报（已封禁人员开小号）'
+        : reportReason === '其他违规行为'
+          ? reportCustomReason.trim() || '其他违规行为'
+          : reportReason;
+
+    if (!resolvedReason.trim()) {
+      setReportError('请选择或填写具体举报原因');
+      return;
+    }
+
+    if (reportCategory === 'secondary_ban_evasion') {
+      if (!cleanDetails) {
+        setReportError('选择二次举报时，请填写情况说明或原封禁账号线索');
+        return;
+      }
+      if (reportEvidenceUrls.length === 0) {
+        setReportError('选择二次举报时，请至少上传一张截图作为关联证据');
+        return;
+      }
+    }
+
+    setReportError(null);
+    setReportSubmitting(true);
+    try {
+      const result = await supabaseDb.submitUserReport({
+        targetUserId: author.uid,
+        reportCategory,
+        reason: resolvedReason,
+        details: cleanDetails,
+        evidenceUrls: reportEvidenceUrls,
+      });
+
+      setShowReportModal(false);
+
+      if (result.autoBanned) {
+        setAuthor((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'banned',
+                isBanned: true,
+                wasBanned: true,
+                banReason: result.banReason || '触发二次举报联动封禁（关联同名封禁账号）',
+                bannedUntil: result.bannedUntil ?? null,
+              }
+            : prev
+        );
+        invalidateAuthorDataCache(author.uid);
+        showAppToast('系统已核实其关联封禁记录并自动处理', 'success');
+        showToast('🛡️ 系统已核实其关联封禁记录并自动处理');
+      } else {
+        showAppToast('举报已提交至管理后台人工核查', 'success');
+        showToast('✅ 举报已提交至管理后台人工核查');
+      }
+    } catch (err: any) {
+      console.error('Failed to submit user report:', err);
+      setReportError(err?.message || '提交举报失败，请稍后重试');
+    } finally {
+      setReportSubmitting(false);
+    }
+  };
+
   if (loading) {
     return (
       <div className="flex flex-col items-center justify-center py-32">
         <Loader2 className="h-8 w-8 animate-spin text-indigo-600" />
-        <span className="text-gray-500 text-xs mt-3 font-semibold">正在查阅作者档案...</span>
+        <span className="text-gray-500 text-xs mt-3 font-semibold">正在查阅用户档案...</span>
       </div>
     );
   }
@@ -206,18 +322,25 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
   if (!author) {
     return (
       <div className="max-w-xl mx-auto mt-20 p-8 text-center bg-white rounded-3xl border border-gray-100 shadow-sm">
-        <h3 className="text-sm font-bold text-gray-800 font-display">未查找到该作者</h3>
-        <p className="text-xs text-gray-400 mt-2">抱歉，无法找到该用户的信息。该账号可能已注销或被封锁。</p>
+        <h3 className="text-sm font-bold text-gray-800 font-display">未查找到该用户</h3>
+        <p className="text-xs text-gray-400 mt-2">抱歉，无法找到该用户的信息。该账号可能已注销或不存在。</p>
         <button
           onClick={onBack}
           className="mt-6 px-4 py-2 bg-indigo-600 text-white text-xs font-bold rounded-xl transition-all shadow-sm cursor-pointer"
         >
-          返回大厅
+          返回上一页
         </button>
       </div>
     );
   }
 
+  const isCreator = Boolean(
+    author.role === 'author' ||
+      author.role === 'owner' ||
+      posts.length > 0 ||
+      seriesList.length > 0
+  );
+  const targetBanStatus = extractBanStatusFromRecord(author);
   const totalReceivedLikes = posts.reduce((acc, p) => acc + (p.likes || 0), 0);
 
   return (
@@ -235,7 +358,9 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
         >
           <ArrowLeft className="h-4 w-4" />
         </button>
-        <span className="text-xs text-gray-400 font-bold">作者主页 / {author.username}</span>
+        <span className="text-xs text-gray-400 font-bold">
+          {isCreator ? '作者主页' : '用户主页'} / {author.username}
+        </span>
       </div>
 
       {/* Profile Header */}
@@ -373,17 +498,30 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
             {sparklesElement}
 
             <img
-              src={author.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80'}
+              src={getDisplayImageUrl(author.avatar, {
+                fallback: DEFAULT_AVATAR_FALLBACK_URL,
+                width: 240,
+                height: 240,
+                crop: 'fill',
+                quality: 'auto:good',
+              })}
               alt={author.username}
               className={ringClass}
+              referrerPolicy="no-referrer"
             />
 
             <div className="space-y-3 text-center md:text-left flex-grow">
-              <div className="flex flex-col sm:flex-row items-center gap-2 sm:gap-3 justify-center md:justify-start">
+              <div className="flex flex-col sm:flex-row items-center gap-2 sm:gap-3 justify-center md:justify-start flex-wrap">
                 <h2 className={nameClass}>
                   {author.username}
                 </h2>
                 {levelBadge}
+                {targetBanStatus.isBanned && (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white shadow-xs">
+                    <ShieldAlert className="h-3 w-3" />
+                    已封禁
+                  </span>
+                )}
               </div>
 
               <p className={textClass}>
@@ -408,36 +546,53 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                   <span className={buttonFollowSpanClass}>{followingCount}</span>
                   <span className={`${isOwner ? 'text-purple-300/60' : 'text-gray-400'} font-medium`}>关注中</span>
                 </button>
-                <button
-                  onClick={() => setShowFollowersModal(true)}
-                  className={buttonFollowClass}
-                >
-                  <span className={buttonFollowSpanClass}>{followersCount}</span>
-                  <span className={`${isOwner ? 'text-purple-300/60' : 'text-gray-400'} font-medium`}>粉丝</span>
-                </button>
+                {isCreator && (
+                  <button
+                    onClick={() => setShowFollowersModal(true)}
+                    className={buttonFollowClass}
+                  >
+                    <span className={buttonFollowSpanClass}>{followersCount}</span>
+                    <span className={`${isOwner ? 'text-purple-300/60' : 'text-gray-400'} font-medium`}>粉丝</span>
+                  </button>
+                )}
               </div>
             </div>
 
             {/* Right Buttons or Stats panel */}
             <div className="flex flex-col gap-4 w-full md:w-auto shrink-0 text-center sm:text-left items-stretch md:items-end z-10">
-              <div className={statsClass}>
-                <div className="px-3">
-                  <span className={statsNumClass}>{posts.length}</span>
-                  <span className={statsLabelClass}>公开发表</span>
+              {isCreator ? (
+                <div className={statsClass}>
+                  <div className="px-3">
+                    <span className={statsNumClass}>{posts.length}</span>
+                    <span className={statsLabelClass}>公开发表</span>
+                  </div>
+                  <div className="px-3">
+                    <span className={statsNumClass}>{totalReceivedLikes}</span>
+                    <span className={statsLabelClass}>所获赞数</span>
+                  </div>
                 </div>
-                <div className="px-3">
-                  <span className={statsNumClass}>{totalReceivedLikes}</span>
-                  <span className={statsLabelClass}>所获赞数</span>
+              ) : (
+                <div className={statsClass}>
+                  <div className="px-3">
+                    <span className={statsNumClass}>读者</span>
+                    <span className={statsLabelClass}>社区身份</span>
+                  </div>
+                  <div className="px-3">
+                    <span className={`block font-display text-base font-bold ${targetBanStatus.isBanned ? 'text-rose-600' : 'text-emerald-600'}`}>
+                      {targetBanStatus.isBanned ? '已封禁' : '正常'}
+                    </span>
+                    <span className={statsLabelClass}>账号状态</span>
+                  </div>
                 </div>
-              </div>
+              )}
 
-              <div className="flex gap-2">
-                {user && user.uid !== author.uid && (
-                  <>
+              {user && user.uid !== author.uid && (
+                <div className="flex flex-wrap items-center gap-2 justify-center md:justify-end">
+                  {isCreator && (
                     <button
                       onClick={handleFollowToggle}
                       disabled={followingLoading}
-                      className={`flex-1 py-2 px-4 rounded-xl text-xs font-bold shadow-2xs hover:shadow transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                      className={`flex-1 md:flex-initial py-2 px-4 rounded-xl text-xs font-bold shadow-2xs hover:shadow transition-all cursor-pointer flex items-center justify-center gap-1 ${
                         isFollowing
                           ? 'bg-gray-100 hover:bg-gray-200 text-gray-700'
                           : 'bg-indigo-600 hover:bg-indigo-500 text-white'
@@ -451,25 +606,54 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                         '关注作者'
                       )}
                     </button>
+                  )}
 
-                    {onStartChat && (
-                      <button
-                        onClick={() => onStartChat(author.uid)}
-                        className="p-2 bg-indigo-50 border border-indigo-100 hover:bg-indigo-100 text-indigo-600 rounded-xl transition-all cursor-pointer"
-                        title="发送私信"
-                      >
-                        <MessageSquare className="h-4 w-4" />
-                      </button>
-                    )}
-                  </>
-                )}
-              </div>
+                  {onStartChat && (
+                    <button
+                      onClick={() => onStartChat(author.uid)}
+                      className={`py-2 rounded-xl text-xs font-bold bg-indigo-50 border border-indigo-100 hover:bg-indigo-100 text-indigo-600 transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                        isCreator ? 'px-3' : 'flex-1 md:flex-initial px-4'
+                      }`}
+                      title="发送私信"
+                    >
+                      <MessageSquare className="h-3.5 w-3.5" />
+                      <span>私信</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={openReportModal}
+                    className={`py-2 px-3 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 border ${
+                      isOwner
+                        ? 'bg-rose-950/60 border-rose-500/40 text-rose-200 hover:bg-rose-900/70'
+                        : 'bg-rose-50 border-rose-100 hover:bg-rose-100 text-rose-600'
+                    }`}
+                    title="举报该用户"
+                  >
+                    <Flag className="h-3.5 w-3.5" />
+                    <span>举报用户</span>
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         );
       })()}
 
-      {/* Publications / Series Tabs */}
+      {/* Publications / Series Tabs (Creator) or Reader Overview */}
+      {!isCreator ? (
+        <div className="bg-white rounded-3xl border border-gray-100 p-8 sm:p-10 text-center shadow-sm space-y-3">
+          <div className="h-12 w-12 rounded-2xl bg-gray-50 border border-gray-100 text-gray-400 flex items-center justify-center mx-auto">
+            <User className="h-6 w-6" />
+          </div>
+          <h3 className="font-display font-bold text-sm text-gray-900">读者个人主页</h3>
+          <p className="text-xs text-gray-400 max-w-md mx-auto leading-relaxed">
+            该用户当前为社区读者身份，暂未开启专栏创作与作品连载。
+            {user && user.uid !== author.uid ? ' 如需交流可通过上方「私信」联系，如发现违规行为或疑似封禁小号可通过「举报用户」提交核查。' : ''}
+          </p>
+        </div>
+      ) : (
       <div className="space-y-6">
         <div className="flex items-center justify-between border-b border-gray-100 pb-3">
           <div className="flex items-center gap-4">
@@ -762,6 +946,7 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
           )
         )}
       </div>
+      )}
 
       {/* Series Detail Directory Modal */}
       <AnimatePresence>
@@ -1222,9 +1407,16 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                     <div key={f.id} className="py-3 flex items-center justify-between gap-3">
                       <div className="flex items-center gap-3">
                         <img
-                          src={liveProfile.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80'}
+                          src={getDisplayImageUrl(liveProfile.avatar, {
+                            fallback: DEFAULT_AVATAR_FALLBACK_URL,
+                            width: 112,
+                            height: 112,
+                            crop: 'fill',
+                            quality: 'auto:good',
+                          })}
                           alt={liveProfile.username}
                           className="h-9 w-9 rounded-full object-cover border border-gray-100"
+                          referrerPolicy="no-referrer"
                         />
                         <div>
                           <span className="font-bold text-xs text-gray-900 block">{liveProfile.username}</span>
@@ -1291,9 +1483,16 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                     <div key={f.id} className="py-3 flex items-center justify-between gap-3">
                       <div className="flex items-center gap-3">
                         <img
-                          src={liveProfile.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80'}
+                          src={getDisplayImageUrl(liveProfile.avatar, {
+                            fallback: DEFAULT_AVATAR_FALLBACK_URL,
+                            width: 112,
+                            height: 112,
+                            crop: 'fill',
+                            quality: 'auto:good',
+                          })}
                           alt={liveProfile.username}
                           className="h-9 w-9 rounded-full object-cover border border-gray-100"
+                          referrerPolicy="no-referrer"
                         />
                         <div>
                           <span className="font-bold text-xs text-gray-900 block">{liveProfile.username}</span>
@@ -1316,6 +1515,305 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
               )}
             </div>
           </motion.div>
+        </motion.div>
+      )}
+      </AnimatePresence>
+
+      {/* User Report Modal (Normal Violation / Secondary Ban-Evasion Report) */}
+      <AnimatePresence>
+      {showReportModal && (
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div
+            className="fixed inset-0 bg-zinc-950/50 backdrop-blur-xs"
+            onClick={() => {
+              if (!reportSubmitting) {
+                setShowReportModal(false);
+                setReportError(null);
+              }
+            }}
+          />
+          <motion.form
+            initial={{ opacity: 0, y: 24, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 16, scale: 0.98 }}
+            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+            onSubmit={handleSubmitUserReport}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-t-3xl sm:rounded-3xl border border-gray-100 shadow-2xl max-w-lg w-full max-h-[90dvh] overflow-y-auto z-10 relative text-left p-5 sm:p-7 space-y-5 pb-safe"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="p-2.5 rounded-2xl bg-rose-50 text-rose-600 shrink-0">
+                  <Flag className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="font-display font-bold text-gray-900 text-base">
+                    举报用户「{author.username}」
+                  </h3>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    请选择举报类型并附带真实有效说明，站长与审核系统将及时核查处理
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={reportSubmitting}
+                onClick={() => {
+                  setShowReportModal(false);
+                  setReportError(null);
+                }}
+                className="p-1.5 text-gray-400 hover:text-gray-600 rounded-xl hover:bg-gray-100 transition-colors cursor-pointer disabled:opacity-50"
+                aria-label="关闭弹窗"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Report Category Selector */}
+            <div className="space-y-2">
+              <label className="block text-xs font-bold text-gray-700">举报类型</label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReportCategory('normal');
+                    if (reportReason === '二次举报（已封禁人员开小号）') {
+                      setReportReason('发布违规/低质内容');
+                    }
+                    setReportError(null);
+                  }}
+                  className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
+                    reportCategory === 'normal'
+                      ? 'bg-indigo-50/70 border-indigo-400 ring-2 ring-indigo-100'
+                      : 'bg-gray-50/60 border-gray-200 hover:bg-gray-100/70'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-gray-900">普通违规举报</span>
+                    {reportCategory === 'normal' && <Check className="h-3.5 w-3.5 text-indigo-600" />}
+                  </div>
+                  <p className="text-[11px] text-gray-500 mt-1">
+                    不当言论、恶意骚扰、违规资料或广告引流等行为
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReportCategory('secondary_ban_evasion');
+                    setReportReason('二次举报（已封禁人员开小号）');
+                    setReportError(null);
+                  }}
+                  className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
+                    reportCategory === 'secondary_ban_evasion'
+                      ? 'bg-rose-50/80 border-rose-400 ring-2 ring-rose-100'
+                      : 'bg-gray-50/60 border-gray-200 hover:bg-gray-100/70'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-rose-700">二次举报（已封禁人员开小号）</span>
+                    {reportCategory === 'secondary_ban_evasion' && <Check className="h-3.5 w-3.5 text-rose-600" />}
+                  </div>
+                  <p className="text-[11px] text-rose-600/80 mt-1">
+                    需上传截图证据，命中同名封禁库将触发自动联动封禁
+                  </p>
+                </button>
+              </div>
+            </div>
+
+            {reportCategory === 'normal' ? (
+              <div className="space-y-2.5">
+                <label className="block text-xs font-bold text-gray-700">违规原因</label>
+                <div className="grid grid-cols-2 gap-2">
+                  {[
+                    '发布违规/低质内容',
+                    '恶意刷屏/广告骚扰',
+                    '昵称/头像包含违规信息',
+                    '冒充他人或恶意引战',
+                    '其他违规行为',
+                  ].map((preset) => {
+                    const selected = reportReason === preset;
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => {
+                          setReportReason(preset);
+                          setReportError(null);
+                        }}
+                        className={`px-3 py-2 rounded-xl text-xs font-semibold text-left border transition-all cursor-pointer flex items-center justify-between gap-1 ${
+                          selected
+                            ? 'bg-indigo-50 border-indigo-300 text-indigo-700'
+                            : 'bg-gray-50/70 border-gray-200 text-gray-600 hover:bg-gray-100'
+                        }`}
+                      >
+                        <span className="truncate">{preset}</span>
+                        {selected && <Check className="h-3.5 w-3.5 shrink-0 text-indigo-600" />}
+                      </button>
+                    );
+                  })}
+                </div>
+                {reportReason === '其他违规行为' && (
+                  <input
+                    type="text"
+                    value={reportCustomReason}
+                    onChange={(e) => {
+                      setReportCustomReason(e.target.value);
+                      if (reportError) setReportError(null);
+                    }}
+                    placeholder="请简述具体违规原因..."
+                    className="w-full rounded-xl border border-gray-200 bg-gray-50/70 px-3.5 py-2 text-xs text-gray-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-400"
+                  />
+                )}
+              </div>
+            ) : (
+              <div className="rounded-2xl bg-rose-50/70 border border-rose-200/80 px-3.5 py-3 flex items-start gap-2.5 text-xs text-rose-800">
+                <ShieldAlert className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
+                <div className="space-y-1 leading-relaxed">
+                  <p className="font-bold">防封禁重开小号检测说明</p>
+                  <p className="text-[11px] text-rose-700/90">
+                    提交后系统将自动比对封禁档案中的归一化用户名，如核实命中且证据完整，将立即触发联动封禁并写入后台审计日志；如暂未命中同名记录，将自动转交站长人工复核。
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* Details Input */}
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-gray-700">
+                情况说明
+                {reportCategory === 'secondary_ban_evasion' ? (
+                  <span className="text-rose-600 ml-1">*（必填：可填写原封禁账号线索或关联特征）</span>
+                ) : (
+                  <span className="text-gray-400 font-normal ml-1">（选填）</span>
+                )}
+              </label>
+              <textarea
+                value={reportDetails}
+                onChange={(e) => {
+                  setReportDetails(e.target.value);
+                  if (reportError) setReportError(null);
+                }}
+                rows={3}
+                placeholder={
+                  reportCategory === 'secondary_ban_evasion'
+                    ? '请填写原封禁账号昵称线索、发言特征或双方关联证据说明...'
+                    : '请补充描述具体的违规时间、场景或相关事实...'
+                }
+                className="w-full rounded-2xl border border-gray-200 bg-gray-50/60 px-3.5 py-2.5 text-xs text-gray-800 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-400 resize-none"
+              />
+            </div>
+
+            {/* Screenshot Evidence Uploader (Cloudinary yuhengge/reports) */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-gray-700 flex items-center gap-1.5">
+                  <Camera className="h-3.5 w-3.5 text-indigo-600" />
+                  <span>
+                    截图证据
+                    {reportCategory === 'secondary_ban_evasion' ? (
+                      <span className="text-rose-600 ml-1">*（至少上传 1 张）</span>
+                    ) : (
+                      <span className="text-gray-400 font-normal ml-1">（选填，最多 5 张）</span>
+                    )}
+                  </span>
+                </span>
+                <span className="text-[11px] font-mono text-gray-400">{reportEvidenceUrls.length}/5</span>
+              </div>
+
+              {reportEvidenceUrls.length < 5 && (
+                <ImageUploader
+                  scene="report"
+                  folder="yuhengge/reports"
+                  enableCrop={false}
+                  multiple={true}
+                  allowUrlInput={false}
+                  maxOutputDim={1600}
+                  label="上传证据截图（将安全托管至云端图床）"
+                  onUploadSuccess={(secureUrl) => {
+                    if (!isPersistedImageUrl(secureUrl)) return;
+                    setReportEvidenceUrls((prev) => {
+                      if (prev.includes(secureUrl) || prev.length >= 5) return prev;
+                      return [...prev, secureUrl];
+                    });
+                    if (reportError) setReportError(null);
+                  }}
+                />
+              )}
+
+              {reportEvidenceUrls.length > 0 && (
+                <div className="grid grid-cols-3 sm:grid-cols-5 gap-2 pt-1">
+                  {reportEvidenceUrls.map((url, idx) => (
+                    <div
+                      key={`${url}-${idx}`}
+                      className="relative aspect-square rounded-xl overflow-hidden border border-gray-200 bg-gray-50 group"
+                    >
+                      <img
+                        src={getDisplayImageUrl(url, { width: 240, height: 240, crop: 'fill', quality: 'auto:good' })}
+                        alt={`举报证据 ${idx + 1}`}
+                        className="w-full h-full object-cover"
+                        referrerPolicy="no-referrer"
+                      />
+                      <button
+                        type="button"
+                        disabled={reportSubmitting}
+                        onClick={() =>
+                          setReportEvidenceUrls((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        className="absolute top-1 right-1 p-1 rounded-full bg-black/65 text-white hover:bg-rose-600 transition-colors cursor-pointer"
+                        title="移除此截图"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {reportError && (
+              <div className="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-xs font-semibold text-rose-700 flex items-start gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>{reportError}</span>
+              </div>
+            )}
+
+            <div className="flex gap-3 pt-1">
+              <button
+                type="button"
+                disabled={reportSubmitting}
+                onClick={() => {
+                  setShowReportModal(false);
+                  setReportError(null);
+                }}
+                className="flex-1 py-3 px-4 bg-gray-50 hover:bg-gray-100 text-gray-700 font-bold rounded-2xl text-xs transition-colors border border-gray-100 cursor-pointer disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={reportSubmitting}
+                className="flex-1 py-3 px-4 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-2xl text-xs transition-colors shadow-md shadow-rose-600/15 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                {reportSubmitting ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    正在提交核查...
+                  </>
+                ) : (
+                  <>
+                    <Flag className="h-3.5 w-3.5" />
+                    确认提交举报
+                  </>
+                )}
+              </button>
+            </div>
+          </motion.form>
         </motion.div>
       )}
       </AnimatePresence>

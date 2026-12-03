@@ -22,6 +22,7 @@ import {
   ChangelogSourceMode,
   loadChangelogHistory,
 } from '../utils/changelogService';
+import { useOverlayBackHandler } from '../utils/backNavigation';
 
 interface ChangelogModalProps {
   isOpen: boolean;
@@ -79,18 +80,12 @@ export default function ChangelogModal({ isOpen, onClose }: ChangelogModalProps)
     }
   }, []);
 
+  useOverlayBackHandler(isOpen, onClose, { closeOnEscape: true });
+
   useEffect(() => {
     if (!isOpen) return;
     void fetchHistory(false);
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, fetchHistory, onClose]);
+  }, [isOpen, fetchHistory]);
 
   const toggleRaw = (batchId: string) => {
     setExpandedRawIds((prev) => ({ ...prev, [batchId]: !prev[batchId] }));

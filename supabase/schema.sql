@@ -21,8 +21,17 @@ CREATE TABLE IF NOT EXISTS public.users (
   onboarded BOOLEAN NOT NULL DEFAULT FALSE,
   filter_r18 BOOLEAN NOT NULL DEFAULT TRUE,
   auto_blur_r18 BOOLEAN NOT NULL DEFAULT TRUE,
-  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'frozen')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'frozen', 'banned', 'deactivated')),
+  is_deactivated BOOLEAN NOT NULL DEFAULT FALSE,
+  deactivated_at TIMESTAMPTZ,
+  is_banned BOOLEAN NOT NULL DEFAULT FALSE,
+  was_banned BOOLEAN NOT NULL DEFAULT FALSE,
+  ban_reason TEXT DEFAULT '',
+  banned_until TIMESTAMPTZ,
   level TEXT NOT NULL DEFAULT 'normal' CHECK (level IN ('normal', 'signed', 'vip')),
+  author_tag TEXT NOT NULL DEFAULT 'all_ages' CHECK (author_tag IN ('all_ages', 'r18')),
+  author_note_theme TEXT NOT NULL DEFAULT 'warm_paper',
+  author_schedule TEXT DEFAULT '',
   update_plan TEXT DEFAULT '',
   last_punch_in TEXT,
   punch_in_streak INT NOT NULL DEFAULT 0,
@@ -33,8 +42,32 @@ CREATE TABLE IF NOT EXISTS public.users (
   is_muted BOOLEAN NOT NULL DEFAULT FALSE
 );
 
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS is_banned BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS was_banned BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS ban_reason TEXT DEFAULT '';
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS banned_until TIMESTAMPTZ;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS is_deactivated BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS deactivated_at TIMESTAMPTZ;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS author_tag TEXT NOT NULL DEFAULT 'all_ages';
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS author_note_theme TEXT NOT NULL DEFAULT 'warm_paper';
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS author_schedule TEXT DEFAULT '';
+ALTER TABLE public.users DROP CONSTRAINT IF EXISTS users_status_check;
+ALTER TABLE public.users ADD CONSTRAINT users_status_check CHECK (status IN ('active', 'frozen', 'banned', 'deactivated'));
+ALTER TABLE public.users DROP CONSTRAINT IF EXISTS users_author_tag_check;
+ALTER TABLE public.users ADD CONSTRAINT users_author_tag_check CHECK (author_tag IN ('all_ages', 'r18'));
+
+UPDATE public.users
+SET was_banned = TRUE
+WHERE was_banned = FALSE
+  AND (
+    is_banned = TRUE
+    OR status IN ('frozen', 'banned')
+    OR NULLIF(TRIM(COALESCE(ban_reason, '')), '') IS NOT NULL
+  );
+
 CREATE INDEX IF NOT EXISTS idx_users_auth_id ON public.users (auth_id);
 CREATE INDEX IF NOT EXISTS idx_users_lower_email ON public.users (LOWER(email));
+CREATE INDEX IF NOT EXISTS idx_users_lower_trim_username ON public.users (LOWER(TRIM(username)));
 CREATE INDEX IF NOT EXISTS idx_users_role ON public.users (role);
 
 CREATE TABLE IF NOT EXISTS public.posts (
@@ -154,8 +187,20 @@ CREATE INDEX IF NOT EXISTS idx_history_user_updated ON public.history (user_id, 
 
 CREATE TABLE IF NOT EXISTS public.reports (
   id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
-  post_id TEXT NOT NULL,
+  target_type TEXT NOT NULL DEFAULT 'post' CHECK (target_type IN ('post', 'user')),
+  post_id TEXT NOT NULL DEFAULT '',
   post_title TEXT NOT NULL DEFAULT '',
+  target_user_id TEXT DEFAULT '',
+  target_username TEXT DEFAULT '',
+  target_user_avatar TEXT DEFAULT '',
+  target_user_role TEXT DEFAULT 'reader',
+  report_category TEXT NOT NULL DEFAULT 'normal' CHECK (report_category IN ('normal', 'secondary_ban_evasion')),
+  evidence_urls TEXT[] NOT NULL DEFAULT '{}',
+  auto_handled BOOLEAN NOT NULL DEFAULT FALSE,
+  matched_banned_user_id TEXT DEFAULT '',
+  matched_banned_username TEXT DEFAULT '',
+  admin_note TEXT DEFAULT '',
+  handled_at TIMESTAMPTZ,
   reporter_id TEXT NOT NULL,
   reporter_name TEXT DEFAULT '',
   reason TEXT NOT NULL DEFAULT '',
@@ -164,7 +209,23 @@ CREATE TABLE IF NOT EXISTS public.reports (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE public.reports ALTER COLUMN post_id SET DEFAULT '';
+ALTER TABLE public.reports ALTER COLUMN post_title SET DEFAULT '';
+ALTER TABLE public.reports ADD COLUMN IF NOT EXISTS target_type TEXT NOT NULL DEFAULT 'post';
+ALTER TABLE public.reports ADD COLUMN IF NOT EXISTS target_user_id TEXT DEFAULT '';
+ALTER TABLE public.reports ADD COLUMN IF NOT EXISTS target_username TEXT DEFAULT '';
+ALTER TABLE public.reports ADD COLUMN IF NOT EXISTS target_user_avatar TEXT DEFAULT '';
+ALTER TABLE public.reports ADD COLUMN IF NOT EXISTS target_user_role TEXT DEFAULT 'reader';
+ALTER TABLE public.reports ADD COLUMN IF NOT EXISTS report_category TEXT NOT NULL DEFAULT 'normal';
+ALTER TABLE public.reports ADD COLUMN IF NOT EXISTS evidence_urls TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE public.reports ADD COLUMN IF NOT EXISTS auto_handled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.reports ADD COLUMN IF NOT EXISTS matched_banned_user_id TEXT DEFAULT '';
+ALTER TABLE public.reports ADD COLUMN IF NOT EXISTS matched_banned_username TEXT DEFAULT '';
+ALTER TABLE public.reports ADD COLUMN IF NOT EXISTS admin_note TEXT DEFAULT '';
+ALTER TABLE public.reports ADD COLUMN IF NOT EXISTS handled_at TIMESTAMPTZ;
+
 CREATE INDEX IF NOT EXISTS idx_reports_created ON public.reports (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_reports_target_user ON public.reports (target_user_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS public.author_applications (
   id TEXT PRIMARY KEY,
@@ -457,25 +518,110 @@ SET search_path = public
 AS $$
   SELECT auth.uid() IS NOT NULL AND NOT EXISTS (
     SELECT 1 FROM public.users u
-    WHERE u.auth_id = auth.uid() AND (u.is_muted = TRUE OR u.status = 'frozen')
+    WHERE (
+      u.auth_id = auth.uid()
+      OR u.id = auth.uid()::text
+      OR (
+        NULLIF(LOWER(TRIM(COALESCE(auth.jwt() ->> 'email', ''))), '') IS NOT NULL
+        AND LOWER(TRIM(COALESCE(u.email, ''))) = LOWER(TRIM(COALESCE(auth.jwt() ->> 'email', '')))
+      )
+    )
+    AND (
+      u.is_muted = TRUE
+      OR (
+        (u.is_banned = TRUE OR u.status IN ('frozen', 'banned'))
+        AND (u.banned_until IS NULL OR u.banned_until > NOW())
+      )
+    )
   );
 $$;
 
--- Prevent non-owners from elevating role/level/status/is_muted directly on users table
+CREATE OR REPLACE FUNCTION public.is_minor_birthday_text(p_birthday TEXT)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_clean TEXT := TRIM(COALESCE(p_birthday, ''));
+  v_birth DATE;
+BEGIN
+  IF v_clean !~ '^\d{4}-\d{2}-\d{2}$' THEN
+    RETURN FALSE;
+  END IF;
+  BEGIN
+    v_birth := TO_DATE(v_clean, 'YYYY-MM-DD');
+  EXCEPTION WHEN OTHERS THEN
+    RETURN FALSE;
+  END;
+  IF TO_CHAR(v_birth, 'YYYY-MM-DD') <> v_clean THEN
+    RETURN FALSE;
+  END IF;
+  RETURN v_birth > (CURRENT_DATE - INTERVAL '18 years');
+END;
+$$;
+
+-- Prevent non-owners from elevating privileged columns or bypassing minor R18 compliance locks
 CREATE OR REPLACE FUNCTION public.guard_user_privileged_columns()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public
 AS $$
+DECLARE
+  v_trusted_system BOOLEAN := COALESCE(current_setting('yuhengge.trusted_auto_ban', true), '') = 'allow';
+  v_trusted_deactivate BOOLEAN := COALESCE(current_setting('yuhengge.trusted_deactivate', true), '') = 'allow';
 BEGIN
-  IF auth.uid() IS NOT NULL AND NOT public.is_owner() THEN
+  IF v_trusted_deactivate THEN
+    RETURN NEW;
+  END IF;
+
+  IF auth.uid() IS NOT NULL AND NOT public.is_owner() AND NOT v_trusted_system THEN
     NEW.role := OLD.role;
     NEW.level := OLD.level;
     NEW.status := OLD.status;
+    NEW.is_deactivated := OLD.is_deactivated;
+    NEW.deactivated_at := OLD.deactivated_at;
+    NEW.is_banned := OLD.is_banned;
+    NEW.was_banned := OLD.was_banned;
+    NEW.ban_reason := OLD.ban_reason;
+    NEW.banned_until := OLD.banned_until;
     NEW.is_muted := OLD.is_muted;
     NEW.auth_id := OLD.auth_id;
+
+    -- Lock birthday once user is verified minor (<18) so minors cannot raise birth year to bypass R18 lock
+    IF public.is_minor_birthday_text(OLD.birthday) THEN
+      NEW.birthday := OLD.birthday;
+    END IF;
+  ELSE
+    IF NEW.status IN ('frozen', 'banned') AND OLD.status NOT IN ('frozen', 'banned') THEN
+      NEW.is_banned := TRUE;
+      NEW.was_banned := TRUE;
+    ELSIF NEW.status = 'active' AND OLD.status IN ('frozen', 'banned') AND NEW.is_banned IS NOT DISTINCT FROM OLD.is_banned THEN
+      NEW.is_banned := FALSE;
+      NEW.ban_reason := '';
+      NEW.banned_until := NULL;
+    ELSIF NEW.is_banned = TRUE AND COALESCE(OLD.is_banned, FALSE) = FALSE AND NEW.status = 'active' THEN
+      NEW.status := 'banned';
+      NEW.was_banned := TRUE;
+    ELSIF NEW.is_banned = FALSE AND OLD.is_banned = TRUE AND NEW.status IN ('frozen', 'banned') THEN
+      NEW.status := 'active';
+      NEW.ban_reason := '';
+      NEW.banned_until := NULL;
+    END IF;
+
+    IF NEW.is_banned = TRUE OR NEW.status IN ('frozen', 'banned') THEN
+      NEW.was_banned := TRUE;
+    END IF;
   END IF;
+
+  -- Force R18 protection locks for any user under 18
+  IF public.is_minor_birthday_text(NEW.birthday) THEN
+    NEW.filter_r18 := TRUE;
+    NEW.auto_blur_r18 := TRUE;
+  END IF;
+
   RETURN NEW;
 END;
 $$;
@@ -486,7 +632,182 @@ CREATE TRIGGER trg_guard_user_privileged_columns
   FOR EACH ROW
   EXECUTE FUNCTION public.guard_user_privileged_columns();
 
--- Auto-claim legacy Firebase profile by verified email or create new profile
+-- Pre-registration zero-PII email ban check (callable before signup by anon; ignores expired timed bans)
+CREATE OR REPLACE FUNCTION public.check_email_ban_status(p_email TEXT)
+RETURNS JSONB
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  WITH matched AS (
+    SELECT
+      TRUE AS is_banned,
+      NULLIF(TRIM(COALESCE(u.ban_reason, '')), '') AS reason,
+      u.banned_until
+    FROM public.users u
+    WHERE LOWER(TRIM(COALESCE(u.email, ''))) = LOWER(TRIM(COALESCE(p_email, '')))
+      AND (u.is_banned = TRUE OR u.status IN ('frozen', 'banned'))
+      AND (u.banned_until IS NULL OR u.banned_until > NOW())
+    ORDER BY (u.banned_until IS NULL) DESC, u.banned_until DESC, u.created_at ASC
+    LIMIT 1
+  )
+  SELECT COALESCE(
+    (
+      SELECT jsonb_build_object(
+        'is_banned', TRUE,
+        'reason', matched.reason,
+        'banned_until', matched.banned_until
+      )
+      FROM matched
+    ),
+    jsonb_build_object('is_banned', FALSE, 'reason', NULL, 'banned_until', NULL)
+  );
+$$;
+
+GRANT EXECUTE ON FUNCTION public.check_email_ban_status(TEXT) TO anon, authenticated;
+
+-- Zero-PII availability & ban check before changing bound email (authenticated only)
+CREATE OR REPLACE FUNCTION public.check_email_change_availability(p_email TEXT)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_email TEXT := LOWER(TRIM(COALESCE(p_email, '')));
+  v_is_banned BOOLEAN := FALSE;
+  v_reason TEXT;
+  v_banned_until TIMESTAMPTZ;
+  v_is_registered BOOLEAN := FALSE;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Authentication required';
+  END IF;
+
+  IF v_email = '' THEN
+    RETURN jsonb_build_object(
+      'is_banned', FALSE,
+      'reason', NULL,
+      'banned_until', NULL,
+      'is_registered', FALSE
+    );
+  END IF;
+
+  SELECT
+    TRUE,
+    NULLIF(TRIM(COALESCE(u.ban_reason, '')), ''),
+    u.banned_until
+  INTO v_is_banned, v_reason, v_banned_until
+  FROM public.users u
+  WHERE LOWER(TRIM(COALESCE(u.email, ''))) = v_email
+    AND (u.is_banned = TRUE OR u.status IN ('frozen', 'banned'))
+    AND (u.banned_until IS NULL OR u.banned_until > NOW())
+  ORDER BY (u.banned_until IS NULL) DESC, u.banned_until DESC, u.created_at ASC
+  LIMIT 1;
+
+  IF NOT COALESCE(v_is_banned, FALSE) THEN
+    SELECT TRUE
+    INTO v_is_registered
+    FROM public.users u
+    WHERE LOWER(TRIM(COALESCE(u.email, ''))) = v_email
+      AND u.auth_id IS DISTINCT FROM v_uid
+      AND u.id <> v_uid::text
+    LIMIT 1;
+
+    IF NOT COALESCE(v_is_registered, FALSE) THEN
+      SELECT TRUE
+      INTO v_is_registered
+      FROM auth.users au
+      WHERE LOWER(TRIM(COALESCE(au.email, ''))) = v_email
+        AND au.id <> v_uid
+      LIMIT 1;
+    END IF;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'is_banned', COALESCE(v_is_banned, FALSE),
+    'reason', v_reason,
+    'banned_until', v_banned_until,
+    'is_registered', COALESCE(v_is_registered, FALSE)
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.check_email_change_availability(TEXT) TO authenticated;
+
+-- Post-auth dual-dimension ban check (UID + normalized email; auto-unbans expired timed bans)
+CREATE OR REPLACE FUNCTION public.check_account_ban_status()
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_email TEXT;
+  v_reason TEXT;
+  v_banned_until TIMESTAMPTZ;
+  v_banned BOOLEAN := FALSE;
+BEGIN
+  IF v_uid IS NULL THEN
+    RETURN jsonb_build_object('is_banned', FALSE, 'reason', NULL, 'banned_until', NULL);
+  END IF;
+
+  SELECT LOWER(TRIM(COALESCE(au.email, auth.jwt() ->> 'email', '')))
+  INTO v_email
+  FROM auth.users au
+  WHERE au.id = v_uid;
+
+  v_email := COALESCE(v_email, '');
+
+  -- Automatically clear expired timed bans for this UID or normalized email
+  PERFORM set_config('yuhengge.trusted_auto_ban', 'allow', true);
+  UPDATE public.users u
+  SET
+    status = 'active',
+    is_banned = FALSE,
+    ban_reason = '',
+    banned_until = NULL
+  WHERE (
+    u.auth_id = v_uid
+    OR u.id = v_uid::text
+    OR (v_email <> '' AND LOWER(TRIM(COALESCE(u.email, ''))) = v_email)
+  )
+  AND (u.is_banned = TRUE OR u.status IN ('frozen', 'banned'))
+  AND u.banned_until IS NOT NULL
+  AND u.banned_until <= NOW();
+  PERFORM set_config('yuhengge.trusted_auto_ban', '', true);
+
+  SELECT
+    TRUE,
+    NULLIF(TRIM(COALESCE(u.ban_reason, '')), ''),
+    u.banned_until
+  INTO v_banned, v_reason, v_banned_until
+  FROM public.users u
+  WHERE (
+    u.auth_id = v_uid
+    OR u.id = v_uid::text
+    OR (v_email <> '' AND LOWER(TRIM(COALESCE(u.email, ''))) = v_email)
+  )
+  AND (u.is_banned = TRUE OR u.status IN ('frozen', 'banned'))
+  AND (u.banned_until IS NULL OR u.banned_until > NOW())
+  ORDER BY (u.banned_until IS NULL) DESC, (NULLIF(TRIM(COALESCE(u.ban_reason, '')), '') IS NOT NULL) DESC, u.created_at ASC
+  LIMIT 1;
+
+  RETURN jsonb_build_object(
+    'is_banned', COALESCE(v_banned, FALSE),
+    'reason', v_reason,
+    'banned_until', v_banned_until
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.check_account_ban_status() TO authenticated;
+
+-- Auto-claim legacy/existing profile by verified email (converging Google & Email/Password) or create new profile
 CREATE OR REPLACE FUNCTION public.claim_or_create_user_profile()
 RETURNS public.users
 LANGUAGE plpgsql
@@ -522,6 +843,7 @@ BEGIN
   );
 
   v_display_name := NULLIF(TRIM(COALESCE(
+    v_meta ->> 'username',
     v_meta ->> 'full_name',
     v_meta ->> 'name',
     ''
@@ -532,18 +854,28 @@ BEGIN
     ''
   )), '');
 
-  -- 1. Existing row already bound to auth_id
-  SELECT * INTO v_row FROM public.users WHERE auth_id = v_auth_uid LIMIT 1;
+  -- 1. Existing active/non-deactivated row already bound to auth_id
+  SELECT * INTO v_row
+  FROM public.users
+  WHERE auth_id = v_auth_uid
+    AND COALESCE(is_deactivated, FALSE) = FALSE
+    AND status <> 'deactivated'
+  LIMIT 1;
 
   -- 1b. If the bound row is an empty UUID placeholder created before legacy import,
-  -- and an unclaimed migrated legacy row with the same verified email exists, claim the legacy row!
+  -- and an existing authoritative row with the same verified email exists, converge onto it!
   IF v_row.id IS NOT NULL AND v_row.id = v_auth_uid::text AND v_email <> '' THEN
     SELECT * INTO v_legacy_row
     FROM public.users
     WHERE LOWER(TRIM(COALESCE(email, ''))) = v_email
       AND id <> v_auth_uid::text
-      AND auth_id IS NULL
-    ORDER BY created_at ASC
+      AND COALESCE(is_deactivated, FALSE) = FALSE
+      AND status <> 'deactivated'
+    ORDER BY
+      (role = 'owner') DESC,
+      (role = 'author') DESC,
+      (auth_id IS NULL) DESC,
+      created_at ASC
     LIMIT 1;
 
     IF v_legacy_row.id IS NOT NULL THEN
@@ -560,13 +892,19 @@ BEGIN
     END IF;
   END IF;
 
-  -- 2. Otherwise try claiming a migrated row by verified email
+  -- 2. Otherwise converge onto an existing active row by normalized email (unclaimed OR prior auth_id)
   IF v_row.id IS NULL AND v_email <> '' THEN
     SELECT * INTO v_row
     FROM public.users
     WHERE LOWER(TRIM(COALESCE(email, ''))) = v_email
-      AND (auth_id IS NULL OR auth_id = v_auth_uid)
-    ORDER BY (id <> v_auth_uid::text) DESC, created_at ASC
+      AND COALESCE(is_deactivated, FALSE) = FALSE
+      AND status <> 'deactivated'
+    ORDER BY
+      (role = 'owner') DESC,
+      (role = 'author') DESC,
+      (auth_id = v_auth_uid) DESC,
+      (id <> v_auth_uid::text) DESC,
+      created_at ASC
     LIMIT 1;
 
     IF v_row.id IS NOT NULL THEN
@@ -581,15 +919,30 @@ BEGIN
     END IF;
   END IF;
 
-  -- 3. Already bound: ensure bootstrap owner & fallback avatar stay synced
+  -- 3. Already bound: ensure bootstrap owner, expired timed ban cleanup & fallback avatar stay synced
   IF v_row.id IS NOT NULL THEN
+    IF (v_row.is_banned = TRUE OR v_row.status IN ('frozen', 'banned'))
+       AND v_row.banned_until IS NOT NULL
+       AND v_row.banned_until <= NOW() THEN
+      PERFORM set_config('yuhengge.trusted_auto_ban', 'allow', true);
+      UPDATE public.users
+      SET
+        status = 'active',
+        is_banned = FALSE,
+        ban_reason = '',
+        banned_until = NULL
+      WHERE id = v_row.id
+      RETURNING * INTO v_row;
+      PERFORM set_config('yuhengge.trusted_auto_ban', '', true);
+    END IF;
+
     IF (v_is_bootstrap AND v_row.role <> 'owner')
        OR (COALESCE(v_row.avatar, '') = '' AND v_avatar IS NOT NULL)
-       OR (COALESCE(v_row.email, '') = '' AND v_email <> '') THEN
+       OR (v_email <> '' AND LOWER(TRIM(COALESCE(v_row.email, ''))) <> v_email) THEN
       UPDATE public.users
       SET
         role = CASE WHEN v_is_bootstrap THEN 'owner' ELSE v_row.role END,
-        email = CASE WHEN COALESCE(v_row.email, '') = '' AND v_email <> '' THEN v_email ELSE v_row.email END,
+        email = CASE WHEN v_email <> '' THEN v_email ELSE v_row.email END,
         avatar = CASE WHEN COALESCE(v_row.avatar, '') = '' AND v_avatar IS NOT NULL THEN v_avatar ELSE v_row.avatar END
       WHERE id = v_row.id
       RETURNING * INTO v_row;
@@ -610,6 +963,8 @@ BEGIN
     filter_r18,
     auto_blur_r18,
     status,
+    is_banned,
+    ban_reason,
     level,
     badges,
     age_confirmed,
@@ -627,6 +982,8 @@ BEGIN
     TRUE,
     TRUE,
     'active',
+    FALSE,
+    '',
     'normal',
     '{}',
     FALSE,
@@ -1026,6 +1383,428 @@ BEGIN
   RETURN v_updated;
 END;
 $$;
+
+-- Submit public user report with atomic same-username banned account collision & automatic secondary ban
+CREATE OR REPLACE FUNCTION public.submit_user_report(
+  p_target_user_id TEXT,
+  p_report_category TEXT DEFAULT 'normal',
+  p_reason TEXT DEFAULT '',
+  p_details TEXT DEFAULT '',
+  p_evidence_urls TEXT[] DEFAULT '{}'
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_auth_uid UUID := auth.uid();
+  v_reporter_id TEXT := public.current_profile_id();
+  v_reporter public.users;
+  v_target public.users;
+  v_category TEXT := LOWER(TRIM(COALESCE(p_report_category, 'normal')));
+  v_reason TEXT := TRIM(COALESCE(p_reason, ''));
+  v_details TEXT := TRIM(COALESCE(p_details, ''));
+  v_raw_url TEXT;
+  v_clean_urls TEXT[] := '{}';
+  v_norm_username TEXT;
+  v_target_is_owner BOOLEAN := FALSE;
+  v_matched_banned public.users;
+  v_inherited_until TIMESTAMPTZ := NULL;
+  v_auto_ban_reason TEXT := '触发二次举报联动封禁（关联同名封禁账号）';
+  v_report_id TEXT := gen_random_uuid()::text;
+  v_reporter_banned BOOLEAN := FALSE;
+  v_owner_row public.users;
+BEGIN
+  IF v_auth_uid IS NULL THEN
+    RAISE EXCEPTION '请先登录后再提交举报';
+  END IF;
+
+  SELECT * INTO v_reporter FROM public.users WHERE id = v_reporter_id LIMIT 1;
+
+  SELECT EXISTS (
+    SELECT 1 FROM public.users u
+    WHERE (
+      u.auth_id = v_auth_uid
+      OR u.id = v_reporter_id
+      OR (
+        NULLIF(LOWER(TRIM(COALESCE(v_reporter.email, ''))), '') IS NOT NULL
+        AND LOWER(TRIM(COALESCE(u.email, ''))) = LOWER(TRIM(COALESCE(v_reporter.email, '')))
+      )
+    )
+    AND (u.is_banned = TRUE OR u.status IN ('frozen', 'banned'))
+    AND (u.banned_until IS NULL OR u.banned_until > NOW())
+  ) INTO v_reporter_banned;
+
+  IF v_reporter_banned THEN
+    RAISE EXCEPTION '您的账号当前处于封禁状态，无法提交举报';
+  END IF;
+
+  SELECT * INTO v_target FROM public.users WHERE id = p_target_user_id LIMIT 1;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION '未找到被举报用户档案';
+  END IF;
+
+  IF v_target.id = v_reporter_id THEN
+    RAISE EXCEPTION '不能对自己的账号发起举报';
+  END IF;
+
+  IF v_category NOT IN ('normal', 'secondary_ban_evasion') THEN
+    RAISE EXCEPTION '不支持的举报类型';
+  END IF;
+
+  FOREACH v_raw_url IN ARRAY COALESCE(p_evidence_urls, '{}')
+  LOOP
+    v_raw_url := TRIM(COALESCE(v_raw_url, ''));
+    IF v_raw_url = '' THEN
+      CONTINUE;
+    END IF;
+    IF v_raw_url ~* '^(data:|blob:|javascript:)' THEN
+      RAISE EXCEPTION '证据图片必须上传至云端图床，不支持 Base64 或本地临时链接';
+    END IF;
+    IF NOT (v_raw_url ~* '^https?://') THEN
+      RAISE EXCEPTION '证据图片地址格式无效，请重新上传截图';
+    END IF;
+    v_clean_urls := array_append(v_clean_urls, v_raw_url);
+  END LOOP;
+
+  IF v_category = 'secondary_ban_evasion' THEN
+    IF v_details = '' THEN
+      RAISE EXCEPTION '发起二次举报时请填写情况说明或原封禁账号线索';
+    END IF;
+    IF COALESCE(array_length(v_clean_urls, 1), 0) = 0 THEN
+      RAISE EXCEPTION '发起二次举报时请至少上传一张截图作为关联证据';
+    END IF;
+    IF v_reason = '' THEN
+      v_reason := '二次举报（已封禁人员开小号）';
+    END IF;
+  ELSE
+    IF v_reason = '' THEN
+      RAISE EXCEPTION '请选择或填写具体的举报原因';
+    END IF;
+  END IF;
+
+  v_target_is_owner :=
+    v_target.role = 'owner'
+    OR LOWER(TRIM(COALESCE(v_target.email, ''))) IN (
+      'zhoyilee@gmail.com',
+      'junyit.luee11@gmail.com',
+      'omnige.noreply@gmail.com'
+    );
+
+  v_norm_username := LOWER(TRIM(COALESCE(v_target.username, '')));
+
+  -- Branch A collision search: look for another account with same normalized username that is currently or historically banned
+  IF v_category = 'secondary_ban_evasion'
+     AND COALESCE(array_length(v_clean_urls, 1), 0) > 0
+     AND v_norm_username <> ''
+     AND NOT v_target_is_owner THEN
+    SELECT u.* INTO v_matched_banned
+    FROM public.users u
+    WHERE u.id <> v_target.id
+      AND LOWER(TRIM(COALESCE(u.username, ''))) = v_norm_username
+      AND (
+        u.is_banned = TRUE
+        OR u.status IN ('frozen', 'banned')
+        OR COALESCE(u.was_banned, FALSE) = TRUE
+        OR NULLIF(TRIM(COALESCE(u.ban_reason, '')), '') IS NOT NULL
+      )
+    ORDER BY
+      ((u.is_banned = TRUE OR u.status IN ('frozen', 'banned')) AND u.banned_until IS NULL) DESC,
+      ((u.is_banned = TRUE OR u.status IN ('frozen', 'banned')) AND u.banned_until IS NOT NULL AND u.banned_until > NOW()) DESC,
+      u.banned_until DESC NULLS LAST,
+      u.created_at ASC
+    LIMIT 1;
+  END IF;
+
+  -- Branch A: Matched banned/historically-banned same-username account with screenshot evidence -> Auto-ban + Audit log
+  IF v_matched_banned.id IS NOT NULL THEN
+    IF (v_matched_banned.is_banned = TRUE OR v_matched_banned.status IN ('frozen', 'banned')) THEN
+      IF v_matched_banned.banned_until IS NULL THEN
+        v_inherited_until := NULL;
+      ELSIF v_matched_banned.banned_until > NOW() THEN
+        v_inherited_until := v_matched_banned.banned_until;
+      ELSE
+        v_inherited_until := NULL;
+      END IF;
+    ELSE
+      v_inherited_until := NULL;
+    END IF;
+
+    PERFORM set_config('yuhengge.trusted_auto_ban', 'allow', true);
+    UPDATE public.users
+    SET
+      status = 'banned',
+      is_banned = TRUE,
+      was_banned = TRUE,
+      ban_reason = v_auto_ban_reason,
+      banned_until = v_inherited_until
+    WHERE id = v_target.id;
+    PERFORM set_config('yuhengge.trusted_auto_ban', '', true);
+
+    INSERT INTO public.reports (
+      id,
+      target_type,
+      post_id,
+      post_title,
+      target_user_id,
+      target_username,
+      target_user_avatar,
+      target_user_role,
+      report_category,
+      evidence_urls,
+      auto_handled,
+      matched_banned_user_id,
+      matched_banned_username,
+      admin_note,
+      handled_at,
+      reporter_id,
+      reporter_name,
+      reason,
+      details,
+      status,
+      created_at
+    ) VALUES (
+      v_report_id,
+      'user',
+      '',
+      '[二次举报自动封禁] ' || COALESCE(v_target.username, ''),
+      v_target.id,
+      COALESCE(v_target.username, ''),
+      COALESCE(v_target.avatar, ''),
+      COALESCE(v_target.role, 'reader'),
+      'secondary_ban_evasion',
+      v_clean_urls,
+      TRUE,
+      v_matched_banned.id,
+      COALESCE(v_matched_banned.username, ''),
+      '系统自动核验碰撞：目标昵称「' || v_target.username || '」关联历史/当前封禁账号（ID: ' || v_matched_banned.id || '），已自动执行二次联动封禁并记录证据。',
+      NOW(),
+      v_reporter_id,
+      COALESCE(v_reporter.username, '匿名用户'),
+      v_reason,
+      v_details,
+      'resolved',
+      NOW()
+    );
+
+    FOR v_owner_row IN
+      SELECT id FROM public.users WHERE role = 'owner' AND id <> v_reporter_id
+    LOOP
+      INSERT INTO public.notifications (
+        id, recipient_id, sender_id, sender_name, sender_avatar, type, title, body, read, created_at
+      ) VALUES (
+        gen_random_uuid()::text,
+        v_owner_row.id,
+        'system',
+        '风控审计系统',
+        '',
+        'system',
+        '二次举报触发自动封禁通知',
+        '用户「' || COALESCE(v_target.username, '') || '」被二次举报并命中同名封禁库记录，系统已自动联动封禁，可在管理后台「举报管理」查看证据截图。',
+        FALSE,
+        NOW()
+      );
+    END LOOP;
+
+    RETURN jsonb_build_object(
+      'auto_banned', TRUE,
+      'report_id', v_report_id,
+      'matched_banned_user_id', v_matched_banned.id,
+      'matched_banned_username', COALESCE(v_matched_banned.username, ''),
+      'banned_until', v_inherited_until,
+      'ban_reason', v_auto_ban_reason,
+      'message', '系统已核实其关联封禁记录并自动处理'
+    );
+  END IF;
+
+  -- Branch B: No matching banned record or normal report -> Pending manual admin review
+  INSERT INTO public.reports (
+    id,
+    target_type,
+    post_id,
+    post_title,
+    target_user_id,
+    target_username,
+    target_user_avatar,
+    target_user_role,
+    report_category,
+    evidence_urls,
+    auto_handled,
+    matched_banned_user_id,
+    matched_banned_username,
+    admin_note,
+    reporter_id,
+    reporter_name,
+    reason,
+    details,
+    status,
+    created_at
+  ) VALUES (
+    v_report_id,
+    'user',
+    '',
+    '[用户举报] ' || COALESCE(v_target.username, ''),
+    v_target.id,
+    COALESCE(v_target.username, ''),
+    COALESCE(v_target.avatar, ''),
+    COALESCE(v_target.role, 'reader'),
+    v_category,
+    v_clean_urls,
+    FALSE,
+    '',
+    '',
+    '',
+    v_reporter_id,
+    COALESCE(v_reporter.username, '匿名用户'),
+    v_reason,
+    v_details,
+    'pending',
+    NOW()
+  );
+
+  FOR v_owner_row IN
+    SELECT id FROM public.users WHERE role = 'owner' AND id <> v_reporter_id
+  LOOP
+    INSERT INTO public.notifications (
+      id, recipient_id, sender_id, sender_name, sender_avatar, type, title, body, read, created_at
+    ) VALUES (
+      gen_random_uuid()::text,
+      v_owner_row.id,
+      'system',
+      '举报审核提醒',
+      '',
+      'system',
+      '收到新的用户举报待人工核查',
+      '用户「' || COALESCE(v_target.username, '') || '」收到一条' ||
+        CASE WHEN v_category = 'secondary_ban_evasion' THEN '二次举报（小号嫌疑）' ELSE '普通违规举报' END ||
+        '，请前往管理后台「举报管理」核查处置。',
+      FALSE,
+      NOW()
+    );
+  END LOOP;
+
+  RETURN jsonb_build_object(
+    'auto_banned', FALSE,
+    'report_id', v_report_id,
+    'matched_banned_user_id', NULL,
+    'matched_banned_username', NULL,
+    'banned_until', NULL,
+    'ban_reason', NULL,
+    'message', '举报已提交至管理后台人工核查'
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.submit_user_report(TEXT, TEXT, TEXT, TEXT, TEXT[]) TO authenticated;
+
+-- Permanent self-service account deactivation / deletion with PII scrubbing and content cleanup
+CREATE OR REPLACE FUNCTION public.deactivate_my_account()
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_auth_uid UUID := auth.uid();
+  v_uid TEXT := public.current_profile_id();
+  v_user public.users;
+  v_is_banned BOOLEAN := FALSE;
+BEGIN
+  IF v_auth_uid IS NULL THEN
+    RAISE EXCEPTION '请先登录后再进行注销操作';
+  END IF;
+
+  SELECT * INTO v_user
+  FROM public.users
+  WHERE id = v_uid OR auth_id = v_auth_uid
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION '未找到当前用户档案，可能已完成注销';
+  END IF;
+
+  v_uid := v_user.id;
+
+  IF v_user.role = 'owner' THEN
+    RAISE EXCEPTION '站长账号受系统保护，不可自助注销';
+  END IF;
+
+  SELECT EXISTS (
+    SELECT 1 FROM public.users u
+    WHERE (
+      u.id = v_uid
+      OR u.auth_id = v_auth_uid
+      OR (
+        NULLIF(LOWER(TRIM(COALESCE(v_user.email, ''))), '') IS NOT NULL
+        AND LOWER(TRIM(COALESCE(u.email, ''))) = LOWER(TRIM(COALESCE(v_user.email, '')))
+      )
+    )
+    AND (u.is_banned = TRUE OR u.status IN ('frozen', 'banned'))
+    AND (u.banned_until IS NULL OR u.banned_until > NOW())
+  ) INTO v_is_banned;
+
+  IF v_is_banned THEN
+    RAISE EXCEPTION '当前账号或关联邮箱处于封禁期内，禁止自助注销';
+  END IF;
+
+  -- Clean up user personal interactions, messages, bookmarks, authored content & series
+  DELETE FROM public.bookmarks WHERE user_id = v_uid;
+  DELETE FROM public.history WHERE user_id = v_uid;
+  DELETE FROM public.follows WHERE follower_id = v_uid OR following_id = v_uid;
+  DELETE FROM public.writing_subscriptions WHERE user_id = v_uid OR author_id = v_uid;
+  DELETE FROM public.notifications WHERE recipient_id = v_uid OR sender_id = v_uid;
+  DELETE FROM public.messages WHERE sender_id = v_uid OR recipient_id = v_uid;
+  DELETE FROM public.user_streaks WHERE user_id = v_uid OR id = v_uid;
+  DELETE FROM public.reading_time_stats WHERE user_id = v_uid OR id = v_uid;
+  DELETE FROM public.user_night_owl_counts WHERE user_id = v_uid;
+  DELETE FROM public.author_applications WHERE user_id = v_uid;
+  DELETE FROM public.booklists WHERE user_id = v_uid;
+  DELETE FROM public.cp_voter_logs WHERE user_id = v_uid;
+  DELETE FROM public.short_reviews WHERE user_id = v_uid;
+  DELETE FROM public.questions WHERE user_id = v_uid;
+  DELETE FROM public.comments WHERE user_id = v_uid;
+  DELETE FROM public.story_bounties WHERE user_id = v_uid;
+  DELETE FROM public.posts WHERE author_id = v_uid;
+  DELETE FROM public.series WHERE author_id = v_uid;
+
+  -- Scrub PII & preserve tombstone record so historical references / public profile links show "已注销"
+  PERFORM set_config('yuhengge.trusted_deactivate', 'allow', true);
+  UPDATE public.users
+  SET
+    auth_id = NULL,
+    email = '',
+    username = '已注销用户',
+    birthday = '',
+    avatar = '',
+    role = 'reader',
+    onboarded = FALSE,
+    filter_r18 = TRUE,
+    auto_blur_r18 = TRUE,
+    status = 'deactivated',
+    is_deactivated = TRUE,
+    deactivated_at = NOW(),
+    author_tag = 'all_ages',
+    author_note_theme = 'warm_paper',
+    author_schedule = '',
+    update_plan = '',
+    badges = '{}',
+    age_confirmed = FALSE
+  WHERE id = v_uid;
+  PERFORM set_config('yuhengge.trusted_deactivate', '', true);
+
+  -- Delete underlying auth user so credentials cannot sign in again
+  BEGIN
+    DELETE FROM auth.users WHERE id = v_auth_uid;
+  EXCEPTION WHEN OTHERS THEN
+    NULL;
+  END;
+
+  RETURN jsonb_build_object('success', TRUE, 'deactivated_user_id', v_uid);
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.deactivate_my_account() TO authenticated;
 
 -- ----------------------------------------------------------------------------
 -- 5. Enable Row Level Security & Policies across ALL 24 tables

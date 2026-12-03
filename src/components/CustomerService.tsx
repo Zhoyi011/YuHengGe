@@ -5,11 +5,13 @@ import { MessageSquare, Send, Loader2, ArrowLeft, Bot, HelpCircle, Headphones, C
 import { motion, AnimatePresence } from 'motion/react';
 import { postApiJson } from '../utils/apiClient';
 import { getCachedOwnerInfo } from '../utils/dataCache';
+import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/cloudinary';
 
 interface CustomerServiceProps {
   user: AppUser | null;
   onNavigate: (route: string) => void;
   onStartChat?: (userId: string) => void;
+  onBack?: () => void;
 }
 
 interface ChatMessage {
@@ -52,7 +54,7 @@ const QUICK_QUESTIONS = [
   }
 ];
 
-export default function CustomerService({ user, onNavigate, onStartChat }: CustomerServiceProps) {
+export default function CustomerService({ user, onNavigate, onStartChat, onBack }: CustomerServiceProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
       id: 'welcome',
@@ -298,9 +300,9 @@ export default function CustomerService({ user, onNavigate, onStartChat }: Custo
       <div className="bg-white p-3.5 sm:p-5 rounded-t-2xl sm:rounded-t-3xl border-t border-x border-gray-150/60 shadow-xs flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
           <button
-            onClick={() => onNavigate('home')}
+            onClick={() => (onBack ? onBack() : onNavigate('home'))}
             className="min-h-[40px] min-w-[40px] flex items-center justify-center p-2 text-gray-500 hover:text-gray-800 hover:bg-gray-50 rounded-xl transition-all cursor-pointer shrink-0"
-            title="返回首页"
+            title="返回上一页"
           >
             <ArrowLeft className="h-4 w-4" />
           </button>
@@ -471,9 +473,16 @@ export default function CustomerService({ user, onNavigate, onStartChat }: Custo
 
                   {!isBot && (
                     <img
-                      src={user?.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80'}
+                      src={getDisplayImageUrl(user?.avatar, {
+                        fallback: DEFAULT_AVATAR_FALLBACK_URL,
+                        width: 96,
+                        height: 96,
+                        crop: 'fill',
+                        quality: 'auto:good',
+                      })}
                       alt={user?.username}
                       className="h-8 w-8 rounded-full object-cover shrink-0 border border-gray-150"
+                      referrerPolicy="no-referrer"
                     />
                   )}
                 </motion.div>

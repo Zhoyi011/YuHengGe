@@ -2,7 +2,12 @@ import React, { useState, useEffect, useRef } from 'react';
 import { ImageIcon, Loader2, X, ZoomIn, RotateCw, Eye, EyeOff } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { normalizeImageUrl } from '../utils/imageUtils';
+import {
+  getCloudinaryPlaceholderUrl,
+  optimizeCloudinaryImageUrl,
+} from '../utils/cloudinary';
 import { useR18Privacy } from '../utils/r18Privacy';
+import { useOverlayBackHandler } from '../utils/backNavigation';
 
 interface ImageWrapperProps extends React.ImgHTMLAttributes<HTMLImageElement> {
   src: string;
@@ -35,55 +40,6 @@ export function isSaveDataEnabled(): boolean {
     }
   }
   return false;
-}
-
-/**
- * Optimizes Cloudinary images by inserting dynamic next-gen formatting (AVIF/WebP),
- * lossless/high-fidelity compression (fl_lossy=0 or q_auto:best), and dimensional crop operations.
- */
-function optimizeCloudinaryUrl(
-  url: string,
-  options: { width?: number; height?: number; quality?: number | 'auto'; crop?: string }
-): string {
-  if (!url || !url.includes('res.cloudinary.com')) return url;
-
-  const { width, height, crop = 'fill' } = options;
-  const parts = url.split('/upload/');
-  
-  if (parts.length === 2) {
-    // f_auto prioritizes AVIF/WebP without downsampling color depths
-    // q_auto:best guarantees zero perceptible artifacting while saving bytes
-    const transforms: string[] = ['f_auto', 'q_auto:best'];
-
-    if (width) {
-      transforms.push(`w_${width}`);
-    }
-
-    if (height) {
-      transforms.push(`h_${height}`);
-    }
-
-    if ((width || height) && crop) {
-      transforms.push(`c_${crop}`);
-    }
-
-    const transformString = transforms.join(',');
-    return `${parts[0]}/upload/${transformString}/${parts[1]}`;
-  }
-
-  return url;
-}
-
-/**
- * Generates an ultra-lightweight (LQIP) thumbnail URL (~300 bytes) for instant preview blur
- */
-function getCloudinaryLQIPUrl(url: string): string {
-  if (!url || !url.includes('res.cloudinary.com')) return '';
-  const parts = url.split('/upload/');
-  if (parts.length === 2) {
-    return `${parts[0]}/upload/f_auto,q_10,w_40,e_blur:800/${parts[1]}`;
-  }
-  return '';
 }
 
 /**
@@ -151,7 +107,7 @@ export function getOptimizedImageUrl(
 ): string {
   if (!src) return '';
   if (src.includes('res.cloudinary.com')) {
-    return optimizeCloudinaryUrl(src, options);
+    return optimizeCloudinaryImageUrl(src, options);
   }
   if (src.includes('images.unsplash.com')) {
     return optimizeUnsplashUrl(src, options);
@@ -165,7 +121,7 @@ export function getOptimizedImageUrl(
 export function getLQIPUrl(src: string): string {
   if (!src) return '';
   if (src.includes('res.cloudinary.com')) {
-    return getCloudinaryLQIPUrl(src);
+    return getCloudinaryPlaceholderUrl(src);
   }
   if (src.includes('images.unsplash.com')) {
     return getUnsplashLQIPUrl(src);
@@ -252,30 +208,17 @@ export default function ImageWrapper({
     };
   }, [src]);
 
+  useOverlayBackHandler(isExpanded, () => setIsExpanded(false), { closeOnEscape: true });
+
   // Lock scroll when lightbox expanded
   useEffect(() => {
-    if (isExpanded) {
-      const originalOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-      
-      const handleKeyDown = (e: KeyboardEvent) => {
-        if (e.key === 'Escape') {
-          setIsExpanded(false);
-        }
-      };
-      const handleNativeBack = (e: Event) => {
-        e.preventDefault();
-        setIsExpanded(false);
-      };
-      window.addEventListener('keydown', handleKeyDown);
-      window.addEventListener('yuhengge:back-button', handleNativeBack);
+    if (!isExpanded) return;
+    const originalOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
 
-      return () => {
-        document.body.style.overflow = originalOverflow;
-        window.removeEventListener('keydown', handleKeyDown);
-        window.removeEventListener('yuhengge:back-button', handleNativeBack);
-      };
-    }
+    return () => {
+      document.body.style.overflow = originalOverflow;
+    };
   }, [isExpanded]);
 
   const handleImageLoad = () => {

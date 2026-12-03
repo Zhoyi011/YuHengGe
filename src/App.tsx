@@ -9,15 +9,24 @@ import {
   SUPABASE_URL,
   NATIVE_OAUTH_REDIRECT_URL,
   DEFAULT_AVATAR_URL,
-  buildFallbackProfileFromAuthUser,
-  claimOrCreateUserProfile,
   exchangeOAuthCallbackUrl,
   isBootstrapOwnerEmail,
   isSupabaseTransientOrRateLimitError,
 } from './lib/supabase';
+import {
+  BannedAccountError,
+  buildBannedMessage,
+  extractBanStatusFromRecord,
+  forceSignOutAndClearLocalSession,
+  formatBanDurationRemaining,
+  formatBannedUntilDateTime,
+  isOtpRecoveryFlowInProgress,
+  verifyAndClaimAuthenticatedProfile,
+} from './lib/authService';
+import { tryCloseTopOverlay, useOverlayBackHandler } from './utils/backNavigation';
 import * as supabaseDb from './lib/supabaseDb';
 import { AppUser, Notification } from './types';
-import Login from './components/Login';
+import Login, { AuthBanNotice } from './components/Login';
 import Register from './components/Register';
 import Home from './components/Home';
 import Write from './components/Write';
@@ -42,6 +51,7 @@ import { CURRENT_APP_VERSION, getGitHubReleasesPageUrl } from './utils/appUpdate
 import { detectPlatformEnvironment, openDownloadUrl } from './utils/platform';
 import { showAppToast } from './utils/toast';
 import { getAutoBlurR18, setAutoBlurR18, triggerSafeModeReset } from './utils/r18Privacy';
+import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from './utils/cloudinary';
 import {
   clearClientDataCache,
   isQuotaPaused,
@@ -63,6 +73,20 @@ interface AppNavSnapshot {
   selectedAuthorId: string | null;
   editingPostId: string | null;
   activeMessageUserId: string | null;
+}
+
+function isSameNavSnapshot(
+  a?: Partial<AppNavSnapshot> | null,
+  b?: Partial<AppNavSnapshot> | null
+): boolean {
+  if (!a || !b) return false;
+  return (
+    a.route === b.route &&
+    (a.selectedPostId ?? null) === (b.selectedPostId ?? null) &&
+    (a.selectedAuthorId ?? null) === (b.selectedAuthorId ?? null) &&
+    (a.editingPostId ?? null) === (b.editingPostId ?? null) &&
+    (a.activeMessageUserId ?? null) === (b.activeMessageUserId ?? null)
+  );
 }
 
 interface AppLocalSnapshotCache {
@@ -136,11 +160,125 @@ function isBackendNetworkOrTransientError(err: unknown): boolean {
   return isSupabaseTransientOrRateLimitError(err);
 }
 
+type ParsedLocationTarget =
+  | { kind: 'user-profile'; userId: string }
+  | { kind: 'short-post'; shortId: string }
+  | { kind: 'static-route'; route: string }
+  | null;
+
+function getNormalizedRoutePathFromLocation(): { path: string; isHashMode: boolean } {
+  if (typeof window === 'undefined') {
+    return { path: '/', isHashMode: false };
+  }
+  const hash = window.location.hash || '';
+  if (hash.startsWith('#/')) {
+    const rawHash = hash.slice(1);
+    const qIdx = rawHash.indexOf('?');
+    return {
+      path: qIdx >= 0 ? rawHash.slice(0, qIdx) : rawHash,
+      isHashMode: true,
+    };
+  }
+  return {
+    path: window.location.pathname || '/',
+    isHashMode: false,
+  };
+}
+
+function parseLocationTarget(): ParsedLocationTarget {
+  if (typeof window === 'undefined') return null;
+  const { path } = getNormalizedRoutePathFromLocation();
+  const pathParts = path.split('/').filter(Boolean);
+  const urlParams = new URLSearchParams(window.location.search);
+  const queryShortId = urlParams.get('shortId');
+
+  if (pathParts.length === 2 && pathParts[0] === 'user' && pathParts[1]) {
+    try {
+      const userId = decodeURIComponent(pathParts[1]).trim();
+      if (userId) {
+        return { kind: 'user-profile', userId };
+      }
+    } catch {
+      const userId = pathParts[1].trim();
+      if (userId) {
+        return { kind: 'user-profile', userId };
+      }
+    }
+  }
+
+  let targetShortId: string | null = null;
+  if (pathParts.length === 2 && /^\d{6}$/.test(pathParts[1])) {
+    targetShortId = pathParts[1];
+  } else if (pathParts.length === 1 && /^\d{6}$/.test(pathParts[0])) {
+    targetShortId = pathParts[0];
+  } else if (queryShortId && /^\d{6}$/.test(queryShortId)) {
+    targetShortId = queryShortId;
+  }
+
+  if (targetShortId) {
+    return { kind: 'short-post', shortId: targetShortId };
+  }
+
+  if (pathParts.length === 1) {
+    const single = pathParts[0];
+    if (
+      single === 'bookshelf' ||
+      single === 'messages' ||
+      single === 'customer-service' ||
+      single === 'profile' ||
+      single === 'settings' ||
+      single === 'admin'
+    ) {
+      return { kind: 'static-route', route: single };
+    }
+  }
+
+  return null;
+}
+
+function resolveUrlPathForSnapshot(snapshot: AppNavSnapshot): string | null {
+  const STATIC_ROUTE_TO_PATH: Record<string, string> = {
+    home: '/',
+    login: '/',
+    register: '/',
+    bookshelf: '/bookshelf',
+    messages: '/messages',
+    'customer-service': '/customer-service',
+    profile: '/profile',
+    admin: '/admin',
+    settings: '/settings',
+  };
+
+  let routePath: string | null = null;
+  if (snapshot.route === 'author-profile' && snapshot.selectedAuthorId) {
+    routePath = `/user/${encodeURIComponent(snapshot.selectedAuthorId)}`;
+  } else if (Object.prototype.hasOwnProperty.call(STATIC_ROUTE_TO_PATH, snapshot.route)) {
+    routePath = STATIC_ROUTE_TO_PATH[snapshot.route];
+  }
+
+  if (!routePath) return null;
+
+  if (typeof window !== 'undefined') {
+    const useHashPrefix =
+      window.location.hash.startsWith('#/') || window.location.protocol === 'file:';
+    if (useHashPrefix) {
+      return `${window.location.pathname || '/'}#${routePath}`;
+    }
+  }
+  return routePath;
+}
+
 export default function App() {
   const initialCachedUser = React.useMemo<AppUser | null>(() => {
     try {
       const stored = safeLocalStorage.getItem('secret_reading_offline_user');
-      return stored ? (JSON.parse(stored) as AppUser) : null;
+      if (!stored) return null;
+      const parsed = JSON.parse(stored) as AppUser;
+      if (extractBanStatusFromRecord(parsed).isBanned) {
+        safeLocalStorage.removeItem('secret_reading_offline_user');
+        return null;
+      }
+      return parsed;
     } catch {
       return null;
     }
@@ -182,11 +320,20 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState<boolean>(() => !initialCachedUser);
   const [profileLoading, setProfileLoading] = useState(false);
   const [backendError, setBackendError] = useState<string | null>(null);
-  const [route, setRoute] = useState<string>('home'); // 'home', 'login', 'register', 'write', 'profile', 'admin', 'settings', 'post-detail', 'bookshelf', 'messages', 'author-profile'
+  const [banNotice, setBanNotice] = useState<AuthBanNotice | null>(null);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
+  const initialLocationTarget = React.useMemo<ParsedLocationTarget>(() => parseLocationTarget(), []);
+  const [route, setRoute] = useState<string>(() => {
+    if (initialLocationTarget?.kind === 'user-profile') return 'author-profile';
+    if (initialLocationTarget?.kind === 'static-route') return initialLocationTarget.route;
+    return 'home';
+  }); // 'home', 'login', 'register', 'write', 'profile', 'admin', 'settings', 'post-detail', 'bookshelf', 'messages', 'author-profile'
   const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
   const [editingPostId, setEditingPostId] = useState<string | null>(null);
   const [activeMessageUserId, setActiveMessageUserId] = useState<string | null>(null);
-  const [selectedAuthorId, setSelectedAuthorId] = useState<string | null>(null);
+  const [selectedAuthorId, setSelectedAuthorId] = useState<string | null>(() =>
+    initialLocationTarget?.kind === 'user-profile' ? initialLocationTarget.userId : null
+  );
   const [prevRoute, setPrevRoute] = useState<string>('home');
   const [isFocusMode, setIsFocusMode] = useState(false);
   const [isBossMode, setIsBossMode] = useState(false);
@@ -211,6 +358,27 @@ export default function App() {
   const routeHistoryRef = React.useRef<AppNavSnapshot[]>([]);
   const isHandlingPopStateRef = React.useRef(false);
   const hasInitializedHistoryRef = React.useRef(false);
+  const replaceNextSyncRef = React.useRef(false);
+  const pushedHistoryCountRef = React.useRef(0);
+  const historyBackTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const currentSnapshotRef = React.useRef<AppNavSnapshot>({
+    route:
+      initialLocationTarget?.kind === 'user-profile'
+        ? 'author-profile'
+        : initialLocationTarget?.kind === 'static-route'
+          ? initialLocationTarget.route
+          : 'home',
+    selectedPostId: null,
+    selectedAuthorId:
+      initialLocationTarget?.kind === 'user-profile' ? initialLocationTarget.userId : null,
+    editingPostId: null,
+    activeMessageUserId: null,
+  });
+  const currentUrlRef = React.useRef<string>(
+    typeof window !== 'undefined'
+      ? `${window.location.pathname || '/'}${window.location.search || ''}${window.location.hash.startsWith('#/') ? window.location.hash : ''}`
+      : '/'
+  );
   const lastBackPressAtRef = React.useRef(0);
   const activeAuthUidRef = React.useRef<string | null>(initialCachedUser?.uid || null);
 
@@ -339,17 +507,12 @@ export default function App() {
     };
   }, []);
 
-  // Global Boss Key (老板键/防窥模式) hotkey listener (Alt + Shift + P) or Esc to close
+  // Global Boss Key (老板键/防窥模式) hotkey listener (Alt + Shift + P)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Toggle on Alt + Shift + P
       if (e.altKey && e.shiftKey && (e.key === 'P' || e.key === 'p')) {
         e.preventDefault();
         setIsBossMode(prev => !prev);
-      }
-      // Esc to exit boss mode if open
-      if (e.key === 'Escape') {
-        setIsBossMode(false);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -368,8 +531,16 @@ export default function App() {
 
   const routeRef = React.useRef(route);
   routeRef.current = route;
+  const selectedAuthorIdRef = React.useRef(selectedAuthorId);
+  selectedAuthorIdRef.current = selectedAuthorId;
   const userRef = React.useRef(user);
   userRef.current = user;
+  const authUserRef = React.useRef(authUser);
+  authUserRef.current = authUser;
+  const isFocusModeRef = React.useRef(isFocusMode);
+  isFocusModeRef.current = isFocusMode;
+  const isPasswordRecoveryRef = React.useRef(isPasswordRecovery);
+  isPasswordRecoveryRef.current = isPasswordRecovery;
 
   // Sync user state changes to local storage, localCacheRef & queryCacheRef for offline & instant reload retrieval
   useEffect(() => {
@@ -605,12 +776,12 @@ export default function App() {
         setAuthLoading(false);
         setProfileLoading(false);
       }
-    }, 3000);
+    }, 5000);
 
     return () => clearTimeout(safetyTimer);
   }, [authLoading, profileLoading]);
 
-  // 1. Handle OAuth callbacks (web redirect / popup closer / Capacitor deep link) & Supabase Auth session
+  // 1. Handle OAuth / Email Recovery callbacks (web redirect / popup closer / Capacitor deep link) & Supabase Auth session
   useEffect(() => {
     let disposed = false;
     let deepLinkHandle: { remove: () => Promise<void> } | null = null;
@@ -637,18 +808,24 @@ export default function App() {
 
       if (!nextAuthUser) {
         setUser(null);
-        const pathParts = window.location.pathname.split('/').filter(Boolean);
-        const isSharedPostUrl = pathParts.length === 2 && /^\d{6}$/.test(pathParts[1]);
-        if (isSharedPostUrl) {
+        setIsPasswordRecovery(false);
+        const target = parseLocationTarget();
+        if (target?.kind === 'short-post') {
           setRoute('post-detail');
-        } else {
+        } else if (target?.kind === 'user-profile') {
+          safeSessionStorage.setItem('pending_redirect_user_id', target.userId);
+          setRoute('login');
+        } else if (routeRef.current === 'author-profile' && selectedAuthorIdRef.current) {
+          safeSessionStorage.setItem('pending_redirect_user_id', selectedAuthorIdRef.current);
+          setRoute('login');
+        } else if (routeRef.current !== 'register') {
           setRoute('login');
         }
         setAuthLoading(false);
         setProfileLoading(false);
         setBackendError(null);
       } else {
-        // Hydrate immediately from localCacheRef, queryCacheRef, or matching-email offline profile
+        // Hydrate ONLY from non-banned cache when NOT actively sitting inside Login/Register flow
         const nextEmail = (nextAuthUser.email || '').toLowerCase().trim();
         const sameEmailExisting =
           userRef.current &&
@@ -667,20 +844,52 @@ export default function App() {
           sameEmailExisting;
 
         if (cachedUser) {
+          const cachedBan = extractBanStatusFromRecord(cachedUser);
+          if (cachedBan.isBanned) {
+            void forceSignOutAndClearLocalSession();
+            pendingSafeModeRef.current = null;
+            debouncedSyncSafeMode.cancel();
+            resetConnectionManager();
+            clearClientDataCache();
+            localCacheRef.current = {
+              userProfiles: {},
+              notificationsByUid: {},
+              notifiedIds: new Set<string>(),
+            };
+            queryCacheRef.current = {};
+            setNotifications([]);
+            activeAuthUidRef.current = null;
+            setAuthUser(null);
+            setUser(null);
+            setIsPasswordRecovery(false);
+            setProfileLoading(false);
+            setAuthLoading(false);
+            setBanNotice({
+              message: buildBannedMessage(
+                '该账号或其关联邮箱已被封禁，无法登录',
+                cachedBan.reason,
+                cachedBan.bannedUntil
+              ),
+              reason: cachedBan.reason || undefined,
+              bannedUntil: cachedBan.bannedUntil ?? null,
+              email: cachedUser.email || nextEmail || undefined,
+            });
+            setRoute('login');
+            return;
+          }
+        }
+
+        const isOnAuthRoute = routeRef.current === 'login' || routeRef.current === 'register';
+
+        if (cachedUser && !isOnAuthRoute) {
           localCacheRef.current.userProfiles[nextAuthUser.id] = cachedUser;
           localCacheRef.current.userProfiles[cachedUser.uid] = cachedUser;
           setUser((prev) => (prev && isDeepEqual(prev, cachedUser) ? prev : cachedUser));
           setProfileLoading(false);
           setAuthLoading(false);
-          if (routeRef.current === 'login' || routeRef.current === 'register') {
-            setRoute('home');
-          }
-        } else {
-          const fallbackProfile = buildFallbackProfileFromAuthUser(nextAuthUser);
+        } else if (!isOnAuthRoute) {
+          // Cold start / OAuth redirect: keep user null & show loading until live ban check + profile claim succeeds
           setProfileLoading(true);
-          if (!userRef.current || userRef.current.uid !== nextAuthUser.id) {
-            setUser(fallbackProfile);
-          }
         }
       }
     };
@@ -691,6 +900,9 @@ export default function App() {
           if (Capacitor.isNativePlatform()) {
             const launch = await CapacitorApp.getLaunchUrl().catch(() => null);
             const launchUrl = launch?.url || '';
+            if (launchUrl && /[?&#]type=recovery(?:&|$)/i.test(launchUrl)) {
+              setIsPasswordRecovery(true);
+            }
             if (
               launchUrl &&
               (launchUrl.startsWith(NATIVE_OAUTH_REDIRECT_URL) ||
@@ -707,6 +919,10 @@ export default function App() {
         }
 
         const href = window.location.href;
+        if (/[?&#]type=recovery(?:&|$)/i.test(href)) {
+          setIsPasswordRecovery(true);
+        }
+
         const hasOAuthParams =
           href.includes('code=') ||
           href.includes('access_token=') ||
@@ -759,15 +975,26 @@ export default function App() {
 
     void bootstrapSession();
 
-    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
+      if (isOtpRecoveryFlowInProgress()) {
+        return;
+      }
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsPasswordRecovery(true);
+      } else if (event === 'SIGNED_OUT') {
+        setIsPasswordRecovery(false);
+      }
       applyAuthUser(session?.user ?? null);
     });
 
-    // Listen to Capacitor Android deep-link OAuth callbacks (com.secret.reading://auth-callback)
+    // Listen to Capacitor Android deep-link OAuth & email callbacks (com.secret.reading://auth-callback)
     try {
       if (Capacitor.isNativePlatform()) {
         CapacitorApp.addListener('appUrlOpen', async (event) => {
           const incomingUrl = event?.url || '';
+          if (incomingUrl && /[?&#]type=recovery(?:&|$)/i.test(incomingUrl)) {
+            setIsPasswordRecovery(true);
+          }
           if (
             incomingUrl.startsWith(NATIVE_OAUTH_REDIRECT_URL) ||
             incomingUrl.includes('auth-callback')
@@ -780,7 +1007,7 @@ export default function App() {
               }
             } catch (err) {
               console.error('Native OAuth deep-link exchange failed:', err);
-              showAppToast('Google 登录回调解析失败，请重试。', 'error');
+              showAppToast('账号回调解析失败，请重试。', 'error');
             }
           }
         })
@@ -806,7 +1033,7 @@ export default function App() {
     };
   }, [resetConnectionManager]);
 
-  // 1.1. Claim/create and fetch current user's PostgreSQL profile (cache-first, zero users Realtime)
+  // 1.1. Dual-dimension ban check + claim/create PostgreSQL profile (always fresh on auth sync)
   useEffect(() => {
     const uid = authUser?.id;
     if (!uid || subscriptionsPaused) {
@@ -820,12 +1047,13 @@ export default function App() {
         const nextUser = await runCachedQuery(
           `user_profile_${uid}`,
           { table: 'users', uid },
-          async () => await claimOrCreateUserProfile(),
+          async () => await verifyAndClaimAuthenticatedProfile(authUser),
           { ttlMs: 5 * 60 * 1000, forceRefresh: true }
         );
         if (disposed) return;
 
         connectionManagerRef.current.retryCount = 0;
+        setBanNotice(null);
 
         const cachedProfile =
           localCacheRef.current.userProfiles[nextUser.uid] ||
@@ -844,29 +1072,36 @@ export default function App() {
           setUser(nextUser);
         }
 
-        // Default logged-in navigation & smart redirect to pending shortId post if stored
-        const pendingShortId = safeSessionStorage.getItem('pending_redirect_short_id');
-        if (pendingShortId && /^\d{6}$/.test(pendingShortId)) {
-          safeSessionStorage.removeItem('pending_redirect_short_id');
-          runCachedQuery(
-            `post_shortId_${pendingShortId}`,
-            { table: 'posts', shortId: pendingShortId },
-            async () => await supabaseDb.getPostIdByShortId(pendingShortId),
-            { ttlMs: 5 * 60 * 1000 }
-          )
-            .then((matchedPostId) => {
-              if (matchedPostId) {
-                setSelectedPostId(matchedPostId);
-                setRoute('post-detail');
-              } else {
+        // Skip auto-navigation if user is actively setting a new password in recovery mode
+        if (!isPasswordRecoveryRef.current) {
+          const pendingShortId = safeSessionStorage.getItem('pending_redirect_short_id');
+          const pendingUserId = safeSessionStorage.getItem('pending_redirect_user_id');
+          if (pendingShortId && /^\d{6}$/.test(pendingShortId)) {
+            safeSessionStorage.removeItem('pending_redirect_short_id');
+            runCachedQuery(
+              `post_shortId_${pendingShortId}`,
+              { table: 'posts', shortId: pendingShortId },
+              async () => await supabaseDb.getPostIdByShortId(pendingShortId),
+              { ttlMs: 5 * 60 * 1000 }
+            )
+              .then((matchedPostId) => {
+                if (matchedPostId) {
+                  setSelectedPostId(matchedPostId);
+                  setRoute('post-detail');
+                } else {
+                  setRoute('home');
+                }
+              })
+              .catch(() => {
                 setRoute('home');
-              }
-            })
-            .catch(() => {
-              setRoute('home');
-            });
-        } else if (routeRef.current === 'login' || routeRef.current === 'register') {
-          setRoute('home');
+              });
+          } else if (pendingUserId) {
+            safeSessionStorage.removeItem('pending_redirect_user_id');
+            setSelectedAuthorId(pendingUserId);
+            setRoute('author-profile');
+          } else if (routeRef.current === 'login' || routeRef.current === 'register') {
+            setRoute('home');
+          }
         }
 
         setProfileLoading(false);
@@ -876,6 +1111,33 @@ export default function App() {
         if (disposed) return;
         setProfileLoading(false);
         setAuthLoading(false);
+
+        if (err instanceof BannedAccountError) {
+          pendingSafeModeRef.current = null;
+          debouncedSyncSafeMode.cancel();
+          resetConnectionManager();
+          clearClientDataCache();
+          localCacheRef.current = {
+            userProfiles: {},
+            notificationsByUid: {},
+            notifiedIds: new Set<string>(),
+          };
+          queryCacheRef.current = {};
+          setNotifications([]);
+          activeAuthUidRef.current = null;
+          setUser(null);
+          setAuthUser(null);
+          setIsPasswordRecovery(false);
+          setBackendError(null);
+          setBanNotice({
+            message: err.message,
+            reason: err.reason || undefined,
+            bannedUntil: err.bannedUntil ?? null,
+            email: err.email || authUser?.email || undefined,
+          });
+          setRoute('login');
+          return;
+        }
 
         if (isBackendNetworkOrTransientError(err)) {
           pauseAndScheduleReconnect('user_profile', err);
@@ -894,14 +1156,118 @@ export default function App() {
     return () => {
       disposed = true;
     };
-  }, [authUser?.id, subscriptionsPaused, subscriptionEpoch, pauseAndScheduleReconnect, runCachedQuery]);
+  }, [authUser, subscriptionsPaused, subscriptionEpoch, pauseAndScheduleReconnect, resetConnectionManager, runCachedQuery]);
 
-  // Listen to custom event for inner author profile routing
+  // Keep active session blocked immediately if user profile ever switches into active ban
+  useEffect(() => {
+    if (!user) return;
+    const liveBan = extractBanStatusFromRecord(user);
+    if (!liveBan.isBanned) return;
+
+    void forceSignOutAndClearLocalSession();
+    pendingSafeModeRef.current = null;
+    debouncedSyncSafeMode.cancel();
+    resetConnectionManager();
+    clearClientDataCache();
+    localCacheRef.current = {
+      userProfiles: {},
+      notificationsByUid: {},
+      notifiedIds: new Set<string>(),
+    };
+    queryCacheRef.current = {};
+    setNotifications([]);
+    activeAuthUidRef.current = null;
+    setUser(null);
+    setAuthUser(null);
+    setIsPasswordRecovery(false);
+    setBanNotice({
+      message: buildBannedMessage(
+        '您的账号或其关联邮箱当前处于封禁状态，已强制退出登录',
+        liveBan.reason,
+        liveBan.bannedUntil
+      ),
+      reason: liveBan.reason || undefined,
+      bannedUntil: liveBan.bannedUntil ?? null,
+      email: user.email || undefined,
+    });
+    replaceNextSyncRef.current = true;
+    setRoute('login');
+  }, [user, resetConnectionManager]);
+
+  const applyNavSnapshot = React.useCallback((snapshot: AppNavSnapshot) => {
+    setSelectedPostId(snapshot.selectedPostId ?? null);
+    setSelectedAuthorId(snapshot.selectedAuthorId ?? null);
+    setEditingPostId(snapshot.editingPostId ?? null);
+    setActiveMessageUserId(snapshot.activeMessageUserId ?? null);
+    setRoute(snapshot.route);
+  }, []);
+
+  const getFallbackParentRoute = React.useCallback(
+    (currentRoute: string, explicitFallback?: string): string => {
+      if (currentRoute === 'register') return 'login';
+      if (explicitFallback) return explicitFallback;
+      return authUserRef.current ? 'home' : 'login';
+    },
+    []
+  );
+
+  const handleNavigateBack = React.useCallback(
+    (explicitFallback?: string) => {
+      if (historyBackTimerRef.current) {
+        clearTimeout(historyBackTimerRef.current);
+        historyBackTimerRef.current = null;
+      }
+
+      const stack = routeHistoryRef.current;
+      if (stack.length > 1) {
+        const targetSnapshot = stack[stack.length - 2];
+
+        if (pushedHistoryCountRef.current > 0) {
+          pushedHistoryCountRef.current = Math.max(0, pushedHistoryCountRef.current - 1);
+          try {
+            window.history.back();
+            // Failsafe if a sandboxed iframe suppresses popstate on history.back()
+            historyBackTimerRef.current = setTimeout(() => {
+              historyBackTimerRef.current = null;
+              if (routeHistoryRef.current.length > 1) {
+                routeHistoryRef.current.pop();
+                const fallbackTop =
+                  routeHistoryRef.current[routeHistoryRef.current.length - 1] || targetSnapshot;
+                isHandlingPopStateRef.current = true;
+                applyNavSnapshot(fallbackTop);
+              }
+            }, 120);
+            return;
+          } catch {
+            // Fall through to in-app stack pop
+          }
+        }
+
+        stack.pop();
+        isHandlingPopStateRef.current = true;
+        applyNavSnapshot(targetSnapshot);
+        return;
+      }
+
+      const fallbackRoute = getFallbackParentRoute(routeRef.current, explicitFallback);
+      replaceNextSyncRef.current = true;
+      applyNavSnapshot({
+        route: fallbackRoute,
+        selectedPostId: null,
+        selectedAuthorId: null,
+        editingPostId: null,
+        activeMessageUserId: null,
+      });
+    },
+    [applyNavSnapshot, getFallbackParentRoute]
+  );
+
+  // Listen to custom event for inner author/user profile routing
   useEffect(() => {
     const handleNavigateToAuthor = (e: Event) => {
       const authorId = (e as CustomEvent).detail;
       if (authorId) {
-        setPrevRoute(route);
+        setPrevRoute(routeRef.current);
         setSelectedAuthorId(authorId);
         setRoute('author-profile');
       }
@@ -910,39 +1276,28 @@ export default function App() {
     return () => {
       window.removeEventListener('navigate-to-author', handleNavigateToAuthor);
     };
-  }, [route]);
+  }, []);
 
-  // Handle URL route mapping on startup (e.g. /authorName/123456 or query ?shortId=123456)
+  // Handle URL route mapping on startup (e.g. /user/:userId, #/user/:userId, /authorName/123456 or ?shortId=123456)
   useEffect(() => {
     if (authLoading) return;
 
     const handleUrlRoute = async () => {
-      const pathParts = window.location.pathname.split('/').filter(Boolean);
-      const urlParams = new URLSearchParams(window.location.search);
-      const queryShortId = urlParams.get('shortId');
+      const target = parseLocationTarget();
+      if (!target) return;
 
-      let targetShortId: string | null = null;
-      if (pathParts.length === 2 && /^\d{6}$/.test(pathParts[1])) {
-        targetShortId = pathParts[1];
-      } else if (pathParts.length === 1 && /^\d{6}$/.test(pathParts[0])) {
-        targetShortId = pathParts[0];
-      } else if (queryShortId && /^\d{6}$/.test(queryShortId)) {
-        targetShortId = queryShortId;
-      }
-
-      if (targetShortId) {
-        // If user is unauthenticated, save shortId to session storage and redirect to login
+      if (target.kind === 'short-post') {
         if (!authUser) {
-          safeSessionStorage.setItem('pending_redirect_short_id', targetShortId);
+          safeSessionStorage.setItem('pending_redirect_short_id', target.shortId);
           setRoute('login');
           return;
         }
 
         try {
           const matchedPostId = await runCachedQuery(
-            `post_shortId_${targetShortId}`,
-            { table: 'posts', shortId: targetShortId },
-            async () => await supabaseDb.getPostIdByShortId(targetShortId!),
+            `post_shortId_${target.shortId}`,
+            { table: 'posts', shortId: target.shortId },
+            async () => await supabaseDb.getPostIdByShortId(target.shortId),
             { ttlMs: 5 * 60 * 1000 }
           );
           if (matchedPostId) {
@@ -950,38 +1305,30 @@ export default function App() {
             setRoute('post-detail');
             safeSessionStorage.removeItem('pending_redirect_short_id');
           } else {
-            console.warn("Post with shortId not found:", targetShortId);
+            console.warn("Post with shortId not found:", target.shortId);
           }
         } catch (err) {
           console.error("Failed to fetch post by shortId:", err);
         }
-      } else if (pathParts.length === 1 && pathParts[0] === 'bookshelf') {
-        setRoute('bookshelf');
-      } else if (pathParts.length === 1 && pathParts[0] === 'messages') {
-        setRoute('messages');
-      } else if (pathParts.length === 1 && pathParts[0] === 'profile') {
-        setRoute('profile');
-      } else if (pathParts.length === 1 && pathParts[0] === 'settings') {
-        setRoute('settings');
-      } else if (pathParts.length === 1 && pathParts[0] === 'admin') {
-        setRoute('admin');
+      } else if (target.kind === 'user-profile') {
+        if (!authUser) {
+          safeSessionStorage.setItem('pending_redirect_user_id', target.userId);
+          setSelectedAuthorId(target.userId);
+          setRoute('login');
+          return;
+        }
+        safeSessionStorage.removeItem('pending_redirect_user_id');
+        setSelectedAuthorId(target.userId);
+        setRoute('author-profile');
+      } else if (target.kind === 'static-route') {
+        setRoute(target.route);
       }
     };
-    handleUrlRoute();
+    void handleUrlRoute();
   }, [authLoading, authUser, runCachedQuery]);
 
-  // Sync state changes with browser history and support popstate (Back/Forward buttons)
+  // Sync state changes with browser history and support step-by-step popstate navigation
   useEffect(() => {
-    const ROUTE_TO_PATH: Record<string, string> = {
-      home: '/',
-      bookshelf: '/bookshelf',
-      messages: '/messages',
-      'customer-service': '/customer-service',
-      profile: '/profile',
-      admin: '/admin',
-      settings: '/settings',
-    };
-
     const currentSnapshot: AppNavSnapshot = {
       route,
       selectedPostId,
@@ -989,35 +1336,42 @@ export default function App() {
       editingPostId,
       activeMessageUserId,
     };
+    currentSnapshotRef.current = currentSnapshot;
 
     const stack = routeHistoryRef.current;
+    const prevTop = stack[stack.length - 1];
 
     if (isHandlingPopStateRef.current) {
       isHandlingPopStateRef.current = false;
-      // If popstate stepped back to the previous in-app snapshot, trim top so Android back stays in sync
-      if (stack.length >= 2) {
-        const prev = stack[stack.length - 2];
-        if (
-          prev.route === currentSnapshot.route &&
-          prev.selectedPostId === currentSnapshot.selectedPostId &&
-          prev.selectedAuthorId === currentSnapshot.selectedAuthorId &&
-          prev.editingPostId === currentSnapshot.editingPostId
-        ) {
-          stack.pop();
+      // Align stack to the restored snapshot cleanly
+      let matchedIdx = -1;
+      for (let i = stack.length - 1; i >= 0; i -= 1) {
+        if (isSameNavSnapshot(stack[i], currentSnapshot)) {
+          matchedIdx = i;
+          break;
         }
+      }
+      if (matchedIdx >= 0) {
+        routeHistoryRef.current = stack.slice(0, matchedIdx + 1);
+      } else {
+        stack.push(currentSnapshot);
       }
       return;
     }
 
-    // Track in-app navigation stack for Android hardware back button
-    const top = stack[stack.length - 1];
-    const isSameTop =
-      top &&
-      top.route === currentSnapshot.route &&
-      top.selectedPostId === currentSnapshot.selectedPostId &&
-      top.selectedAuthorId === currentSnapshot.selectedAuthorId &&
-      top.editingPostId === currentSnapshot.editingPostId;
-    if (!isSameTop) {
+    // Reset root history when transitioning across auth boundary (login/register -> home, or sign-out -> login)
+    const enteringAuthenticatedRoot =
+      Boolean(authUserRef.current) &&
+      route === 'home' &&
+      prevTop &&
+      (prevTop.route === 'login' || prevTop.route === 'register');
+    const signedOutToAuthRoot = !authUserRef.current && route === 'login' && prevTop && prevTop.route !== 'login' && prevTop.route !== 'register';
+
+    if (enteringAuthenticatedRoot || signedOutToAuthRoot) {
+      routeHistoryRef.current = [currentSnapshot];
+      pushedHistoryCountRef.current = 0;
+      replaceNextSyncRef.current = true;
+    } else if (!isSameNavSnapshot(prevTop, currentSnapshot)) {
       stack.push(currentSnapshot);
       if (stack.length > 30) {
         stack.shift();
@@ -1025,27 +1379,26 @@ export default function App() {
     }
 
     try {
-      const targetPath =
-        ROUTE_TO_PATH[route] ??
-        `${window.location.pathname || '/'}${window.location.search || ''}`;
+      const resolvedUrl = resolveUrlPathForSnapshot(currentSnapshot);
+      const currentFullUrl = `${window.location.pathname || '/'}${window.location.search || ''}${window.location.hash.startsWith('#/') ? window.location.hash : ''}`;
+      const targetPath = resolvedUrl ?? currentFullUrl;
+      currentUrlRef.current = targetPath;
 
-      if (!hasInitializedHistoryRef.current) {
+      if (!hasInitializedHistoryRef.current || replaceNextSyncRef.current) {
         hasInitializedHistoryRef.current = true;
+        replaceNextSyncRef.current = false;
         window.history.replaceState(currentSnapshot, '', targetPath);
         return;
       }
 
       const existingState = window.history.state as Partial<AppNavSnapshot> | null;
       const isSameBrowserState =
-        existingState &&
-        existingState.route === currentSnapshot.route &&
-        existingState.selectedPostId === currentSnapshot.selectedPostId &&
-        existingState.selectedAuthorId === currentSnapshot.selectedAuthorId &&
-        existingState.editingPostId === currentSnapshot.editingPostId &&
-        window.location.pathname === (ROUTE_TO_PATH[route] ?? window.location.pathname);
+        isSameNavSnapshot(existingState, currentSnapshot) &&
+        (!resolvedUrl || currentFullUrl === resolvedUrl);
 
       if (!isSameBrowserState) {
         window.history.pushState(currentSnapshot, '', targetPath);
+        pushedHistoryCountRef.current += 1;
       }
     } catch (e) {
       console.warn("History pushState is not supported or blocked in this environment:", e);
@@ -1054,39 +1407,72 @@ export default function App() {
 
   useEffect(() => {
     const handlePopState = async (e: PopStateEvent) => {
+      if (historyBackTimerRef.current) {
+        clearTimeout(historyBackTimerRef.current);
+        historyBackTimerRef.current = null;
+      }
+
+      // 1. Mobile browser back/swipe-back must close active modal / drawer / lightbox / focus mode first
+      if (tryCloseTopOverlay()) {
+        isHandlingPopStateRef.current = false;
+        try {
+          window.history.pushState(currentSnapshotRef.current, '', currentUrlRef.current || '/');
+          pushedHistoryCountRef.current += 1;
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      pushedHistoryCountRef.current = Math.max(0, pushedHistoryCountRef.current - 1);
       const state = e.state as Partial<AppNavSnapshot> | null;
       isHandlingPopStateRef.current = true;
 
       if (state && typeof state.route === 'string') {
-        if (state.selectedPostId !== undefined) setSelectedPostId(state.selectedPostId);
-        if (state.selectedAuthorId !== undefined) setSelectedAuthorId(state.selectedAuthorId);
-        if (state.editingPostId !== undefined) setEditingPostId(state.editingPostId);
-        if (state.activeMessageUserId !== undefined) setActiveMessageUserId(state.activeMessageUserId);
-        setRoute(state.route);
+        if ((state.route === 'login' || state.route === 'register') && authUserRef.current) {
+          applyNavSnapshot({
+            route: 'home',
+            selectedPostId: null,
+            selectedAuthorId: null,
+            editingPostId: null,
+            activeMessageUserId: null,
+          });
+          return;
+        }
+        applyNavSnapshot({
+          route: state.route,
+          selectedPostId: state.selectedPostId ?? null,
+          selectedAuthorId: state.selectedAuthorId ?? null,
+          editingPostId: state.editingPostId ?? null,
+          activeMessageUserId: state.activeMessageUserId ?? null,
+        });
         return;
       }
 
-      const pathParts = window.location.pathname.split('/').filter(Boolean);
-      const single = pathParts.length === 1 ? pathParts[0] : '';
-
-      if (single === 'bookshelf' || single === 'messages' || single === 'customer-service' || single === 'profile' || single === 'settings' || single === 'admin') {
-        setRoute(single);
+      const target = parseLocationTarget();
+      if (target?.kind === 'user-profile') {
+        if (!authUser) {
+          safeSessionStorage.setItem('pending_redirect_user_id', target.userId);
+          setSelectedAuthorId(target.userId);
+          setRoute('login');
+          return;
+        }
+        setSelectedAuthorId(target.userId);
+        setRoute('author-profile');
         return;
       }
 
-      const maybeShortId =
-        pathParts.length === 2 && /^\d{6}$/.test(pathParts[1])
-          ? pathParts[1]
-          : pathParts.length === 1 && /^\d{6}$/.test(pathParts[0])
-            ? pathParts[0]
-            : null;
+      if (target?.kind === 'static-route') {
+        setRoute(target.route);
+        return;
+      }
 
-      if (maybeShortId && authUser) {
+      if (target?.kind === 'short-post' && authUser) {
         try {
           const matchedPostId = await runCachedQuery(
-            `post_shortId_${maybeShortId}`,
-            { table: 'posts', shortId: maybeShortId },
-            async () => await supabaseDb.getPostIdByShortId(maybeShortId),
+            `post_shortId_${target.shortId}`,
+            { table: 'posts', shortId: target.shortId },
+            async () => await supabaseDb.getPostIdByShortId(target.shortId),
             { ttlMs: 5 * 60 * 1000 }
           );
           if (matchedPostId) {
@@ -1102,12 +1488,27 @@ export default function App() {
       setRoute(authUser ? 'home' : 'login');
     };
 
+    const handleUrlUpdated = (evt: Event) => {
+      const nextUrl = (evt as CustomEvent<string>).detail;
+      if (typeof nextUrl === 'string' && nextUrl.startsWith('/')) {
+        currentUrlRef.current = nextUrl;
+      }
+    };
+
     window.addEventListener('popstate', handlePopState);
-    return () => window.removeEventListener('popstate', handlePopState);
-  }, [authUser, runCachedQuery]);
+    window.addEventListener('yuhengge:url-updated', handleUrlUpdated);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('yuhengge:url-updated', handleUrlUpdated);
+      if (historyBackTimerRef.current) {
+        clearTimeout(historyBackTimerRef.current);
+        historyBackTimerRef.current = null;
+      }
+    };
+  }, [authUser, runCachedQuery, applyNavSnapshot]);
 
   const handleSelectAuthor = (authorId: string) => {
-    setPrevRoute(route);
+    setPrevRoute(routeRef.current);
     setSelectedAuthorId(authorId);
     setRoute('author-profile');
   };
@@ -1186,44 +1587,29 @@ export default function App() {
     setIsMobileMenuOpen(false);
   }, [route]);
 
+  // Register top-level App modals, drawers, and reading focus mode on the central LIFO back stack
+  useOverlayBackHandler(isBossMode, () => setIsBossMode(false), { closeOnEscape: true });
+  useOverlayBackHandler(showDownloadModal, () => setShowDownloadModal(false), { closeOnEscape: true });
+  useOverlayBackHandler(showChangelogModal, () => setShowChangelogModal(false), { closeOnEscape: true });
+  useOverlayBackHandler(showLogoutDialog, () => setShowLogoutDialog(false), { closeOnEscape: true });
+  useOverlayBackHandler(showNotifications, () => setShowNotifications(false), { closeOnEscape: true });
+  useOverlayBackHandler(isMobileMenuOpen, () => setIsMobileMenuOpen(false), { closeOnEscape: true });
+  useOverlayBackHandler(isFocusMode, () => setIsFocusMode(false), { closeOnEscape: true });
+
+  const handleNavigateBackRef = React.useRef(handleNavigateBack);
+  handleNavigateBackRef.current = handleNavigateBack;
+
   const backButtonContextRef = React.useRef({
     route,
-    prevRoute,
-    isBossMode,
-    showDownloadModal,
-    showChangelogModal,
-    showLogoutDialog,
-    showNotifications,
-    isMobileMenuOpen,
-    isFocusMode,
     hasUser: Boolean(authUser),
   });
 
   useEffect(() => {
     backButtonContextRef.current = {
       route,
-      prevRoute,
-      isBossMode,
-      showDownloadModal,
-      showChangelogModal,
-      showLogoutDialog,
-      showNotifications,
-      isMobileMenuOpen,
-      isFocusMode,
       hasUser: Boolean(authUser),
     };
-  }, [
-    route,
-    prevRoute,
-    isBossMode,
-    showDownloadModal,
-    showChangelogModal,
-    showLogoutDialog,
-    showNotifications,
-    isMobileMenuOpen,
-    isFocusMode,
-    authUser,
-  ]);
+  }, [route, authUser]);
 
   // Handle Capacitor Android hardware back button / gesture navigation
   useEffect(() => {
@@ -1241,76 +1627,31 @@ export default function App() {
     const registerBackButton = async () => {
       try {
         const handle = await CapacitorApp.addListener('backButton', () => {
+          // 1. Close topmost open modal, drawer, lightbox, or focus mode first
+          if (tryCloseTopOverlay()) {
+            return;
+          }
+
           const customEvt = new CustomEvent('yuhengge:back-button', { cancelable: true });
           window.dispatchEvent(customEvt);
           if (customEvt.defaultPrevented) {
             return;
           }
 
+          // 2. Step-by-step history back when not at root route
           const ctx = backButtonContextRef.current;
-          if (ctx.isBossMode) {
-            setIsBossMode(false);
-            return;
-          }
-          if (ctx.showDownloadModal) {
-            setShowDownloadModal(false);
-            return;
-          }
-          if (ctx.showChangelogModal) {
-            setShowChangelogModal(false);
-            return;
-          }
-          if (ctx.showLogoutDialog) {
-            setShowLogoutDialog(false);
-            return;
-          }
-          if (ctx.showNotifications) {
-            setShowNotifications(false);
-            return;
-          }
-          if (ctx.isMobileMenuOpen) {
-            setIsMobileMenuOpen(false);
-            return;
-          }
-          if (ctx.isFocusMode) {
-            setIsFocusMode(false);
-            return;
-          }
-
           if (ctx.route !== 'home' && ctx.route !== 'login') {
-            if (ctx.route === 'register') {
-              setRoute('login');
-              return;
-            }
-            if (ctx.route === 'author-profile') {
-              setRoute(ctx.prevRoute && ctx.prevRoute !== 'author-profile' ? ctx.prevRoute : 'home');
-              return;
-            }
-
-            const stack = routeHistoryRef.current;
-            // Remove current snapshot
-            if (stack.length > 0) {
-              stack.pop();
-            }
-            const previous = stack.pop();
-            if (previous && previous.route !== ctx.route) {
-              setSelectedPostId(previous.selectedPostId);
-              setSelectedAuthorId(previous.selectedAuthorId);
-              setEditingPostId(previous.editingPostId);
-              setActiveMessageUserId(previous.activeMessageUserId);
-              setRoute(previous.route);
-            } else {
-              setRoute(ctx.hasUser ? 'home' : 'login');
-            }
+            handleNavigateBackRef.current();
             return;
           }
 
+          // 3. Double-tap guard at root route
           const now = Date.now();
           if (now - lastBackPressAtRef.current < 2000) {
             void CapacitorApp.exitApp();
           } else {
             lastBackPressAtRef.current = now;
-            showAppToast('再按一次返回键退出欲衡阁', 'info');
+            showAppToast('再按一次退出应用', 'info');
           }
         });
 
@@ -1436,7 +1777,16 @@ export default function App() {
     window.location.reload();
   };
 
-  const handleAuthSuccess = () => {
+  const handleAuthSuccess = (verifiedProfile?: AppUser) => {
+    if (verifiedProfile && !extractBanStatusFromRecord(verifiedProfile).isBanned) {
+      if (verifiedProfile.uid) {
+        localCacheRef.current.userProfiles[verifiedProfile.uid] = verifiedProfile;
+      }
+      setUser(verifiedProfile);
+      setProfileLoading(false);
+      setAuthLoading(false);
+      setBanNotice(null);
+    }
     setRoute('home');
   };
 
@@ -1524,7 +1874,7 @@ export default function App() {
 
             <div className="text-sm text-gray-600 space-y-3 leading-relaxed">
               <p>
-                已通过 Google 账户验证，但在向 Supabase PostgreSQL 获取或认领个人档案时返回异常：<br />
+                已完成账号身份验证，但在向 Supabase PostgreSQL 获取或认领个人档案时返回异常：<br />
                 <code className="block bg-gray-50 border border-gray-100 p-2.5 rounded-lg text-xs font-mono text-rose-600 font-bold overflow-x-auto my-2">
                   {backendError}
                 </code>
@@ -1617,25 +1967,67 @@ export default function App() {
     // Determine if user requires onboarding setup
     const needsOnboarding = user && user.onboarded !== true;
 
-    if (user && user.status === 'frozen') {
+    const currentUserBan = user ? extractBanStatusFromRecord(user) : { isBanned: false, reason: '', bannedUntil: null };
+    if (user && currentUserBan.isBanned) {
       return (
-        <div className="max-w-xl mx-auto mt-20 p-8 text-center bg-white rounded-3xl border border-red-100 shadow-xl animate-fade-in">
-          <div className="h-14 w-14 bg-red-50 text-red-650 rounded-2xl flex items-center justify-center mx-auto mb-4">
+        <div className="max-w-xl mx-auto mt-20 p-8 text-center bg-white rounded-3xl border border-rose-100 shadow-xl animate-fade-in">
+          <div className="h-14 w-14 bg-rose-50 text-rose-600 rounded-2xl flex items-center justify-center mx-auto mb-4">
             <ShieldAlert className="h-8 w-8" />
           </div>
-          <h2 className="text-xl font-bold font-display text-gray-900">您的账户已被暂时冻结</h2>
+          <h2 className="text-xl font-bold font-display text-gray-900">您的账户已被封禁冻结</h2>
           <p className="text-gray-500 mt-3 text-sm leading-relaxed">
-            经平台管理员核实，您的账号由于涉嫌违反社区作品交流守则或遭受多位读者举报，现已被执行冻结封禁。
-            <br />
-            如有疑问，请点击下方退出账号，或联系站长进行申诉处理。
+            经平台管理员核实，您的账号或其关联邮箱现已被执行封禁处理，无法继续访问欲衡阁。
           </p>
+          <div className="mt-4 rounded-2xl bg-rose-50 border border-rose-100 p-4 text-left text-xs text-rose-800 space-y-1.5">
+            <div>
+              <span className="font-bold">封禁原因：</span>
+              <span>{currentUserBan.reason || '违反社区规范'}</span>
+            </div>
+            <div>
+              <span className="font-bold">封禁期限：</span>
+              <span>
+                {currentUserBan.bannedUntil
+                  ? `${formatBannedUntilDateTime(currentUserBan.bannedUntil)} 自动解封（${formatBanDurationRemaining(currentUserBan.bannedUntil)}）`
+                  : '永久封禁'}
+              </span>
+            </div>
+          </div>
           <button
             onClick={() => handleLogout()}
-            className="mt-8 px-5 py-2.5 bg-gray-100 hover:bg-gray-150 text-gray-700 font-bold rounded-xl text-xs transition-all cursor-pointer"
+            className="mt-6 px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl text-xs transition-all cursor-pointer"
           >
-            退出账号
+            退出账号并返回登录
           </button>
         </div>
+      );
+    }
+
+    if (isPasswordRecovery && authUser) {
+      return (
+        <Login
+          initialMode="recovery"
+          onNavigate={setRoute}
+          onSuccess={handleAuthSuccess}
+          banNotice={banNotice}
+          onBanBlocked={setBanNotice}
+          onClearBanNotice={() => setBanNotice(null)}
+          onRecoveryComplete={() => {
+            setIsPasswordRecovery(false);
+            setRoute('home');
+          }}
+        />
+      );
+    }
+
+    if (!user && route !== 'login' && route !== 'register' && route !== 'post-detail') {
+      return (
+        <Login
+          onNavigate={setRoute}
+          onSuccess={handleAuthSuccess}
+          banNotice={banNotice}
+          onBanBlocked={setBanNotice}
+          onClearBanNotice={() => setBanNotice(null)}
+        />
       );
     }
 
@@ -1645,13 +2037,36 @@ export default function App() {
 
     switch (route) {
       case 'login':
-        return <Login onNavigate={setRoute} onSuccess={handleAuthSuccess} />;
+        return (
+          <Login
+            onNavigate={setRoute}
+            onSuccess={handleAuthSuccess}
+            banNotice={banNotice}
+            onBanBlocked={setBanNotice}
+            onClearBanNotice={() => setBanNotice(null)}
+          />
+        );
       case 'register':
-        return <Register onNavigate={setRoute} onSuccess={handleAuthSuccess} />;
+        return (
+          <Register
+            onNavigate={setRoute}
+            onSuccess={handleAuthSuccess}
+            banNotice={banNotice}
+            onBanBlocked={setBanNotice}
+            onClearBanNotice={() => setBanNotice(null)}
+          />
+        );
       case 'home':
         return <Home user={user} onNavigate={setRoute} onSelectPost={handleSelectPost} onSelectAuthor={handleSelectAuthor} queryWithCache={runCachedQuery} />;
       case 'write':
-        return <Write user={user} draftId={editingPostId} onNavigate={setRoute} />;
+        return (
+          <Write
+            user={user}
+            draftId={editingPostId}
+            onNavigate={setRoute}
+            onBack={() => handleNavigateBack('home')}
+          />
+        );
       case 'post-detail':
         return (
           <PostDetail
@@ -1659,7 +2074,7 @@ export default function App() {
             user={user}
             onNavigate={setRoute}
             onEditPost={handleEditPost}
-            onBack={() => setRoute('home')}
+            onBack={() => handleNavigateBack('home')}
             onStartChat={(authorId) => {
               setActiveMessageUserId(authorId);
               setRoute('messages');
@@ -1682,7 +2097,7 @@ export default function App() {
               setActiveMessageUserId(authorId);
               setRoute('messages');
             }}
-            onBack={() => setRoute(prevRoute || 'home')}
+            onBack={() => handleNavigateBack(prevRoute && prevRoute !== 'author-profile' ? prevRoute : 'home')}
           />
         );
       case 'customer-service':
@@ -1694,6 +2109,7 @@ export default function App() {
               setActiveMessageUserId(ownerId);
               setRoute('messages');
             }}
+            onBack={() => handleNavigateBack('home')}
           />
         );
       case 'admin':
@@ -1702,33 +2118,62 @@ export default function App() {
             user={user}
             onNavigate={setRoute}
             onSelectPost={handleSelectPost}
+            onSelectAuthor={handleSelectAuthor}
             onStartChat={(applicantId) => {
               setActiveMessageUserId(applicantId);
               setRoute('messages');
             }}
+            onBack={() => handleNavigateBack('home')}
           />
         );
       case 'profile':
-        return <Profile user={user} onNavigate={setRoute} onSelectPost={handleSelectPost} onEditPost={handleEditPost} onSelectAuthor={handleSelectAuthor} />;
+        return (
+          <Profile
+            user={user}
+            onNavigate={setRoute}
+            onSelectPost={handleSelectPost}
+            onEditPost={handleEditPost}
+            onSelectAuthor={handleSelectAuthor}
+            onBack={() => handleNavigateBack('home')}
+          />
+        );
       case 'settings':
         return (
           <Settings
             user={user}
-            onBack={() => setRoute('home')}
+            onBack={() => handleNavigateBack('home')}
             onOpenDownloads={() => setShowDownloadModal(true)}
             onOpenChangelog={() => setShowChangelogModal(true)}
           />
         );
       case 'bookshelf':
-        return <Bookshelf user={user} onNavigate={setRoute} onSelectPost={handleSelectPost} />;
+        return (
+          <Bookshelf
+            user={user}
+            onNavigate={setRoute}
+            onSelectPost={handleSelectPost}
+            onBack={() => handleNavigateBack('home')}
+          />
+        );
       case 'messages':
-        return <Messages user={user} onNavigate={setRoute} recipientId={activeMessageUserId} />;
+        return (
+          <Messages
+            user={user}
+            onNavigate={setRoute}
+            recipientId={activeMessageUserId}
+            onBack={() => handleNavigateBack('home')}
+          />
+        );
       default:
         return <Home user={user} onNavigate={setRoute} onSelectPost={handleSelectPost} onSelectAuthor={handleSelectAuthor} queryWithCache={runCachedQuery} />;
     }
   };
 
-  const isAuthPage = route === 'login' || route === 'register';
+  const isAuthPage =
+    route === 'login' ||
+    route === 'register' ||
+    (isPasswordRecovery && Boolean(authUser)) ||
+    (!user && route !== 'post-detail');
   const needsOnboarding = user && user.onboarded !== true;
 
   return (
@@ -1929,7 +2374,13 @@ export default function App() {
                               >
                                 {notif.senderAvatar ? (
                                   <img
-                                    src={notif.senderAvatar}
+                                    src={getDisplayImageUrl(notif.senderAvatar, {
+                                      fallback: DEFAULT_AVATAR_FALLBACK_URL,
+                                      width: 96,
+                                      height: 96,
+                                      crop: 'fill',
+                                      quality: 'auto:good',
+                                    })}
                                     alt="Avatar"
                                     referrerPolicy="no-referrer"
                                     className="h-8 w-8 rounded-full object-cover shrink-0 border border-zinc-100"
@@ -2208,7 +2659,18 @@ export default function App() {
                 {/* Profile brief footer inside drawer */}
                 <div className="p-4 border-t border-gray-100 bg-zinc-50/50 flex items-center gap-3">
                   {user.avatar ? (
-                    <img src={user.avatar} className="h-9 w-9 rounded-full object-cover border border-zinc-250 shadow-3xs" alt="Avatar" referrerPolicy="no-referrer" />
+                    <img
+                      src={getDisplayImageUrl(user.avatar, {
+                        fallback: DEFAULT_AVATAR_FALLBACK_URL,
+                        width: 112,
+                        height: 112,
+                        crop: 'fill',
+                        quality: 'auto:good',
+                      })}
+                      className="h-9 w-9 rounded-full object-cover border border-zinc-250 shadow-3xs"
+                      alt="Avatar"
+                      referrerPolicy="no-referrer"
+                    />
                   ) : (
                     <div className="h-9 w-9 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center font-bold text-xs shrink-0">
                       {user.username?.slice(0, 1) || 'U'}
@@ -2230,7 +2692,7 @@ export default function App() {
       <main className="flex-grow w-full">
         <AnimatePresence mode="wait">
           <motion.div
-            key={route + (selectedPostId || '') + (editingPostId || '')}
+            key={route + (selectedPostId || '') + (selectedAuthorId || '') + (editingPostId || '')}
             initial={{ opacity: 0, y: 12 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -8 }}

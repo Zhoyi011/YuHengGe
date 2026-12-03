@@ -6,11 +6,14 @@ import { ArrowLeft, Loader2, Send, MessageSquare, BellOff } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { showAppToast } from '../utils/toast';
 import { getCachedUserProfilesByIds, getCachedUsersForMessaging } from '../utils/dataCache';
+import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/cloudinary';
+import { useOverlayBackHandler } from '../utils/backNavigation';
 
 interface MessagesProps {
   user: AppUser | null;
   onNavigate: (route: string) => void;
   recipientId?: string | null; // Pre-select chat recipient from other pages
+  onBack?: () => void;
 }
 
 interface ChatThread {
@@ -22,7 +25,7 @@ interface ChatThread {
   unreadCount: number;
 }
 
-export default function Messages({ user, onNavigate, recipientId }: MessagesProps) {
+export default function Messages({ user, onNavigate, recipientId, onBack }: MessagesProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [loading, setLoading] = useState(true);
   const [threads, setThreads] = useState<ChatThread[]>([]);
@@ -34,6 +37,27 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
   const [availableUsers, setAvailableUsers] = useState<AppUser[]>([]);
   const [showNewChatDropdown, setShowNewChatDropdown] = useState(false);
   const [newChatSearch, setNewChatSearch] = useState('');
+  const [isMobileViewport, setIsMobileViewport] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
+
+  useEffect(() => {
+    const onResize = () => setIsMobileViewport(window.innerWidth < 768);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useOverlayBackHandler(showNewChatDropdown, () => setShowNewChatDropdown(false), {
+    closeOnEscape: true,
+  });
+  useOverlayBackHandler(
+    isMobileViewport && Boolean(activeThreadUserId),
+    () => {
+      setActiveThreadUserId(null);
+      setActiveThreadUser(null);
+    },
+    { closeOnEscape: false }
+  );
 
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
   const markingReadSendersRef = useRef<Set<string>>(new Set());
@@ -334,8 +358,20 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
       <div className="flex flex-wrap items-center justify-between gap-3 mb-5 sm:mb-8">
         <div className="flex items-center gap-3 min-w-0">
           <button
-            onClick={() => onNavigate('home')}
+            onClick={() => {
+              if (isMobileViewport && activeThreadUserId) {
+                setActiveThreadUserId(null);
+                setActiveThreadUser(null);
+                return;
+              }
+              if (onBack) {
+                onBack();
+              } else {
+                onNavigate('home');
+              }
+            }}
             className="min-h-[40px] min-w-[40px] flex items-center justify-center p-2 rounded-xl bg-white border border-gray-100 text-gray-500 hover:text-gray-700 transition-colors shadow-sm cursor-pointer shrink-0"
+            title="返回上一页"
           >
             <ArrowLeft className="h-4 w-4" />
           </button>
@@ -413,9 +449,16 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
                         className="w-full flex items-center gap-2.5 py-2 px-1 rounded-xl hover:bg-gray-50 transition-colors text-left text-xs text-gray-850 cursor-pointer"
                       >
                         <img
-                          src={u.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80'}
+                          src={getDisplayImageUrl(u.avatar, {
+                            fallback: DEFAULT_AVATAR_FALLBACK_URL,
+                            width: 96,
+                            height: 96,
+                            crop: 'fill',
+                            quality: 'auto:good',
+                          })}
                           alt={u.username}
                           className="h-7 w-7 rounded-full object-cover border border-gray-100 shrink-0"
+                          referrerPolicy="no-referrer"
                         />
                         <div className="min-w-0 flex-1">
                           <span className="font-bold block truncate text-xs text-gray-900">{u.username}</span>
@@ -464,9 +507,16 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
                   >
                     <div className="flex items-center gap-3 min-w-0 flex-1">
                       <img
-                        src={thread.otherUserAvatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80'}
+                        src={getDisplayImageUrl(thread.otherUserAvatar, {
+                          fallback: DEFAULT_AVATAR_FALLBACK_URL,
+                          width: 112,
+                          height: 112,
+                          crop: 'fill',
+                          quality: 'auto:good',
+                        })}
                         alt={thread.otherUserName}
                         className="h-9 w-9 rounded-full object-cover border border-gray-100 shrink-0"
+                        referrerPolicy="no-referrer"
                       />
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="flex items-center justify-between gap-1">
@@ -512,9 +562,16 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
                   <ArrowLeft className="h-4 w-4" />
                 </button>
                 <img
-                  src={activeThreadUser.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80'}
+                  src={getDisplayImageUrl(activeThreadUser.avatar, {
+                    fallback: DEFAULT_AVATAR_FALLBACK_URL,
+                    width: 112,
+                    height: 112,
+                    crop: 'fill',
+                    quality: 'auto:good',
+                  })}
                   alt={activeThreadUser.name}
                   className="h-9 w-9 rounded-full object-cover border border-gray-100 shrink-0"
+                  referrerPolicy="no-referrer"
                 />
                 <div>
                   <h4 className="font-bold text-xs text-gray-900 font-display">{activeThreadUser.name}</h4>
@@ -542,9 +599,16 @@ export default function Messages({ user, onNavigate, recipientId }: MessagesProp
                         className={`flex gap-2.5 sm:gap-3 max-w-[88%] sm:max-w-[82%] ${isMyMsg ? 'ml-auto flex-row-reverse' : 'mr-auto'}`}
                       >
                         <img
-                          src={msg.senderAvatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80'}
+                          src={getDisplayImageUrl(msg.senderAvatar, {
+                            fallback: DEFAULT_AVATAR_FALLBACK_URL,
+                            width: 96,
+                            height: 96,
+                            crop: 'fill',
+                            quality: 'auto:good',
+                          })}
                           alt={msg.senderName}
                           className="h-7 w-7 rounded-full object-cover border border-gray-100 shrink-0"
+                          referrerPolicy="no-referrer"
                         />
                         <div className="space-y-1">
                           <div className={`p-3 rounded-2xl text-xs font-semibold leading-relaxed break-words shadow-3xs relative ${

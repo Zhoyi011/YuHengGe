@@ -23,6 +23,7 @@ import {
   loadImageForCanvas,
   readFileAsDataUrl,
 } from '../utils/imageUtils';
+import { useOverlayBackHandler } from '../utils/backNavigation';
 
 export type CropAspectPreset = 'free' | '1:1' | '4:3' | '16:9' | '3:4';
 
@@ -656,13 +657,11 @@ export default function ImageCropper({
     }
   };
 
-  // Keyboard shortcuts (Esc to cancel, Arrows to nudge crop box)
+  useOverlayBackHandler(true, onCancel, { closeOnEscape: true });
+
+  // Keyboard shortcuts (Arrows to nudge crop box)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onCancel();
-        return;
-      }
       if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
         e.preventDefault();
         const step = e.shiftKey ? 10 : 2;
@@ -683,7 +682,7 @@ export default function ImageCropper({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onCancel, clampBounds]);
+  }, [clampBounds]);
 
   return (
     <motion.div

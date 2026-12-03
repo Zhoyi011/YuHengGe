@@ -1,6 +1,7 @@
-import React, { useEffect } from 'react';
+import React from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { AlertTriangle, HelpCircle, Loader2, X } from 'lucide-react';
+import { useOverlayBackHandler } from '../utils/backNavigation';
 
 interface ConfirmModalProps {
   open: boolean;
@@ -25,26 +26,13 @@ export default function ConfirmModal({
   onConfirm,
   onCancel,
 }: ConfirmModalProps) {
-  useEffect(() => {
-    if (!open) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !loading) {
-        onCancel();
-      }
-    };
-    const handleNativeBack = (e: Event) => {
-      e.preventDefault();
-      if (!loading) {
-        onCancel();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('yuhengge:back-button', handleNativeBack);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('yuhengge:back-button', handleNativeBack);
-    };
-  }, [open, loading, onCancel]);
+  useOverlayBackHandler(
+    open,
+    () => {
+      if (!loading) onCancel();
+    },
+    { closeOnEscape: true }
+  );
 
   const isDanger = variant === 'danger';
 

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { AppUser } from '../types';
 import { Search, Sparkles, Clock, ChevronRight } from 'lucide-react';
 import { getCachedAuthorsDirectory } from '../utils/dataCache';
+import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/cloudinary';
 
 interface AuthorDirectoryProps {
   currentUser: AppUser | null;
@@ -203,9 +204,16 @@ export default function AuthorDirectory({ currentUser, onSelectAuthor }: AuthorD
                 {/* Card Main Header Area */}
                 <div className="flex gap-4 items-start text-left">
                   <img
-                    src={author.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80'}
+                    src={getDisplayImageUrl(author.avatar, {
+                      fallback: DEFAULT_AVATAR_FALLBACK_URL,
+                      width: 160,
+                      height: 160,
+                      crop: 'fill',
+                      quality: 'auto:good',
+                    })}
                     alt={author.username}
                     className={ringClass}
+                    referrerPolicy="no-referrer"
                   />
                   <div className="space-y-1.5 min-w-0 flex-grow">
                     <div className="flex flex-wrap items-center gap-2">

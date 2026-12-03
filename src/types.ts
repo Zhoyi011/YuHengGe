@@ -1,3 +1,7 @@
+import type { AuthorNoteTheme, AuthorTagType } from '../utils/ageCompliance';
+
+export type { AuthorNoteTheme, AuthorTagType };
+
 export interface AppUser {
   uid: string;
   email: string;
@@ -9,9 +13,18 @@ export interface AppUser {
   onboarded?: boolean;
   filterR18?: boolean;
   autoBlurR18?: boolean;
-  status?: 'active' | 'frozen';
+  status?: 'active' | 'frozen' | 'banned' | 'deactivated';
+  isDeactivated?: boolean;
+  deactivatedAt?: string | null;
+  isBanned?: boolean;
+  wasBanned?: boolean;
+  banReason?: string;
+  bannedUntil?: string | null;
   level?: 'normal' | 'signed' | 'vip'; // Author contracts levels
-  updatePlan?: string; // Author update plan / schedule
+  authorTag?: AuthorTagType; // Creator classification: 'all_ages' | 'r18'
+  authorNoteTheme?: AuthorNoteTheme; // Author note card aesthetic theme
+  authorSchedule?: string; // Structured update cadence / schedule
+  updatePlan?: string; // Author update plan / schedule & notes
   lastPunchIn?: string; // ISO timestamp of last punch-in
   punchInStreak?: number; // Punch-in streak days
   lastCheckInDate?: string; // YYYY-MM-DD format for consecutive check-ins
@@ -147,10 +160,25 @@ export interface Comment {
   replies?: CommentReply[]; // Nested array for author/owner replies
 }
 
+export type ReportTargetType = 'post' | 'user';
+export type ReportCategory = 'normal' | 'secondary_ban_evasion';
+
 export interface Report {
   id: string;
+  targetType?: ReportTargetType;
   postId: string;
   postTitle: string;
+  targetUserId?: string;
+  targetUsername?: string;
+  targetUserAvatar?: string;
+  targetUserRole?: AppUser['role'];
+  reportCategory?: ReportCategory;
+  evidenceUrls?: string[];
+  autoHandled?: boolean;
+  matchedBannedUserId?: string;
+  matchedBannedUsername?: string;
+  adminNote?: string;
+  handledAt?: string | null;
   reporterId: string;
   reporterName: string;
   reason: string;

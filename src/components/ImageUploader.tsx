@@ -2,14 +2,16 @@ import React, { useState, useRef } from 'react';
 import { Upload, Loader2, AlertCircle, Link2, Check } from 'lucide-react';
 import { AnimatePresence } from 'motion/react';
 import ImageCropper, { CropAspectPreset } from './ImageCropper';
-import { safeLocalStorage } from '../utils/safeStorage';
 import {
   IMAGE_ACCEPT_TYPES,
   isSupportedImageFile,
-  normalizeImageUrl,
-  processImageFileForWeb,
   readFileAsDataUrl,
 } from '../utils/imageUtils';
+import {
+  CloudinaryUploadScene,
+  isPersistedImageUrl,
+  uploadImageToCloudinary,
+} from '../utils/cloudinary';
 
 interface ImageUploaderProps {
   onUploadSuccess: (url: string) => void;
@@ -21,6 +23,8 @@ interface ImageUploaderProps {
   cropShape?: 'rect' | 'circle';
   maxOutputDim?: number;
   allowUrlInput?: boolean;
+  scene?: CloudinaryUploadScene;
+  folder?: string;
 }
 
 export default function ImageUploader({
@@ -33,39 +37,22 @@ export default function ImageUploader({
   cropShape = 'rect',
   maxOutputDim = 1200,
   allowUrlInput = false,
+  scene = 'other',
+  folder,
 }: ImageUploaderProps) {
   const [activeUploads, setActiveUploads] = useState(0);
   const loading = activeUploads > 0;
   const [error, setError] = useState<string | null>(null);
-  const [base64ToCrop, setBase64ToCrop] = useState<string | null>(null);
+  const [cropSourceUrl, setCropSourceUrl] = useState<string | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
   const [showUrlInput, setShowUrlInput] = useState(false);
   const [externalUrl, setExternalUrl] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const getCloudinaryConfig = () => {
-    const cloudName = safeLocalStorage.getItem('CLOUDINARY_CLOUD_NAME') || '';
-    const uploadPreset = safeLocalStorage.getItem('CLOUDINARY_UPLOAD_PRESET') || '';
-    return { cloudName, uploadPreset };
-  };
-
-  const dataURLtoFile = (dataurl: string, filename: string): File => {
-    const arr = dataurl.split(',');
-    const mimeMatch = arr[0].match(/:(.*?);/);
-    const mime = mimeMatch ? mimeMatch[1] : 'image/webp';
-    const bstr = atob(arr[1]);
-    let n = bstr.length;
-    const u8arr = new Uint8Array(n);
-    while (n--) {
-      u8arr[n] = bstr.charCodeAt(n);
-    }
-    return new File([u8arr], filename, { type: mime });
-  };
-
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
-    processSelectedFiles(files);
+    void processSelectedFiles(files);
     e.target.value = '';
   };
 
@@ -78,8 +65,8 @@ export default function ImageUploader({
         setError('仅支持 PNG、JPG、WebP、GIF、AVIF、BMP、SVG 等图片格式');
         return false;
       }
-      if (file.size > 15 * 1024 * 1024) {
-        setError('单张图片请勿超过 15MB，过大文件已自动跳过');
+      if (file.size > 20 * 1024 * 1024) {
+        setError('单张图片请勿超过 20MB，过大文件已自动跳过');
         return false;
       }
       return true;
@@ -90,7 +77,7 @@ export default function ImageUploader({
     if (enableCrop && validFiles.length === 1) {
       try {
         const raw = await readFileAsDataUrl(validFiles[0]);
-        setBase64ToCrop(raw);
+        setCropSourceUrl(raw);
       } catch (err: any) {
         setError(err?.message || '读取本地图片失败');
       }
@@ -98,99 +85,47 @@ export default function ImageUploader({
     }
 
     for (const file of validFiles) {
-      await uploadFile(file);
+      await uploadInput(file, file.name);
     }
   };
 
-  const uploadNormalizedDataOrFile = async (file: File) => {
-    const { cloudName, uploadPreset } = getCloudinaryConfig();
-
-    if (cloudName && uploadPreset) {
-      const formData = new FormData();
-      formData.append('file', file);
-      formData.append('upload_preset', uploadPreset);
-
-      const response = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/image/upload`, {
-        method: 'POST',
-        body: formData,
-      });
-
-      if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.error?.message || '图床上传失败');
-      }
-
-      const data = await response.json();
-      if (data.secure_url) {
-        onUploadSuccess(data.secure_url);
-        return;
-      }
-      throw new Error('图床未返回图片链接');
-    }
-
-    const processed = await processImageFileForWeb(file, {
-      maxDimension: maxOutputDim,
-      maxBytes: 400 * 1024,
-      quality: 0.88,
-    });
-    onUploadSuccess(processed.dataUrl);
-  };
-
-  const uploadFile = async (file: File) => {
+  const uploadInput = async (input: File | string, filename?: string) => {
     setActiveUploads((prev) => prev + 1);
     setError(null);
 
     try {
-      await uploadNormalizedDataOrFile(file);
+      const result = await uploadImageToCloudinary(input, {
+        scene,
+        folder,
+        filename,
+        maxDimension: maxOutputDim,
+      });
+      onUploadSuccess(result.secureUrl);
     } catch (err: any) {
-      // Fallback to local normalized base64 if Cloudinary failed
-      try {
-        const processed = await processImageFileForWeb(file, {
-          maxDimension: maxOutputDim,
-          maxBytes: 400 * 1024,
-          quality: 0.86,
-        });
-        onUploadSuccess(processed.dataUrl);
-      } catch (fallbackErr: any) {
-        setError(fallbackErr?.message || err?.message || '图片处理失败');
-      }
+      setError(err?.message || '图片上传失败，请稍后重试');
     } finally {
       setActiveUploads((prev) => Math.max(0, prev - 1));
     }
   };
 
   const handleCropComplete = async (croppedBase64: string) => {
-    setBase64ToCrop(null);
-    const { cloudName, uploadPreset } = getCloudinaryConfig();
-    if (cloudName && uploadPreset) {
-      setActiveUploads((prev) => prev + 1);
-      try {
-        const file = dataURLtoFile(croppedBase64, `cropped_${Date.now()}.webp`);
-        await uploadNormalizedDataOrFile(file);
-        return;
-      } catch {
-        onUploadSuccess(croppedBase64);
-      } finally {
-        setActiveUploads((prev) => Math.max(0, prev - 1));
-      }
-    } else {
-      onUploadSuccess(croppedBase64);
-    }
+    setCropSourceUrl(null);
+    await uploadInput(croppedBase64, `${scene}_${Date.now()}`);
   };
 
   const handleAddExternalUrl = () => {
-    const clean = normalizeImageUrl(externalUrl);
-    if (!clean) {
-      setError('请输入有效的图片链接（支持 http/https 或 base64 data:image）');
+    const trimmed = externalUrl.trim();
+    if (!isPersistedImageUrl(trimmed)) {
+      setError('请输入有效的 http:// 或 https:// 图片链接（不支持粘贴 Base64 图片编码）');
       return;
     }
     setError(null);
     setExternalUrl('');
     setShowUrlInput(false);
     if (enableCrop) {
-      setBase64ToCrop(clean);
+      setCropSourceUrl(trimmed);
     } else {
-      onUploadSuccess(clean);
+      onUploadSuccess(trimmed);
     }
   };
 
@@ -246,10 +181,12 @@ export default function ImageUploader({
           e.preventDefault();
           setIsDragOver(false);
           if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-            processSelectedFiles(e.dataTransfer.files);
+            void processSelectedFiles(e.dataTransfer.files);
           }
         }}
-        onClick={() => fileInputRef.current?.click()}
+        onClick={() => {
+          if (!loading) fileInputRef.current?.click();
+        }}
         className={`flex flex-col items-center justify-center border-2 border-dashed rounded-2xl p-5 bg-white cursor-pointer transition-all group min-h-[124px] ${
           isDragOver
             ? 'border-indigo-500 bg-indigo-50/40'
@@ -268,7 +205,7 @@ export default function ImageUploader({
         {loading ? (
           <div className="flex flex-col items-center space-y-2">
             <Loader2 className="h-7 w-7 text-indigo-600 animate-spin" />
-            <span className="text-xs text-gray-500 font-semibold">正在智能处理与上传图片...</span>
+            <span className="text-xs text-gray-500 font-semibold">正在上传至云端图床...</span>
           </div>
         ) : (
           <div className="text-center space-y-1.5">
@@ -277,7 +214,7 @@ export default function ImageUploader({
             </div>
             <p className="text-xs font-bold text-gray-700">点击选择或拖拽图片到这里</p>
             <p className="text-[11px] text-gray-400">
-              兼容 PNG / JPG / WebP / GIF / AVIF / SVG，自动适配画质与尺寸
+              支持 PNG / JPG / WebP / GIF / AVIF / SVG，自动上传至云端并返回安全外链
             </p>
           </div>
         )}
@@ -291,14 +228,14 @@ export default function ImageUploader({
       )}
 
       <AnimatePresence>
-        {base64ToCrop && (
+        {cropSourceUrl && (
           <ImageCropper
-            imageSrc={base64ToCrop}
+            imageSrc={cropSourceUrl}
             defaultAspectRatio={defaultAspectRatio}
             cropShape={cropShape}
             maxOutputDim={maxOutputDim}
             onCropComplete={handleCropComplete}
-            onCancel={() => setBase64ToCrop(null)}
+            onCancel={() => setCropSourceUrl(null)}
           />
         )}
       </AnimatePresence>

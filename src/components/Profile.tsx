@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import * as supabaseDb from '../lib/supabaseDb';
 import { AppUser, Post, Follow, AuthorApplication, UserStreak } from '../types';
-import { User, BookOpen, Clock, Edit2, Heart, PenTool, X, Loader2, Sparkles, Cloud, CheckCircle, AlertCircle, BarChart3, Flame, Award, Check } from 'lucide-react';
+import { User, BookOpen, Clock, Edit2, Heart, PenTool, X, Loader2, Sparkles, Cloud, CheckCircle, AlertCircle, BarChart3, Flame, Award, Check, ArrowLeft } from 'lucide-react';
 import ImageWrapper from './ImageWrapper';
 import AuthorReportSection from './AuthorReportSection';
 import { performDailyCheckIn, getLocalDateString } from '../utils/checkInHelper';
@@ -9,6 +9,8 @@ import { getDriveAccessToken, connectGoogleDrive, searchOrCreateFolder, backupPo
 import { motion, AnimatePresence } from 'motion/react';
 import ConfirmModal from './ConfirmModal';
 import { showAppToast } from '../utils/toast';
+import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/cloudinary';
+import { useOverlayBackHandler } from '../utils/backNavigation';
 import {
   getCachedAuthorAllPosts,
   getCachedAuthorApplication,
@@ -26,9 +28,10 @@ interface ProfileProps {
   onSelectPost: (postId: string) => void;
   onEditPost: (postId: string) => void;
   onSelectAuthor?: (authorId: string) => void;
+  onBack?: () => void;
 }
 
-export default function Profile({ user, onNavigate, onSelectPost, onEditPost, onSelectAuthor }: ProfileProps) {
+export default function Profile({ user, onNavigate, onSelectPost, onEditPost, onSelectAuthor, onBack }: ProfileProps) {
   const [myPosts, setMyPosts] = useState<Post[]>([]);
   const [loading, setLoading] = useState(true);
   const [followersCount, setFollowersCount] = useState(0);
@@ -98,6 +101,11 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
   const [applyBio, setApplyBio] = useState(''); // 申请理由
   const [applySample, setApplySample] = useState(''); // 创作简介
   const [isSubmittingApp, setIsSubmittingApp] = useState(false);
+
+  useOverlayBackHandler(showReports, () => setShowReports(false), { closeOnEscape: true });
+  useOverlayBackHandler(showFollowersModal, () => setShowFollowersModal(false), { closeOnEscape: true });
+  useOverlayBackHandler(showFollowingModal, () => setShowFollowingModal(false), { closeOnEscape: true });
+  useOverlayBackHandler(showApplyModal, () => setShowApplyModal(false), { closeOnEscape: true });
 
   // Load author application status from cache (only needed for readers)
   useEffect(() => {
@@ -373,8 +381,21 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
       initial={{ opacity: 0, y: 12 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
-      className="max-w-4xl mx-auto px-3 sm:px-6 py-5 sm:py-8 space-y-6 sm:space-y-8 text-left"
+      className="max-w-4xl mx-auto px-3 sm:px-6 py-5 sm:py-8 space-y-5 sm:space-y-7 text-left"
     >
+      {/* Top-left step-by-step back navigation */}
+      <div className="flex items-center justify-between">
+        <button
+          type="button"
+          onClick={() => (onBack ? onBack() : onNavigate('home'))}
+          className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-white border border-gray-100 text-gray-600 hover:text-gray-900 hover:bg-gray-50 transition-colors shadow-xs text-xs font-bold cursor-pointer"
+          title="返回上一页"
+        >
+          <ArrowLeft className="h-4 w-4" />
+          <span>返回上一页</span>
+        </button>
+      </div>
+
       {/* User info card */}
       {(() => {
         const isOwner = user.role === 'owner' || user.email === 'zhoyilee@gmail.com';
@@ -506,9 +527,16 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
             {sparklesElement}
 
             <img
-              src={user.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80'}
+              src={getDisplayImageUrl(user.avatar, {
+                fallback: DEFAULT_AVATAR_FALLBACK_URL,
+                width: 240,
+                height: 240,
+                crop: 'fill',
+                quality: 'auto:good',
+              })}
               alt={user.username}
               className={ringClass}
+              referrerPolicy="no-referrer"
             />
 
             <div className="space-y-3 text-center md:text-left flex-grow">
@@ -1014,9 +1042,16 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
                     <div key={f.id} className="py-3 flex items-center justify-between gap-3">
                       <div className="flex items-center gap-3">
                         <img
-                          src={liveProfile.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80'}
+                          src={getDisplayImageUrl(liveProfile.avatar, {
+                            fallback: DEFAULT_AVATAR_FALLBACK_URL,
+                            width: 112,
+                            height: 112,
+                            crop: 'fill',
+                            quality: 'auto:good',
+                          })}
                           alt={liveProfile.username}
                           className="h-9 w-9 rounded-full object-cover border border-gray-100"
+                          referrerPolicy="no-referrer"
                         />
                         <div>
                           <span className="font-bold text-xs text-gray-900 block">{liveProfile.username}</span>
@@ -1084,9 +1119,16 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
                     <div key={f.id} className="py-3 flex items-center justify-between gap-3">
                       <div className="flex items-center gap-3">
                         <img
-                          src={liveProfile.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=150&q=80'}
+                          src={getDisplayImageUrl(liveProfile.avatar, {
+                            fallback: DEFAULT_AVATAR_FALLBACK_URL,
+                            width: 112,
+                            height: 112,
+                            crop: 'fill',
+                            quality: 'auto:good',
+                          })}
                           alt={liveProfile.username}
                           className="h-9 w-9 rounded-full object-cover border border-gray-100"
+                          referrerPolicy="no-referrer"
                         />
                         <div>
                           <span className="font-bold text-xs text-gray-900 block">{liveProfile.username}</span>

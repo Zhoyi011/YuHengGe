@@ -16,6 +16,12 @@ import {
   Calendar
 } from 'lucide-react';
 import { mongoClient } from '../lib/mongoClient';
+import {
+  DEFAULT_AVATAR_FALLBACK_URL,
+  getDisplayImageUrl,
+  isDataImageUri,
+} from '../utils/cloudinary';
+import { calculateAgeFromBirthday, isMinorFromBirthday } from '../utils/ageCompliance';
 
 interface OnboardingProps {
   user: AppUser;
@@ -50,6 +56,10 @@ export default function Onboarding({ user, onComplete }: OnboardingProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const onboardingAge = calculateAgeFromBirthday(birthday);
+  const isMinorOnboarding = onboardingAge !== null && onboardingAge < 18;
+  const effectiveFilterR18 = isMinorOnboarding ? true : filterR18;
+
   const handleNext = () => {
     if (step < totalSteps) {
       setStep(prev => prev + 1);
@@ -71,6 +81,10 @@ export default function Onboarding({ user, onComplete }: OnboardingProps) {
       setError("请通过下方的上传器裁剪并上传您的个性化头像（必须）");
       return;
     }
+    if (isDataImageUri(avatar)) {
+      setError("头像链接必须为有效的云端图片地址，不支持保存 Base64 编码，请重新上传头像");
+      return;
+    }
 
     setLoading(true);
     setError(null);
@@ -81,7 +95,8 @@ export default function Onboarding({ user, onComplete }: OnboardingProps) {
         username: username.trim(),
         birthday: birthday || '',
         avatar: avatar,
-        filterR18: filterR18,
+        filterR18: effectiveFilterR18,
+        ...(isMinorOnboarding ? { autoBlurR18: true } : {}),
         onboarded: true,
       });
 
@@ -281,35 +296,52 @@ export default function Onboarding({ user, onComplete }: OnboardingProps) {
                 <input
                   type="date"
                   value={birthday}
-                  onChange={(e) => setBirthday(e.target.value)}
+                  max={new Date().toISOString().slice(0, 10)}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setBirthday(next);
+                    if (isMinorFromBirthday(next)) {
+                      setFilterR18(true);
+                    }
+                  }}
                   className="block w-full rounded-xl border border-gray-200 py-2.5 px-3.5 text-xs text-gray-800 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-indigo-100 focus:border-indigo-500 transition-all font-sans font-medium"
                 />
+                {isMinorOnboarding && (
+                  <p className="text-[11px] font-medium text-amber-700">
+                    检测到您未满 18 周岁，系统将自动开启并锁定 R18 内容过滤与封面模糊保护（完成引导后出生日期同步锁定）。
+                  </p>
+                )}
               </div>
 
               {/* R-18 Content Filter Toggle Preference Question */}
               <div className="p-4 bg-gray-50/60 rounded-2xl border border-gray-200/70 space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     <span className="text-sm">🔞</span>
                     <div>
-                      <h4 className="text-xs font-bold text-gray-900 font-display">是否开启 R-18 内容过滤开关？</h4>
+                      <h4 className="text-xs font-bold text-gray-900 font-display">
+                        是否开启 R-18 内容过滤开关？{isMinorOnboarding ? '（未满 18 周岁已锁定开启）' : ''}
+                      </h4>
                       <p className="text-[11px] text-gray-500 font-sans mt-0.5">
-                        {filterR18 
-                          ? '已开启过滤（默认）：首页将自动隐藏成人向与敏感 R-18 题材博文。' 
+                        {effectiveFilterR18
+                          ? '已开启过滤（默认）：首页将自动隐藏成人向与敏感 R-18 题材博文。'
                           : '已关闭过滤：您将在首页正常浏览包含 R-18 分级的全部同人作品。'}
                       </p>
                     </div>
                   </div>
                   <button
                     type="button"
-                    onClick={() => setFilterR18(!filterR18)}
-                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                      filterR18 ? 'bg-indigo-600' : 'bg-gray-300'
-                    }`}
+                    disabled={isMinorOnboarding}
+                    onClick={() => {
+                      if (!isMinorOnboarding) setFilterR18(!filterR18);
+                    }}
+                    className={`relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      isMinorOnboarding ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'
+                    } ${effectiveFilterR18 ? 'bg-indigo-600' : 'bg-gray-300'}`}
                   >
                     <span
                       className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
-                        filterR18 ? 'translate-x-5' : 'translate-x-0'
+                        effectiveFilterR18 ? 'translate-x-5' : 'translate-x-0'
                       }`}
                     />
                   </button>
@@ -323,11 +355,18 @@ export default function Onboarding({ user, onComplete }: OnboardingProps) {
                   <div className="relative shrink-0 mr-1">
                     {avatar ? (
                       <img
-                        src={avatar}
+                        src={getDisplayImageUrl(avatar, {
+                          fallback: DEFAULT_AVATAR_FALLBACK_URL,
+                          width: 160,
+                          height: 160,
+                          crop: 'fill',
+                          quality: 'auto:good',
+                        })}
                         alt="Avatar Preview"
                         className="w-14 h-14 rounded-full object-cover border-2 border-indigo-200 shadow-sm"
+                        referrerPolicy="no-referrer"
                         onError={(e) => {
-                          (e.target as HTMLImageElement).src = PRESET_AVATARS[0];
+                          (e.target as HTMLImageElement).src = DEFAULT_AVATAR_FALLBACK_URL;
                         }}
                       />
                     ) : (
@@ -366,10 +405,16 @@ export default function Onboarding({ user, onComplete }: OnboardingProps) {
               <div className="bg-zinc-50/50 rounded-2xl border border-zinc-100 p-4">
                 <ImageUploader 
                   onUploadSuccess={(url) => {
+                    setError(null);
                     setAvatar(url);
                     setHasUploadedAvatar(true);
                   }}
                   label="或者本地自定义上传 & 圆框裁剪（必填，支持拖拽）"
+                  scene="avatar"
+                  defaultAspectRatio="1:1"
+                  cropShape="circle"
+                  maxOutputDim={512}
+                  allowUrlInput={true}
                 />
               </div>
             </div>

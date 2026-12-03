@@ -24,6 +24,7 @@ import {
   VersionManifest,
 } from '../utils/appUpdater';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { useOverlayBackHandler } from '../utils/backNavigation';
 
 interface DownloadCenterModalProps {
   isOpen: boolean;
@@ -51,6 +52,8 @@ export default function DownloadCenterModal({ isOpen, onClose }: DownloadCenterM
   const [pwaNotice, setPwaNotice] = useState<string | null>(null);
   const env = useMemo(() => detectPlatformEnvironment(), [isOpen]);
   const { canPromptInstall, isIOS, isStandalone, promptInstall } = usePWAInstall();
+
+  useOverlayBackHandler(isOpen, onClose, { closeOnEscape: true });
 
   const syncFromGitHub = React.useCallback(async () => {
     setLoading(true);

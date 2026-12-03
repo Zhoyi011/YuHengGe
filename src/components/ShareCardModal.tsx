@@ -5,6 +5,7 @@ import { buildPostShareUrl } from '../utils/apiClient';
 import { detectPlatformEnvironment } from '../utils/platform';
 import { showAppToast } from '../utils/toast';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { useOverlayBackHandler } from '../utils/backNavigation';
 
 interface ShareCardModalProps {
   isOpen: boolean;
@@ -460,22 +461,7 @@ export default function ShareCardModal({ isOpen, onClose, post }: ShareCardModal
     }
   };
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    const handleNativeBack = (e: Event) => {
-      e.preventDefault();
-      onClose();
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('yuhengge:back-button', handleNativeBack);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('yuhengge:back-button', handleNativeBack);
-    };
-  }, [isOpen, onClose]);
+  useOverlayBackHandler(isOpen, onClose, { closeOnEscape: true });
 
   const handleCopyLink = async () => {
     const shareUrl = buildPostShareUrl(post.authorName, post.shortId);
