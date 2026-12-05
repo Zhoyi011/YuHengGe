@@ -73,7 +73,7 @@ import {
   sanitizePersistedImageUrl,
   uploadImageToCloudinary,
 } from '../utils/cloudinary';
-import { postApiJson } from '../utils/apiClient';
+import { AiServiceError, polishSelectionAi, polishTitleAi } from '../services/aiService';
 import { safeLocalStorage } from '../utils/safeStorage';
 import { useOverlayBackHandler } from '../utils/backNavigation';
 
@@ -1078,29 +1078,29 @@ export default function Write({ user, draftId, onNavigate, onBack }: WriteProps)
     });
 
     try {
-      const data = await postApiJson<{ suggestions?: any[] }>(
-        '/api/ai/polish-selection',
-        {
-          selectedText: params.originalText,
-          fullContent: content,
-          title,
-          seriesTitle: seriesId ? seriesTitle : '',
-          beforeContext: params.beforeContext,
-          afterContext: params.afterContext,
-          direction: params.direction,
-        },
-        { fallbackError: 'AI 润色服务暂时不可用' }
-      );
+      const data = await polishSelectionAi({
+        selectedText: params.originalText,
+        fullContent: content,
+        title,
+        seriesTitle: seriesId ? seriesTitle : '',
+        beforeContext: params.beforeContext,
+        afterContext: params.afterContext,
+        direction: params.direction,
+      });
       setAiSelectionModal((prev) => ({
         ...prev,
         loading: false,
         suggestions: Array.isArray(data.suggestions) ? data.suggestions : [],
       }));
     } catch (err: any) {
+      const errorMsg =
+        err instanceof AiServiceError
+          ? err.userMessage
+          : err?.message || 'AI 润色请求失败，请检查网络后重试。';
       setAiSelectionModal((prev) => ({
         ...prev,
         loading: false,
-        error: err?.message || 'AI 润色请求失败，请检查网络后重试。',
+        error: errorMsg,
       }));
     }
   };
@@ -1168,29 +1168,29 @@ export default function Write({ user, draftId, onNavigate, onBack }: WriteProps)
 
     try {
       const previousTitles = seriesChapters.map((c) => `第${c.order}篇：${c.title}`);
-      const data = await postApiJson<{ suggestions?: any[] }>(
-        '/api/ai/polish-title',
-        {
-          currentTitle: title,
-          content,
-          seriesTitle: seriesId ? seriesTitle : '',
-          seriesDescription: selectedSeriesObj?.description || '',
-          seriesOrder: seriesId ? Number(seriesOrder) || 1 : null,
-          previousTitles,
-          direction: activeDirection,
-        },
-        { fallbackError: 'AI 标题润色服务暂时不可用' }
-      );
+      const data = await polishTitleAi({
+        currentTitle: title,
+        content,
+        seriesTitle: seriesId ? seriesTitle : '',
+        seriesDescription: selectedSeriesObj?.description || '',
+        seriesOrder: seriesId ? Number(seriesOrder) || 1 : null,
+        previousTitles,
+        direction: activeDirection,
+      });
       setAiTitlePanel((prev) => ({
         ...prev,
         loading: false,
         suggestions: Array.isArray(data.suggestions) ? data.suggestions : [],
       }));
     } catch (err: any) {
+      const errorMsg =
+        err instanceof AiServiceError
+          ? err.userMessage
+          : err?.message || 'AI 标题润色请求失败，请重试。';
       setAiTitlePanel((prev) => ({
         ...prev,
         loading: false,
-        error: err?.message || 'AI 标题润色请求失败，请重试。',
+        error: errorMsg,
       }));
     }
   };

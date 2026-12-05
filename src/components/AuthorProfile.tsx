@@ -10,6 +10,13 @@ import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl, isPersistedImageUrl } 
 import { extractBanStatusFromRecord } from '../lib/authService';
 import { useOverlayBackHandler } from '../utils/backNavigation';
 import {
+  getAuthorTagMeta,
+  isMinorFromBirthday,
+  isR18AuthorTag,
+  isR18FilterEnabledForUser,
+} from '../utils/ageCompliance';
+import { AuthorNoteCard } from './AuthorNoteCard';
+import {
   getCachedAuthorPosts,
   getCachedAuthorProfile,
   getCachedAuthorSeries,
@@ -102,33 +109,45 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
   // 1. Fetch Author Profile, Posts, Series, and Follow Relations from TTL cache
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
+    const loadProfileBundle = (forceProfileRefresh = false) => {
+      if (!forceProfileRefresh) setLoading(true);
+      Promise.all([
+        getCachedAuthorProfile(authorId, forceProfileRefresh),
+        getCachedAuthorPosts(authorId, forceProfileRefresh),
+        getCachedAuthorSeries(authorId, forceProfileRefresh),
+        getCachedFollowRelations(authorId),
+      ])
+        .then(([profileData, postsData, seriesData, followRel]) => {
+          if (cancelled) return;
+          setAuthor(profileData);
+          setPosts(postsData);
+          setSeriesList(seriesData);
+          setFollowersCount(followRel.followers.length);
+          setFollowersList(followRel.followers);
+          setFollowingCount(followRel.following.length);
+          setFollowingList(followRel.following);
+        })
+        .catch((err) => {
+          console.error("Failed to load author profile bundle:", err);
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    };
 
-    Promise.all([
-      getCachedAuthorProfile(authorId),
-      getCachedAuthorPosts(authorId),
-      getCachedAuthorSeries(authorId),
-      getCachedFollowRelations(authorId),
-    ])
-      .then(([profileData, postsData, seriesData, followRel]) => {
-        if (cancelled) return;
-        setAuthor(profileData);
-        setPosts(postsData);
-        setSeriesList(seriesData);
-        setFollowersCount(followRel.followers.length);
-        setFollowersList(followRel.followers);
-        setFollowingCount(followRel.following.length);
-        setFollowingList(followRel.following);
-      })
-      .catch((err) => {
-        console.error("Failed to load author profile bundle:", err);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+    loadProfileBundle(false);
+
+    const handleUserUpdated = (event: Event) => {
+      const customEvent = event as CustomEvent<{ uid?: string }>;
+      if (!customEvent?.detail?.uid || customEvent.detail.uid === authorId) {
+        loadProfileBundle(true);
+      }
+    };
+    window.addEventListener('yuhengge:user-updated', handleUserUpdated);
 
     return () => {
       cancelled = true;
+      window.removeEventListener('yuhengge:user-updated', handleUserUpdated);
     };
   }, [authorId]);
 
@@ -334,6 +353,94 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
     );
   }
 
+  const isDeactivated = Boolean(author.isDeactivated || author.status === 'deactivated');
+  if (isDeactivated) {
+    return (
+      <motion.div
+        initial={{ opacity: 0, y: 12 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.22 }}
+        className="max-w-xl mx-auto mt-14 px-4"
+      >
+        <div className="p-8 text-center bg-white rounded-3xl border border-stone-200/80 shadow-sm space-y-4">
+          <div className="h-14 w-14 rounded-2xl bg-stone-100 text-stone-400 flex items-center justify-center mx-auto">
+            <User className="h-7 w-7" />
+          </div>
+          <div className="space-y-1.5">
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-stone-100 text-stone-500 border border-stone-200">
+              已注销账号
+            </div>
+            <h3 className="text-base font-bold text-stone-900 font-display">已注销用户</h3>
+            <p className="text-xs text-stone-500 leading-relaxed max-w-sm mx-auto">
+              该用户已主动永久注销欲衡阁账号，其个人资料与主页展示已停用。
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onBack}
+            className="mt-2 px-5 py-2.5 bg-stone-900 hover:bg-stone-800 text-white text-xs font-bold rounded-xl transition-all shadow-sm cursor-pointer inline-flex items-center gap-1.5"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>返回上一页</span>
+          </button>
+        </div>
+      </motion.div>
+    );
+  }
+
+  const isMinorLocked = isMinorFromBirthday(user?.birthday);
+  const isR18FilterActive = isR18FilterEnabledForUser(user);
+  const isR18TaggedAuthor = isR18AuthorTag(author);
+
+  if (isR18FilterActive && isR18TaggedAuthor) {
+    return (
+      <motion.div
+        initial={{ opacity: 0, y: 12 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.22 }}
+        className="max-w-xl mx-auto mt-14 px-4"
+      >
+        <div className="p-8 text-center bg-[#fdfaf6] rounded-3xl border border-[#ebe1d4] shadow-sm space-y-4">
+          <div className="h-14 w-14 rounded-2xl bg-rose-50 text-rose-600 border border-rose-100 flex items-center justify-center mx-auto">
+            <ShieldAlert className="h-7 w-7" />
+          </div>
+          <div className="space-y-1.5">
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-50 text-rose-700 border border-rose-200/80">
+              {isMinorLocked ? '未成年人合规保护' : 'R18 过滤已开启'}
+            </div>
+            <h3 className="text-base font-bold text-stone-900 font-display">
+              已屏蔽 R18 创作者主页
+            </h3>
+            <p className="text-xs text-stone-600 leading-relaxed max-w-sm mx-auto">
+              {isMinorLocked
+                ? '未满 18 周岁合规保护生效中。该创作者创作倾向标签为 R18，系统已为您自动过滤并屏蔽其主页及所有内容。'
+                : '该创作者的创作倾向标签为 R18。您当前已开启 R18 内容过滤，系统已为您直接过滤并隐藏该主页。'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+            <button
+              type="button"
+              onClick={onBack}
+              className="px-5 py-2.5 bg-stone-900 hover:bg-stone-800 text-white text-xs font-bold rounded-xl transition-all shadow-sm cursor-pointer inline-flex items-center gap-1.5"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>返回上一页</span>
+            </button>
+            {user && !isMinorLocked && (
+              <button
+                type="button"
+                onClick={() => onNavigate('settings')}
+                className="px-4 py-2.5 bg-white hover:bg-stone-50 text-stone-700 border border-[#e6dccf] text-xs font-bold rounded-xl transition-all cursor-pointer"
+              >
+                前往个人设置调整
+              </button>
+            )}
+          </div>
+        </div>
+      </motion.div>
+    );
+  }
+
   const isCreator = Boolean(
     author.role === 'author' ||
       author.role === 'owner' ||
@@ -516,6 +623,17 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                   {author.username}
                 </h2>
                 {levelBadge}
+                {(isAuthor || isOwner || isCreator) && (() => {
+                  const tagMeta = getAuthorTagMeta(author.authorTag);
+                  return (
+                    <span
+                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold ${tagMeta.badgeClass}`}
+                      title={tagMeta.description}
+                    >
+                      {tagMeta.label}
+                    </span>
+                  );
+                })()}
                 {targetBanStatus.isBanned && (
                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white shadow-xs">
                     <ShieldAlert className="h-3 w-3" />
@@ -641,6 +759,17 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
         );
       })()}
 
+      {/* Author Note Card ("作者的话") */}
+      {isCreator && (author.updatePlan || author.authorSchedule) && (
+        <AuthorNoteCard
+          authorName={author.username}
+          authorTag={author.authorTag}
+          authorSchedule={author.authorSchedule}
+          updatePlan={author.updatePlan}
+          theme={author.authorNoteTheme}
+        />
+      )}
+
       {/* Publications / Series Tabs (Creator) or Reader Overview */}
       {!isCreator ? (
         <div className="bg-white rounded-3xl border border-gray-100 p-8 sm:p-10 text-center shadow-sm space-y-3">
@@ -694,10 +823,10 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
 
         {/* TAB 1: ALL POSTS FEED */}
         {activeTab === 'posts' && (() => {
-          const isR18FilterActive = user?.filterR18 !== false;
           const isOwnProfile = Boolean(user && user.uid === authorId);
-          const visiblePosts = isR18FilterActive && !isOwnProfile ? posts.filter((p) => !p.isR18) : posts;
-          const hiddenR18Count = isR18FilterActive && !isOwnProfile ? posts.filter((p) => p.isR18).length : 0;
+          const shouldFilterR18 = isMinorLocked || (isR18FilterActive && !isOwnProfile);
+          const visiblePosts = shouldFilterR18 ? posts.filter((p) => !p.isR18) : posts;
+          const hiddenR18Count = shouldFilterR18 ? posts.filter((p) => p.isR18).length : 0;
 
           if (visiblePosts.length === 0) {
             return (
@@ -705,7 +834,9 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                 <BookOpen className="h-8 w-8 text-gray-300 mx-auto mb-2" />
                 <p className="text-gray-400 text-xs">
                   {hiddenR18Count > 0
-                    ? `当前已开启 R18 安全过滤，已为您隐藏 ${hiddenR18Count} 篇限制级作品。`
+                    ? isMinorLocked
+                      ? `未满 18 周岁合规保护生效中，已强制隐藏 ${hiddenR18Count} 篇限制级作品。`
+                      : `当前已开启 R18 安全过滤，已为您隐藏 ${hiddenR18Count} 篇限制级作品。`
                     : '该作者暂未公开发表任何博文作品。'}
                 </p>
               </div>
@@ -717,7 +848,11 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
               {hiddenR18Count > 0 && (
                 <div className="rounded-2xl bg-gray-50 border border-gray-100 px-4 py-2.5 text-xs text-gray-500 flex items-center gap-2">
                   <ShieldAlert className="h-4 w-4 text-rose-500 shrink-0" />
-                  <span>当前已开启 R18 安全过滤，已自动隐藏该作者的 {hiddenR18Count} 篇 R18 作品。</span>
+                  <span>
+                    {isMinorLocked
+                      ? `未满 18 周岁合规保护生效中，已自动屏蔽该作者的 ${hiddenR18Count} 篇 R18 作品。`
+                      : `当前已开启 R18 安全过滤，已自动隐藏该作者的 ${hiddenR18Count} 篇 R18 作品。`}
+                  </span>
                 </div>
               )}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -814,7 +949,7 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                   .sort((a, b) => (Number(a.seriesOrder) || 1) - (Number(b.seriesOrder) || 1));
                 
                 const hasR18 = Boolean(series.hasR18Content || chapters.some((p) => p.isR18));
-                const isFilteredR18 = user?.filterR18 !== false && hasR18;
+                const isFilteredR18 = isR18FilterActive && hasR18;
 
                 const statusBadge = series.status === 'completed' ? (
                   <span className="bg-emerald-50 text-emerald-700 font-bold text-[10px] px-2 py-0.5 rounded-md border border-emerald-200/60">
@@ -858,7 +993,11 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                         <h4
                           onClick={() => {
                             if (isFilteredR18) {
-                              showToast("🛡️ 已开启 R-18 过滤保护，部分敏感章节已自动为您隐藏");
+                              showToast(
+                                isMinorLocked
+                                  ? "🛡️ 未满 18 周岁合规保护已锁定，敏感章节不可访问"
+                                  : "🛡️ 已开启 R-18 过滤保护，部分敏感章节已自动为您隐藏"
+                              );
                             }
                             setViewingSeries(series);
                           }}
@@ -877,13 +1016,17 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                           <span className="text-[10px] text-gray-400 font-bold uppercase tracking-wider block">章节预览</span>
                           <div className="space-y-1">
                             {chapters.slice(0, 3).map((ch) => {
-                              const isChapterSensitive = Boolean(ch.isR18 && user?.filterR18 !== false);
+                              const isChapterSensitive = Boolean(ch.isR18 && isR18FilterActive);
                               return (
                                 <div
                                   key={ch.id}
                                   onClick={() => {
                                     if (isChapterSensitive) {
-                                      showToast("🛡️ 该章节包含 R-18 敏感内容，当前过滤保护已生效");
+                                      showToast(
+                                        isMinorLocked
+                                          ? "🛡️ 未满 18 周岁账号已强制锁定 R-18 合规保护，敏感章节不可访问"
+                                          : "🛡️ 该章节包含 R-18 敏感内容，当前过滤保护已生效"
+                                      );
                                       return;
                                     }
                                     onSelectPost(ch.id);
@@ -915,7 +1058,11 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                       <button
                         onClick={() => {
                           if (isFilteredR18) {
-                            showToast("🛡️ 已开启 R-18 过滤保护，部分敏感章节已自动为您隐藏");
+                            showToast(
+                              isMinorLocked
+                                ? "🛡️ 未满 18 周岁合规保护已锁定，敏感章节不可访问"
+                                : "🛡️ 已开启 R-18 过滤保护，部分敏感章节已自动为您隐藏"
+                            );
                           }
                           setViewingSeries(series);
                         }}
@@ -1011,14 +1158,18 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
                 }
 
                 return chapters.map((ch) => {
-                  const isSensitive = Boolean(ch.isR18 && user?.filterR18 !== false);
+                  const isSensitive = Boolean(ch.isR18 && isR18FilterActive);
 
                   return (
                     <div
                       key={ch.id}
                       onClick={() => {
                         if (isSensitive) {
-                          showToast("🛡️ 该章节包含 R-18 敏感内容，当前过滤保护已生效。如需查阅可在个人设置中关闭过滤。");
+                          showToast(
+                            isMinorLocked
+                              ? "🛡️ 未满 18 周岁账号已强制锁定 R-18 合规保护，敏感章节不可访问。"
+                              : "🛡️ 该章节包含 R-18 敏感内容，当前过滤保护已生效。如需查阅可在个人设置中关闭过滤。"
+                          );
                           return;
                         }
                         setViewingSeries(null);

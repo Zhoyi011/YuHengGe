@@ -187,90 +187,59 @@ export async function exchangeOAuthCallbackUrl(callbackUrl: string): Promise<Ses
   return null;
 }
 
-export async function signInWithGoogleOAuth(): Promise<Session | null> {
-  let isNative = false;
-  try {
-    isNative = Capacitor.isNativePlatform();
-  } catch {
-    isNative = false;
+export type OAuthProviderId = 'google' | 'github' | 'discord';
+
+export function getOAuthProviderLabel(provider: OAuthProviderId | string): string {
+  switch (String(provider).toLowerCase()) {
+    case 'google':
+      return 'Google';
+    case 'github':
+      return 'GitHub';
+    case 'discord':
+      return 'Discord';
+    case 'email':
+      return '邮箱密码';
+    default:
+      return String(provider || '第三方账号');
   }
+}
 
-  if (isNative) {
-    const { data, error } = await supabase.auth.signInWithOAuth({
-      provider: 'google',
-      options: {
-        redirectTo: NATIVE_OAUTH_REDIRECT_URL,
-        skipBrowserRedirect: true,
-        queryParams: {
-          prompt: 'select_account',
-          access_type: 'offline',
-        },
-      },
-    });
-    if (error) throw error;
-    if (!data?.url) {
-      throw new Error('未能生成 Google 登录授权链接，请稍后重试。');
-    }
-    await Browser.open({
-      url: data.url,
-      presentationStyle: 'popover',
-    });
-    return null;
+function getOAuthQueryParams(provider: OAuthProviderId): Record<string, string> | undefined {
+  if (provider === 'google') {
+    return {
+      prompt: 'select_account',
+      access_type: 'offline',
+    };
   }
+  return undefined;
+}
 
-  const redirectTo = getWebOAuthRedirectUrl();
-  const usePopup = shouldUsePopupForWebOAuth();
-
-  if (!usePopup) {
-    const { error } = await supabase.auth.signInWithOAuth({
-      provider: 'google',
-      options: {
-        redirectTo,
-        queryParams: {
-          prompt: 'select_account',
-        },
-      },
-    });
-    if (error) throw error;
-    return null;
-  }
-
-  const { data, error } = await supabase.auth.signInWithOAuth({
-    provider: 'google',
-    options: {
-      redirectTo,
-      skipBrowserRedirect: true,
-      queryParams: {
-        prompt: 'select_account',
-      },
-    },
-  });
-  if (error) throw error;
-  if (!data?.url) {
-    throw new Error('未能获取 Google OAuth 授权地址。');
-  }
-
-  const width = 520;
-  const height = 660;
+async function runOAuthPopupFlow(
+  authorizeUrl: string,
+  providerLabel: string,
+  flowMode: 'signin' | 'link'
+): Promise<Session | null> {
+  const width = 540;
+  const height = 680;
   const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
   const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
   const popup = window.open(
-    data.url,
-    'supabase_google_oauth',
+    authorizeUrl,
+    'supabase_oauth_popup',
     `width=${width},height=${height},left=${left},top=${top},menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes`
   );
 
   if (!popup) {
-    // Popup blocked: fall back to full redirect if top-level or explain clearly
     if (window.self === window.top) {
-      window.location.assign(data.url);
+      window.location.assign(authorizeUrl);
       return null;
     }
-    throw new Error('浏览器拦截了登录弹窗，请允许本网站弹出窗口后重试。');
+    throw new Error('浏览器拦截了授权弹窗，请允许本网站弹出窗口后重试。');
   }
 
   return await new Promise<Session | null>((resolve, reject) => {
     let settled = false;
+    let finishing = false;
     let pollTimer: number | null = null;
     let timeoutTimer: number | null = null;
     let channel: BroadcastChannel | null = null;
@@ -289,7 +258,53 @@ export async function signInWithGoogleOAuth(): Promise<Session | null> {
       }
     };
 
-    const finishWithSession = async () => {
+    const finishWithCallback = async (options?: {
+      callbackUrl?: string;
+      exchangedInPopup?: boolean;
+    }) => {
+      if (settled || finishing) return;
+      finishing = true;
+
+      try {
+        let exchangedSession: Session | null = null;
+
+        if (!options?.exchangedInPopup && options?.callbackUrl) {
+          exchangedSession = await exchangeOAuthCallbackUrl(options.callbackUrl).catch(() => null);
+        }
+
+        if (flowMode === 'link' && !exchangedSession) {
+          await supabase.auth.refreshSession().catch(() => {});
+        }
+
+        const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+        if (sessionErr) {
+          settled = true;
+          cleanup();
+          reject(sessionErr);
+          return;
+        }
+
+        settled = true;
+        cleanup();
+        try {
+          if (!popup.closed) popup.close();
+        } catch {
+          // ignore
+        }
+        resolve(exchangedSession || sessionData.session || null);
+      } catch (err) {
+        settled = true;
+        cleanup();
+        try {
+          if (!popup.closed) popup.close();
+        } catch {
+          // ignore
+        }
+        reject(err);
+      }
+    };
+
+    const failWithError = (message: string) => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -298,24 +313,27 @@ export async function signInWithGoogleOAuth(): Promise<Session | null> {
       } catch {
         // ignore
       }
-      const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
-      if (sessionErr) {
-        reject(sessionErr);
-        return;
-      }
-      resolve(sessionData.session || null);
+      reject(new Error(message));
     };
 
     const onWindowMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
       if (event.data && event.data.type === 'supabase-oauth-complete') {
-        void finishWithSession();
+        if (event.data.error) {
+          failWithError(String(event.data.error));
+          return;
+        }
+        void finishWithCallback({
+          callbackUrl:
+            typeof event.data.callbackUrl === 'string' ? event.data.callbackUrl : undefined,
+          exchangedInPopup: Boolean(event.data.exchanged),
+        });
       }
     };
 
     const onStorageChange = (event: StorageEvent) => {
       if (event.key && event.key.includes('auth-token') && event.newValue) {
-        void finishWithSession();
+        void finishWithCallback({ exchangedInPopup: true });
       }
     };
 
@@ -327,7 +345,15 @@ export async function signInWithGoogleOAuth(): Promise<Session | null> {
         channel = new BroadcastChannel('yuhengge-oauth');
         channel.onmessage = (event) => {
           if (event.data && event.data.type === 'supabase-oauth-complete') {
-            void finishWithSession();
+            if (event.data.error) {
+              failWithError(String(event.data.error));
+              return;
+            }
+            void finishWithCallback({
+              callbackUrl:
+                typeof event.data.callbackUrl === 'string' ? event.data.callbackUrl : undefined,
+              exchangedInPopup: Boolean(event.data.exchanged),
+            });
           }
         };
       } catch {
@@ -339,7 +365,7 @@ export async function signInWithGoogleOAuth(): Promise<Session | null> {
     let fallbackExchanged = false;
 
     pollTimer = window.setInterval(async () => {
-      if (settled) return;
+      if (settled || finishing) return;
       try {
         const href = popup.location?.href;
         if (href && href.startsWith(window.location.origin)) {
@@ -348,57 +374,192 @@ export async function signInWithGoogleOAuth(): Promise<Session | null> {
             const msg =
               parsedErr.searchParams.get('error_description') ||
               parsedErr.searchParams.get('error') ||
-              'Google 登录授权失败。';
-            settled = true;
-            cleanup();
-            try {
-              if (!popup.closed) popup.close();
-            } catch {
-              // ignore
-            }
-            reject(new Error(decodeURIComponent(msg)));
+              `${providerLabel} 授权失败。`;
+            failWithError(decodeURIComponent(msg));
             return;
           }
 
           if (href.includes('code=') || href.includes('access_token=')) {
-            const { data: existingSession } = await supabase.auth.getSession();
-            if (existingSession.session) {
-              await finishWithSession();
-              return;
+            if (flowMode === 'signin') {
+              const { data: existingSession } = await supabase.auth.getSession();
+              if (existingSession.session) {
+                await finishWithCallback({ exchangedInPopup: true });
+                return;
+              }
             }
             if (sameOriginCallbackSeenAt === null) {
               sameOriginCallbackSeenAt = Date.now();
-            } else if (!fallbackExchanged && Date.now() - sameOriginCallbackSeenAt > 1500) {
+            } else if (!fallbackExchanged && Date.now() - sameOriginCallbackSeenAt > 1200) {
               fallbackExchanged = true;
-              await exchangeOAuthCallbackUrl(href).catch(() => {});
-              await finishWithSession();
+              await finishWithCallback({ callbackUrl: href, exchangedInPopup: false });
               return;
             }
           }
         }
       } catch {
-        // Cross-origin while user is on Google / Supabase auth screens
+        // Cross-origin while user is on provider / Supabase auth screens
       }
 
-      if (popup.closed) {
-        const { data: sessionData } = await supabase.auth.getSession();
-        if (sessionData.session) {
-          await finishWithSession();
-        } else {
+      if (popup.closed && !finishing && !settled) {
+        if (flowMode === 'link') {
+          await supabase.auth.refreshSession().catch(() => {});
           settled = true;
           cleanup();
-          reject(new Error('您已取消 Google 登录。'));
+          const { data: sessionData } = await supabase.auth.getSession();
+          resolve(sessionData.session || null);
+          return;
+        }
+
+        const { data: sessionData } = await supabase.auth.getSession();
+        if (sessionData.session) {
+          await finishWithCallback({ exchangedInPopup: true });
+        } else {
+          failWithError(`您已取消 ${providerLabel} 登录。`);
         }
       }
-    }, 350);
+    }, 320);
 
     timeoutTimer = window.setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new Error('Google 登录授权超时，请重试。'));
+      failWithError(`${providerLabel} 授权超时，请重试。`);
     }, 180000);
   });
+}
+
+export async function signInWithOAuthProvider(
+  provider: OAuthProviderId
+): Promise<Session | null> {
+  const providerLabel = getOAuthProviderLabel(provider);
+  const queryParams = getOAuthQueryParams(provider);
+
+  let isNative = false;
+  try {
+    isNative = Capacitor.isNativePlatform();
+  } catch {
+    isNative = false;
+  }
+
+  if (isNative) {
+    const { data, error } = await supabase.auth.signInWithOAuth({
+      provider,
+      options: {
+        redirectTo: NATIVE_OAUTH_REDIRECT_URL,
+        skipBrowserRedirect: true,
+        ...(queryParams ? { queryParams } : {}),
+      },
+    });
+    if (error) throw error;
+    if (!data?.url) {
+      throw new Error(`未能生成 ${providerLabel} 登录授权链接，请稍后重试。`);
+    }
+    await Browser.open({
+      url: data.url,
+      presentationStyle: 'popover',
+    });
+    return null;
+  }
+
+  const redirectTo = getWebOAuthRedirectUrl();
+  const usePopup = shouldUsePopupForWebOAuth();
+
+  if (!usePopup) {
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider,
+      options: {
+        redirectTo,
+        ...(queryParams ? { queryParams } : {}),
+      },
+    });
+    if (error) throw error;
+    return null;
+  }
+
+  const { data, error } = await supabase.auth.signInWithOAuth({
+    provider,
+    options: {
+      redirectTo,
+      skipBrowserRedirect: true,
+      ...(queryParams ? { queryParams } : {}),
+    },
+  });
+  if (error) throw error;
+  if (!data?.url) {
+    throw new Error(`未能获取 ${providerLabel} OAuth 授权地址。`);
+  }
+
+  return await runOAuthPopupFlow(data.url, providerLabel, 'signin');
+}
+
+export async function signInWithGoogleOAuth(): Promise<Session | null> {
+  return await signInWithOAuthProvider('google');
+}
+
+export async function linkOAuthIdentity(
+  provider: OAuthProviderId
+): Promise<Session | null> {
+  const providerLabel = getOAuthProviderLabel(provider);
+  const queryParams = getOAuthQueryParams(provider);
+
+  let isNative = false;
+  try {
+    isNative = Capacitor.isNativePlatform();
+  } catch {
+    isNative = false;
+  }
+
+  if (isNative) {
+    const { data, error } = await supabase.auth.linkIdentity({
+      provider,
+      options: {
+        redirectTo: NATIVE_OAUTH_REDIRECT_URL,
+        skipBrowserRedirect: true,
+        ...(queryParams ? { queryParams } : {}),
+      },
+    });
+    if (error) throw error;
+    if (!data?.url) {
+      throw new Error(`未能生成 ${providerLabel} 账号绑定链接，请稍后重试。`);
+    }
+    await Browser.open({
+      url: data.url,
+      presentationStyle: 'popover',
+    });
+    return null;
+  }
+
+  const redirectTo = getWebOAuthRedirectUrl();
+  const usePopup = shouldUsePopupForWebOAuth();
+
+  if (!usePopup) {
+    try {
+      window.sessionStorage.setItem('yuhengge_post_oauth_settings_section', 'security');
+    } catch {
+      // ignore storage errors
+    }
+    const { error } = await supabase.auth.linkIdentity({
+      provider,
+      options: {
+        redirectTo,
+        ...(queryParams ? { queryParams } : {}),
+      },
+    });
+    if (error) throw error;
+    return null;
+  }
+
+  const { data, error } = await supabase.auth.linkIdentity({
+    provider,
+    options: {
+      redirectTo,
+      skipBrowserRedirect: true,
+      ...(queryParams ? { queryParams } : {}),
+    },
+  });
+  if (error) throw error;
+  if (!data?.url) {
+    throw new Error(`未能获取 ${providerLabel} 身份绑定地址。`);
+  }
+
+  return await runOAuthPopupFlow(data.url, providerLabel, 'link');
 }
 
 export async function claimOrCreateUserProfile(): Promise<AppUser> {

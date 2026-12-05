@@ -41,6 +41,7 @@ import { safeLocalStorage, safeSessionStorage } from '../utils/safeStorage';
 import DownloadCenterButton from './DownloadCenterButton';
 import { motion, AnimatePresence } from 'motion/react';
 import ImageCropper from './ImageCropper';
+import IdentityBindingManager from './IdentityBindingManager';
 import AuthSecurityRulesNotice from './AuthSecurityRulesNotice';
 import OtpCodeInput from './OtpCodeInput';
 import PasswordPolicyChecklist from './PasswordPolicyChecklist';
@@ -93,6 +94,7 @@ interface SettingsProps {
   onOpenDownloads?: () => void;
   onOpenChangelog?: () => void;
   onAccountDeactivated?: () => void;
+  onOpenLegalDoc?: (doc: 'terms' | 'privacy') => void;
 }
 
 const CONFIRM_DEACTIVATE_PHRASE = '确认注销';
@@ -104,6 +106,7 @@ export default function Settings({
   onOpenDownloads,
   onOpenChangelog,
   onAccountDeactivated,
+  onOpenLegalDoc,
 }: SettingsProps) {
   const isCreatorRole = user?.role === 'owner' || user?.role === 'author';
   const [activeSection, setActiveSection] = useState<SettingsSectionKey>(
@@ -137,8 +140,8 @@ export default function Settings({
   const [croppingAvatarUrl, setCroppingAvatarUrl] = useState<string | null>(null);
   const [isUploadingCroppedAvatar, setIsUploadingCroppedAvatar] = useState(false);
 
-  // Security center state: Change Password, Rebind Email & Permanent Deactivation
-  const [securityTab, setSecurityTab] = useState<'password' | 'email' | 'deactivate'>('password');
+  // Security center state: Multi-Identity Binding, Change Password, Rebind Email & Permanent Deactivation
+  const [securityTab, setSecurityTab] = useState<'identities' | 'password' | 'email' | 'deactivate'>('identities');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
   const [showNewPassword, setShowNewPassword] = useState(false);
@@ -997,8 +1000,8 @@ export default function Settings({
     },
     {
       key: 'security',
-      label: '账号安全与注销',
-      shortLabel: '安全注销',
+      label: '账号安全与身份绑定',
+      shortLabel: '安全绑定',
       icon: <KeyRound className="h-4 w-4" />,
     },
     {
@@ -1695,21 +1698,22 @@ export default function Settings({
                 transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
                 className="bg-white rounded-2xl sm:rounded-3xl border border-[#ebe1d4] p-4 sm:p-7 shadow-xs space-y-5 overflow-hidden"
               >
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-stone-100 pb-4">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-stone-100 pb-4">
                   <div className="min-w-0">
                     <h2 className="font-serif font-bold text-stone-900 text-base sm:text-lg">
-                      账号安全与永久注销
+                      账号安全、多身份绑定与注销
                     </h2>
                     <p className="text-xs text-stone-500 mt-1 truncate">
                       {currentDisplayEmail
                         ? `当前绑定邮箱：${currentDisplayEmail}`
-                        : '管理独立登录密码、换绑安全邮箱或申请永久注销'}
+                        : '管理第三方身份绑定、登录密码、安全邮箱或永久注销'}
                     </p>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#f5efe6] p-1 shrink-0 relative">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 rounded-xl bg-[#f5efe6] p-1 shrink-0 relative">
                     {(
                       [
+                        { id: 'identities', label: '身份绑定' },
                         { id: 'password', label: '修改密码' },
                         { id: 'email', label: '换绑邮箱' },
                         { id: 'deactivate', label: '注销账号' },
@@ -1728,7 +1732,7 @@ export default function Settings({
                               setPasswordSuccess(null);
                             }
                           }}
-                          className={`relative z-10 min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                          className={`relative z-10 min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
                             active
                               ? tab.id === 'deactivate'
                                 ? 'text-rose-700'
@@ -1751,6 +1755,21 @@ export default function Settings({
                 </div>
 
                 <AnimatePresence mode="wait" initial={false}>
+                  {securityTab === 'identities' && (
+                    <motion.div
+                      key="security-tab-identities"
+                      initial={{ opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -6 }}
+                      transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                    >
+                      <IdentityBindingManager
+                        currentUserId={user.uid}
+                        isMockUser={user.uid.startsWith('mock-')}
+                      />
+                    </motion.div>
+                  )}
+
                   {securityTab === 'password' && (
                     <motion.div
                       key="security-tab-password"
@@ -2263,6 +2282,28 @@ export default function Settings({
                     您的账号角色为 <span className="font-bold text-indigo-700">{roleLabel}</span>，资料变更均通过安全加密通道与云端同步。
                   </div>
                 </div>
+
+                {onOpenLegalDoc && (
+                  <div className="pt-2 border-t border-stone-100 flex flex-wrap items-center justify-between gap-2 text-xs text-stone-500">
+                    <span>社区规范与合规协议</span>
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => onOpenLegalDoc('terms')}
+                        className="font-semibold text-indigo-700 hover:underline cursor-pointer"
+                      >
+                        《欲衡阁服务条款》
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenLegalDoc('privacy')}
+                        className="font-semibold text-indigo-700 hover:underline cursor-pointer"
+                      >
+                        《欲衡阁隐私政策》
+                      </button>
+                    </div>
+                  </div>
+                )}
               </motion.div>
             )}
           </AnimatePresence>

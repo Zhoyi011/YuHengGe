@@ -1,5 +1,6 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import { applyApiCors, parseRequestBody, setApiCorsHeaders, type ApiRequest, type ApiResponse } from "../_cors";
+import { generateContentWithModelDegradation } from "../_geminiFallback";
 
 export default async function handler(req: ApiRequest, res: ApiResponse) {
   if (applyApiCors(req, res)) return;
@@ -79,8 +80,7 @@ ${safeContent || "（正文尚未展开，请结合系列设定与原标题构�
 2. 每个标题建议干净利落，不要外加书名号《》或序号前缀（除非系列过往标题本身习惯带章节式格式且十分自然）。
 3. 每条给出简短的 styleTag（如：延续系列韵味 / 诗意留白 / 情绪张力 / 凝练切题）及 1 句精准的命名理由 reason。`;
 
-    const response = await ai.models.generateContent({
-      model: "gemini-4-hydrogen",
+    const { response, modelUsed } = await generateContentWithModelDegradation(ai, {
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -121,7 +121,7 @@ ${safeContent || "（正文尚未展开，请结合系列设定与原标题构�
       return res.status(502).json({ error: "未能解析出可用的标题建议，请重试。" });
     }
 
-    return res.status(200).json({ suggestions });
+    return res.status(200).json({ suggestions, modelUsed });
   } catch (error: any) {
     setApiCorsHeaders(req, res);
     console.error("Vercel AI Polish Title Error:", error);

@@ -36,15 +36,17 @@ import {
   resendSignUpOtp,
   sendPasswordResetEmail,
   signInWithEmailPassword,
-  signInWithGoogleAndVerify,
+  signInWithProviderAndVerify,
   updateAccountPassword,
   verifyRecoveryOtpAndResetPassword,
   verifySignUpOtp,
 } from '../lib/authService';
+import type { OAuthProviderId } from '../lib/supabase';
 import { useOverlayBackHandler } from '../utils/backNavigation';
 import AuthSecurityRulesNotice from './AuthSecurityRulesNotice';
 import DownloadCenterButton from './DownloadCenterButton';
 import DownloadCenterModal from './DownloadCenterModal';
+import { OAUTH_PROVIDERS_CONFIG, ProviderBrandIcon } from './OAuthProviderIcons';
 import OtpCodeInput from './OtpCodeInput';
 import PasswordPolicyChecklist from './PasswordPolicyChecklist';
 
@@ -105,7 +107,7 @@ export default function Login({
 
   const [submitting, setSubmitting] = useState(false);
   const [resendingOtp, setResendingOtp] = useState(false);
-  const [googleLoading, setGoogleLoading] = useState(false);
+  const [oauthLoadingProvider, setOauthLoadingProvider] = useState<OAuthProviderId | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
   const [localBanNotice, setLocalBanNotice] = useState<AuthBanNotice | null>(null);
@@ -142,7 +144,7 @@ export default function Login({
   }, [banNotice]);
 
   const activeBanNotice = banNotice || localBanNotice;
-  const isBusy = submitting || googleLoading || resendingOtp;
+  const isBusy = submitting || Boolean(oauthLoadingProvider) || resendingOtp;
 
   useOverlayBackHandler(showBanModal && Boolean(activeBanNotice), () => setShowBanModal(false), {
     closeOnEscape: true,
@@ -555,14 +557,14 @@ export default function Login({
     }
   };
 
-  const handleGoogleSignIn = async () => {
+  const handleOAuthSignIn = async (provider: OAuthProviderId) => {
     if (isBusy) return;
-    setGoogleLoading(true);
+    setOauthLoadingProvider(provider);
     clearFeedback();
 
     try {
       safeLocalStorage.removeItem('local_mock_user');
-      const profile = await signInWithGoogleAndVerify();
+      const profile = await signInWithProviderAndVerify(provider);
       if (profile) {
         onSuccess(profile);
       }
@@ -570,11 +572,11 @@ export default function Login({
       if (err instanceof BannedAccountError) {
         handleBannedException(err);
       } else {
-        console.error('Google sign in failed:', err);
+        console.error(`${provider} sign in failed:`, err);
         setError(formatSupabaseAuthError(err, 'oauth'));
       }
     } finally {
-      setGoogleLoading(false);
+      setOauthLoadingProvider(null);
     }
   };
 
@@ -592,23 +594,23 @@ export default function Login({
           : '登录欲衡阁专栏，继续您的阅读与创作';
 
   return (
-    <div className="flex min-h-dvh items-center justify-center bg-[#fafafa] px-3 py-8 sm:px-6 lg:px-8">
+    <div className="flex min-h-dvh items-center justify-center bg-[#f7f3eb] dark:bg-stone-950 px-3 py-8 sm:px-6 lg:px-8 transition-colors">
       <motion.div
         initial={{ opacity: 0, y: 14, scale: 0.98 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
-        transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
-        className="w-full max-w-md space-y-5 bg-white p-6 sm:p-8 rounded-3xl shadow-xs border border-gray-100"
+        transition={{ duration: 0.26, ease: [0.16, 1, 0.3, 1] }}
+        className="w-full max-w-md space-y-5 bg-[#fdfaf6]/95 dark:bg-stone-900/95 backdrop-blur-md p-5 sm:p-8 rounded-3xl shadow-md border border-[#e6dccd] dark:border-stone-800"
       >
         {/* Header Emblem */}
         <div className="flex flex-col items-center text-center">
-          <div className="inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600 mb-3.5 shadow-xs">
+          <div className="inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-[#f3ece0] dark:bg-stone-800 border border-[#e4d7c5] dark:border-stone-700 text-[#7c2d12] dark:text-amber-300 mb-3.5 shadow-2xs">
             {mode === 'forgot' || mode === 'recovery' ? (
               <KeyRound className="h-6 w-6" />
             ) : (
               <BookOpen className="h-6 w-6" />
             )}
           </div>
-          <h2 className="font-display text-2xl font-bold tracking-tight text-gray-900">
+          <h2 className="font-serif text-2xl font-bold tracking-tight text-stone-900 dark:text-stone-100">
             {mode === 'register'
               ? '加入欲衡阁空间'
               : mode === 'forgot'
@@ -617,22 +619,22 @@ export default function Login({
                   ? '重置您的登录密码'
                   : '欢迎回到欲衡阁'}
           </h2>
-          <p className="mt-1.5 text-xs sm:text-sm text-gray-500 font-medium max-w-xs leading-relaxed">
+          <p className="mt-1.5 text-xs sm:text-sm text-stone-500 dark:text-stone-400 font-medium max-w-xs leading-relaxed">
             {headerSubtitle}
           </p>
         </div>
 
         {/* Mode Switcher Tabs for Login / Register */}
         {(mode === 'login' || mode === 'register') && (
-          <div className="grid grid-cols-2 gap-1.5 rounded-2xl bg-gray-100/80 p-1 relative">
+          <div className="grid grid-cols-2 gap-1.5 rounded-2xl bg-[#efe7da]/85 dark:bg-stone-800/90 p-1 relative border border-[#e4d8c7]/70 dark:border-stone-700/70">
             <button
               type="button"
               onClick={() => switchMode('login')}
               disabled={isBusy}
-              className={`relative z-10 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+              className={`relative z-10 min-h-[40px] py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
                 mode === 'login'
-                  ? 'text-indigo-700'
-                  : 'text-gray-500 hover:text-gray-800'
+                  ? 'text-stone-900 dark:text-stone-100'
+                  : 'text-stone-500 dark:text-stone-400 hover:text-stone-800 dark:hover:text-stone-200'
               }`}
               id="auth-tab-login"
             >
@@ -640,7 +642,7 @@ export default function Login({
                 <motion.span
                   layoutId="auth-mode-tab-pill"
                   transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-                  className="absolute inset-0 rounded-xl bg-white shadow-xs -z-10"
+                  className="absolute inset-0 rounded-xl bg-white dark:bg-stone-900 shadow-xs -z-10 border border-[#e6dccf]/70 dark:border-stone-700"
                 />
               )}
               邮箱密码登录
@@ -649,10 +651,10 @@ export default function Login({
               type="button"
               onClick={() => switchMode('register')}
               disabled={isBusy}
-              className={`relative z-10 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+              className={`relative z-10 min-h-[40px] py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
                 mode === 'register'
-                  ? 'text-indigo-700'
-                  : 'text-gray-500 hover:text-gray-800'
+                  ? 'text-stone-900 dark:text-stone-100'
+                  : 'text-stone-500 dark:text-stone-400 hover:text-stone-800 dark:hover:text-stone-200'
               }`}
               id="auth-tab-register"
             >
@@ -660,7 +662,7 @@ export default function Login({
                 <motion.span
                   layoutId="auth-mode-tab-pill"
                   transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-                  className="absolute inset-0 rounded-xl bg-white shadow-xs -z-10"
+                  className="absolute inset-0 rounded-xl bg-white dark:bg-stone-900 shadow-xs -z-10 border border-[#e6dccf]/70 dark:border-stone-700"
                 />
               )}
               邮箱注册账号
@@ -1113,7 +1115,7 @@ export default function Login({
                   }}
                   onBlur={() => setTouchedEmail(true)}
                   disabled={isBusy}
-                  placeholder="请输入您的注册或 Google 绑定邮箱"
+                  placeholder="请输入您的注册或第三方绑定邮箱"
                   className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-gray-200 bg-gray-50/40 text-sm text-gray-900 placeholder:text-gray-400 focus:outline-none focus:bg-white focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-400 transition-all disabled:opacity-60"
                 />
               </div>
@@ -1121,7 +1123,7 @@ export default function Login({
                 <p className="text-[11px] font-medium text-rose-600">{emailFieldError}</p>
               )}
               <p className="text-[11px] text-gray-400 leading-relaxed pt-0.5">
-                {OTP_POLICY_HINT}。若您此前仅通过 Google 登录，也可在此通过同邮箱验证码设置独立密码。
+                {OTP_POLICY_HINT}。若您此前仅通过 Google / GitHub / Discord 登录，也可在此通过同邮箱验证码设置独立密码。
               </p>
             </div>
 
@@ -1424,65 +1426,56 @@ export default function Login({
           </motion.div>
         </AnimatePresence>
 
-        {/* Google SSO Co-existence */}
+        {/* Multi-Provider OAuth Co-existence (Google / GitHub / Discord) */}
         {(mode === 'login' || mode === 'register') && (
           <div className="space-y-3.5 pt-1">
             <div className="relative flex items-center py-1">
-              <div className="flex-grow border-t border-gray-100" />
-              <span className="shrink mx-3 text-[11px] font-semibold text-gray-400">
-                或使用快捷登录
+              <div className="flex-grow border-t border-[#e8dfd2] dark:border-stone-800" />
+              <span className="shrink mx-3 text-[11px] font-semibold text-stone-400 dark:text-stone-500">
+                或使用第三方身份快捷授权
               </span>
-              <div className="flex-grow border-t border-gray-100" />
+              <div className="flex-grow border-t border-[#e8dfd2] dark:border-stone-800" />
             </div>
 
-            <button
-              type="button"
-              onClick={handleGoogleSignIn}
-              disabled={isBusy}
-              className="w-full flex items-center justify-center gap-3 px-5 py-3 border border-indigo-100 hover:border-indigo-300 rounded-2xl text-sm font-bold text-indigo-950 bg-white hover:bg-indigo-50/40 active:scale-[0.99] transition-all disabled:opacity-50 shadow-xs cursor-pointer"
-              id="google-sign-in-btn"
-            >
-              {googleLoading ? (
-                <Loader2 className="h-5 w-5 animate-spin text-indigo-600" />
-              ) : (
-                <>
-                  <svg className="h-5 w-5 shrink-0" viewBox="0 0 24 24">
-                    <path
-                      fill="#4285F4"
-                      d="M23.745 12.27c0-.77-.07-1.54-.19-2.27H12v4.51h6.6c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.68-5.17 3.68-8.82z"
-                    />
-                    <path
-                      fill="#34A853"
-                      d="M12 24c3.24 0 5.97-1.08 7.96-2.91l-3.86-3c-1.08.72-2.45 1.16-4.1 1.16-3.15 0-5.81-2.13-6.76-5.01H1.32v3.1c2 3.97 6.11 6.66 10.68 6.66z"
-                    />
-                    <path
-                      fill="#FBBC05"
-                      d="M5.24 14.24a7.19 7.19 0 0 1 0-4.48V6.66H1.32a11.956 11.956 0 0 0 0 10.68l3.92-3.1z"
-                    />
-                    <path
-                      fill="#EA4335"
-                      d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.43 0 3.32 2.69 1.32 6.66l3.92 3.1c.95-2.88 3.61-5.01 6.76-5.01z"
-                    />
-                  </svg>
-                  <span>
-                    {isNativePlatform ? '使用 Google 账号原生登录' : '使用 Google 账号'}
-                  </span>
-                </>
-              )}
-            </button>
+            <div className="grid grid-cols-3 gap-2 sm:gap-2.5">
+              {OAUTH_PROVIDERS_CONFIG.map((provider) => {
+                const isProviderLoading = oauthLoadingProvider === provider.id;
+                return (
+                  <motion.button
+                    key={provider.id}
+                    type="button"
+                    onClick={() => handleOAuthSignIn(provider.id)}
+                    disabled={isBusy}
+                    whileHover={isBusy ? undefined : { y: -1 }}
+                    whileTap={isBusy ? undefined : { scale: 0.97 }}
+                    transition={{ type: 'spring', stiffness: 450, damping: 28 }}
+                    className={`min-h-[46px] flex items-center justify-center gap-1.5 sm:gap-2 px-2.5 py-2.5 border rounded-2xl text-xs sm:text-sm font-bold transition-colors disabled:opacity-50 shadow-2xs cursor-pointer ${provider.buttonClass}`}
+                    id={`oauth-sign-in-${provider.id}-btn`}
+                    title={`使用 ${provider.label} 账号${mode === 'register' ? '注册' : '登录'}`}
+                  >
+                    {isProviderLoading ? (
+                      <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                    ) : (
+                      <ProviderBrandIcon provider={provider.id} className="h-4 w-4 shrink-0" />
+                    )}
+                    <span className="truncate">{provider.shortLabel}</span>
+                  </motion.button>
+                );
+              })}
+            </div>
 
             {isIOSStandalonePWA && (
-              <div className="flex items-start gap-2 rounded-xl bg-amber-50/70 border border-amber-100 p-3 text-[11px] text-amber-800 leading-relaxed font-medium">
-                <Info className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+              <div className="flex items-start gap-2 rounded-xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-800/40 p-3 text-[11px] text-amber-800 dark:text-amber-200 leading-relaxed font-medium">
+                <Info className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
                 <span>
-                  iOS 主屏幕 PWA 提示：系统会对主屏幕应用与 Safari 做存储隔离。若 Google 登录后未自动进入，可使用上方邮箱密码登录或先在 Safari 浏览器打开本页面。
+                  iOS 主屏幕 PWA 提示：系统会对主屏幕应用与 Safari 做存储隔离。若第三方授权后未自动进入，可使用上方邮箱密码登录或先在 Safari 浏览器打开本页面。
                 </span>
               </div>
             )}
 
-            <div className="flex items-center gap-2 text-center text-[11px] text-gray-500 justify-center bg-gray-50 p-3 rounded-xl border border-gray-100/60 font-semibold">
-              <ShieldCheck className="h-4 w-4 text-indigo-600 shrink-0" />
-              <span>同邮箱自动关联档案与角色权限 · 全端安全同步</span>
+            <div className="flex items-center gap-2 text-center text-[11px] text-stone-500 dark:text-stone-400 justify-center bg-[#f6f0e6]/80 dark:bg-stone-800/60 p-3 rounded-xl border border-[#e8dfd2]/80 dark:border-stone-700/60 font-medium">
+              <ShieldCheck className="h-4 w-4 text-[#7c2d12] dark:text-amber-300 shrink-0" />
+              <span>支持多渠道身份互通关联 · 全端安全同步</span>
             </div>
 
             <DownloadCenterButton
@@ -1492,8 +1485,30 @@ export default function Login({
           </div>
         )}
 
-        <div className="border-t border-gray-100 pt-4 text-center text-[11px] text-gray-400">
-          <span>欲衡阁私密阅读专栏 · 全端安全身份认证</span>
+        <div className="border-t border-[#e8dfd2] dark:border-stone-800 pt-4 text-center text-[11px] text-stone-500 dark:text-stone-400 space-y-2">
+          <div className="flex flex-wrap items-center justify-center gap-x-1.5 gap-y-1 leading-relaxed">
+            <span>登录或注册即代表您已阅读并同意</span>
+            <button
+              type="button"
+              onClick={() => onNavigate('terms')}
+              className="font-bold text-[#7c2d12] dark:text-amber-300 hover:underline cursor-pointer"
+              id="auth-terms-link"
+            >
+              《欲衡阁服务条款》
+            </button>
+            <span>与</span>
+            <button
+              type="button"
+              onClick={() => onNavigate('privacy')}
+              className="font-bold text-[#7c2d12] dark:text-amber-300 hover:underline cursor-pointer"
+              id="auth-privacy-link"
+            >
+              《欲衡阁隐私政策》
+            </button>
+          </div>
+          <p className="text-[10px] text-stone-400 dark:text-stone-500">
+            欲衡阁私密阅读与创作社区 · 全端安全身份认证
+          </p>
         </div>
       </motion.div>
 

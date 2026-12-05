@@ -3,6 +3,13 @@ import { AppUser } from '../types';
 import { Search, Sparkles, Clock, ChevronRight } from 'lucide-react';
 import { getCachedAuthorsDirectory } from '../utils/dataCache';
 import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/cloudinary';
+import {
+  getAuthorTagMeta,
+  isR18AuthorTag,
+  isR18FilterEnabledForUser,
+  normalizeAuthorTag,
+} from '../utils/ageCompliance';
+import { AuthorNoteCard } from './AuthorNoteCard';
 
 interface AuthorDirectoryProps {
   currentUser: AppUser | null;
@@ -10,52 +17,87 @@ interface AuthorDirectoryProps {
 }
 
 type LevelFilter = 'all' | 'owner' | 'vip' | 'signed' | 'normal';
+type TagFilter = 'all' | 'all_ages' | 'r18';
 
 export default function AuthorDirectory({ currentUser, onSelectAuthor }: AuthorDirectoryProps) {
   const [authors, setAuthors] = useState<AppUser[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [levelFilter, setLevelFilter] = useState<LevelFilter>('all');
+  const [tagFilter, setTagFilter] = useState<TagFilter>('all');
+  const filterR18Active = isR18FilterEnabledForUser(currentUser);
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    getCachedAuthorsDirectory()
-      .then((usersList) => {
-        if (!cancelled) {
-          setAuthors(usersList);
-        }
-      })
-      .catch((err) => {
-        console.error("Error fetching authors list:", err);
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false);
-        }
-      });
+    const loadAuthors = (forceRefresh = false) => {
+      if (!forceRefresh) setLoading(true);
+      getCachedAuthorsDirectory(forceRefresh)
+        .then((usersList) => {
+          if (!cancelled) {
+            setAuthors(usersList);
+          }
+        })
+        .catch((err) => {
+          console.error("Error fetching authors list:", err);
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setLoading(false);
+          }
+        });
+    };
+
+    loadAuthors(false);
+
+    const handleUserUpdated = () => {
+      loadAuthors(true);
+    };
+    window.addEventListener('yuhengge:user-updated', handleUserUpdated);
+
     return () => {
       cancelled = true;
+      window.removeEventListener('yuhengge:user-updated', handleUserUpdated);
     };
   }, []);
 
-  // Filter list based on search and level selection
-  const filteredAuthors = authors.filter((author) => {
-    const matchesSearch = author.username.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                          (author.updatePlan && author.updatePlan.toLowerCase().includes(searchQuery.toLowerCase()));
-    
-    if (levelFilter === 'all') return matchesSearch;
-    if (levelFilter === 'owner') return matchesSearch && author.role === 'owner';
-    return matchesSearch && author.role === 'author' && (author.level || 'normal') === levelFilter;
+  useEffect(() => {
+    if (filterR18Active && tagFilter === 'r18') {
+      setTagFilter('all');
+    }
+  }, [filterR18Active, tagFilter]);
+
+  const activeAuthors = authors.filter((a) => !a.isDeactivated && a.status !== 'deactivated');
+  const visibleAuthors = filterR18Active
+    ? activeAuthors.filter((a) => !isR18AuthorTag(a))
+    : activeAuthors;
+
+  // Filter list based on search, level, and author classification tag
+  const filteredAuthors = visibleAuthors.filter((author) => {
+    const q = searchQuery.trim().toLowerCase();
+    const matchesSearch =
+      !q ||
+      author.username.toLowerCase().includes(q) ||
+      Boolean(author.updatePlan && author.updatePlan.toLowerCase().includes(q)) ||
+      Boolean(author.authorSchedule && author.authorSchedule.toLowerCase().includes(q));
+
+    if (!matchesSearch) return false;
+
+    if (tagFilter !== 'all' && normalizeAuthorTag(author.authorTag) !== tagFilter) {
+      return false;
+    }
+
+    if (levelFilter === 'all') return true;
+    if (levelFilter === 'owner') return author.role === 'owner';
+    return author.role === 'author' && (author.level || 'normal') === levelFilter;
   });
 
-  // Calculate quick summary metrics
+  // Calculate quick summary metrics based on visible creators only
   const counts = {
-    all: authors.length,
-    owner: authors.filter(a => a.role === 'owner').length,
-    vip: authors.filter(a => a.role === 'author' && a.level === 'vip').length,
-    signed: authors.filter(a => a.role === 'author' && a.level === 'signed').length,
-    normal: authors.filter(a => a.role === 'author' && (a.level || 'normal') === 'normal').length,
+    all: visibleAuthors.length,
+    owner: visibleAuthors.filter(a => a.role === 'owner').length,
+    vip: visibleAuthors.filter(a => a.role === 'author' && a.level === 'vip').length,
+    signed: visibleAuthors.filter(a => a.role === 'author' && a.level === 'signed').length,
+    normal: visibleAuthors.filter(a => a.role === 'author' && (a.level || 'normal') === 'normal').length,
   };
 
   return (
@@ -124,6 +166,38 @@ export default function AuthorDirectory({ currentUser, onSelectAuthor }: AuthorD
               );
             })}
           </div>
+        </div>
+
+        {/* Author Classification Tag Filter */}
+        <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-gray-100/80">
+          <span className="text-[11px] font-bold text-gray-400 mr-1">创作倾向筛选：</span>
+          {(
+            [
+              { id: 'all', label: '全部标签' },
+              { id: 'all_ages', label: '全年龄向' },
+              ...(!filterR18Active ? ([{ id: 'r18', label: 'R18 向' }] as const) : []),
+            ] as const
+          ).map((item) => {
+            const active = tagFilter === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTagFilter(item.id)}
+                className={`px-3 py-1 rounded-xl text-[11px] font-bold border transition-all cursor-pointer ${
+                  active
+                    ? item.id === 'r18'
+                      ? 'bg-rose-600 border-rose-700 text-white shadow-xs'
+                      : item.id === 'all_ages'
+                        ? 'bg-emerald-600 border-emerald-700 text-white shadow-xs'
+                        : 'bg-stone-900 border-stone-900 text-white shadow-xs'
+                    : 'bg-gray-50 border-gray-200 text-gray-600 hover:bg-gray-100'
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -197,6 +271,8 @@ export default function AuthorDirectory({ currentUser, onSelectAuthor }: AuthorD
               }
             }
 
+            const tagMeta = getAuthorTagMeta(author.authorTag);
+
             return (
               <div key={author.uid} className={cardClass}>
                 {sparklesElement}
@@ -219,6 +295,12 @@ export default function AuthorDirectory({ currentUser, onSelectAuthor }: AuthorD
                     <div className="flex flex-wrap items-center gap-2">
                       <h4 className={nameClass}>{author.username}</h4>
                       {roleBadge}
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded-md text-[9px] font-bold shrink-0 ${tagMeta.badgeClass}`}
+                        title={tagMeta.description}
+                      >
+                        {tagMeta.label}
+                      </span>
                     </div>
                     
                     <p className={`text-[10px] font-medium flex items-center gap-1 ${
@@ -230,19 +312,17 @@ export default function AuthorDirectory({ currentUser, onSelectAuthor }: AuthorD
                   </div>
                 </div>
 
-                {/* Update Plan or Bios section */}
-                <div className="my-5 pt-4 border-t border-gray-150/10 min-h-[44px] text-left">
-                  <p className={`text-[11px] leading-relaxed line-clamp-2 ${
-                    isOwner ? 'text-purple-200/70' : 'text-gray-500'
-                  }`}>
-                    {author.updatePlan ? (
-                      <span className="font-semibold text-indigo-555">
-                        🗓️ 连载计划: {author.updatePlan}
-                      </span>
-                    ) : (
-                      <span className="italic">✍️ 暂无连载声明。点击下方查看该作者主页发表的文章作品吧。</span>
-                    )}
-                  </p>
+                {/* Author Note Card */}
+                <div className="my-5 text-left">
+                  <AuthorNoteCard
+                    compact
+                    authorName={author.username}
+                    authorTag={author.authorTag}
+                    authorSchedule={author.authorSchedule}
+                    updatePlan={author.updatePlan}
+                    theme={author.authorNoteTheme}
+                    emptyFallback="暂无作者的话，点击下方查看该作者主页发表的作品吧。"
+                  />
                 </div>
 
                 {/* Footer Buttons CTA */}

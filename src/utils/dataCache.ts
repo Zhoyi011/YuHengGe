@@ -342,12 +342,31 @@ export function setCachedAuthorSeries(authorId: string, seriesList: Series[]): v
   });
 }
 
+export function invalidateAuthorsDirectoryCache(): void {
+  memoryCache.delete('authors_directory');
+  memoryCache.delete('r18_author_ids');
+}
+
 export function invalidateAuthorDataCache(authorId: string): void {
   if (!authorId) return;
   memoryCache.delete(`author_posts_${authorId}`);
   memoryCache.delete(`author_all_posts_${authorId}`);
   memoryCache.delete(`author_series_${authorId}`);
   memoryCache.delete(`author_profile_${authorId}`);
+  userProfileCache.delete(authorId);
+  invalidateAuthorsDirectoryCache();
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('yuhengge:user-updated', (event: Event) => {
+    const customEvent = event as CustomEvent<{ uid?: string; patch?: Partial<AppUser> }>;
+    const updatedUid = customEvent?.detail?.uid;
+    if (updatedUid) {
+      memoryCache.delete(`author_profile_${updatedUid}`);
+      userProfileCache.delete(updatedUid);
+    }
+    invalidateAuthorsDirectoryCache();
+  });
 }
 
 export async function getCachedSeriesChapters(seriesId: string, forceRefresh = false): Promise<Post[]> {
@@ -415,6 +434,39 @@ export async function getCachedAuthorsDirectory(forceRefresh = false): Promise<A
 
     memoryCache.set(cacheKey, { data: usersList, expiresAt: Date.now() + DEFAULT_TTL_MS });
     return usersList;
+  });
+}
+
+export function getCachedR18AuthorIdsSync(): string[] | null {
+  const now = Date.now();
+  const cachedIds = memoryCache.get('r18_author_ids');
+  if (cachedIds && cachedIds.expiresAt > now) {
+    return cachedIds.data as string[];
+  }
+  return null;
+}
+
+export async function getCachedR18AuthorIds(forceRefresh = false): Promise<string[]> {
+  const cacheKey = 'r18_author_ids';
+  const now = Date.now();
+  const cached = memoryCache.get(cacheKey);
+  if (!forceRefresh && cached && cached.expiresAt > now) {
+    return cached.data as string[];
+  }
+
+  return dedupeInFlight(cacheKey, async () => {
+    const ids = new Set<string>(await supabaseDb.getR18AuthorIds());
+    const dirCached = memoryCache.get('authors_directory');
+    if (dirCached && dirCached.expiresAt > Date.now()) {
+      for (const u of dirCached.data as AppUser[]) {
+        if (u.authorTag === 'r18') {
+          ids.add(u.uid);
+        }
+      }
+    }
+    const list = Array.from(ids);
+    memoryCache.set(cacheKey, { data: list, expiresAt: Date.now() + DEFAULT_TTL_MS });
+    return list;
   });
 }
 

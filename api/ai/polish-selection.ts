@@ -1,5 +1,6 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import { applyApiCors, parseRequestBody, setApiCorsHeaders, type ApiRequest, type ApiResponse } from "../_cors";
+import { generateContentWithModelDegradation } from "../_geminiFallback";
 
 export default async function handler(req: ApiRequest, res: ApiResponse) {
   if (applyApiCors(req, res)) return;
@@ -72,8 +73,7 @@ ${safeFullContent || cleanSelected}
 2. 三条建议应体现不同但都贴合全文文风的思路（例如：一条贴近原意微调得更妥帖自然，一条强化动作/神态/氛围细节或文字凝练度，一条富有文学意象与情绪余韵），避免千篇一律。
 3. 如果选中文本仅是单个词、短语或半句，replacement 也请保持相应体量或句式协调，切勿无故扩写成整段。`;
 
-    const response = await ai.models.generateContent({
-      model: "gemini-4-hydrogen",
+    const { response, modelUsed } = await generateContentWithModelDegradation(ai, {
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -114,7 +114,7 @@ ${safeFullContent || cleanSelected}
       return res.status(502).json({ error: "未能解析出可用的润色建议，请重试。" });
     }
 
-    return res.status(200).json({ suggestions });
+    return res.status(200).json({ suggestions, modelUsed });
   } catch (error: any) {
     setApiCorsHeaders(req, res);
     console.error("Vercel AI Polish Selection Error:", error);

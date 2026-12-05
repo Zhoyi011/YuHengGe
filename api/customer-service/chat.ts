@@ -1,5 +1,6 @@
 import { GoogleGenAI } from "@google/genai";
 import { applyApiCors, parseRequestBody, setApiCorsHeaders, type ApiRequest, type ApiResponse } from "../_cors";
+import { generateContentWithModelDegradation } from "../_geminiFallback";
 
 const CUSTOMER_SERVICE_SYSTEM_PROMPT = `你是一个专门为《私密阅读专栏》平台提供用户服务的AI智能助手（智能在线客服）。
 本平台是一个提供精品、小众高质量专栏内容订阅、打卡、书架管理和作者发文互动的专业阅读空间。
@@ -71,8 +72,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       },
     });
 
-    const response = await ai.models.generateContent({
-      model: "gemini-3.5-flash",
+    const { response, modelUsed } = await generateContentWithModelDegradation(ai, {
       contents,
       config: {
         systemInstruction: CUSTOMER_SERVICE_SYSTEM_PROMPT,
@@ -81,7 +81,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     });
 
     const botText = response.text || "客服助手暂时无法回应，请重试或前往私信联系创办者。";
-    return res.status(200).json({ text: botText });
+    return res.status(200).json({ text: botText, modelUsed });
   } catch (error: any) {
     setApiCorsHeaders(req, res);
     console.error("Vercel Customer Service API Error:", error);

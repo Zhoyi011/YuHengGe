@@ -1,4 +1,4 @@
-import type { AuthorNoteTheme, AuthorTagType } from '../utils/ageCompliance';
+import type { AuthorNoteTheme, AuthorTagType } from './utils/ageCompliance';
 
 export type { AuthorNoteTheme, AuthorTagType };
 

@@ -33,7 +33,7 @@ import Write from './components/Write';
 import PostDetail from './components/PostDetail';
 import Admin from './components/Admin';
 import Profile from './components/Profile';
-import Settings from './components/Settings';
+import Settings, { SettingsSectionKey } from './components/Settings';
 import Onboarding from './components/Onboarding';
 import Bookshelf from './components/Bookshelf';
 import Messages from './components/Messages';
@@ -43,6 +43,7 @@ import BossKeyOverlay from './components/BossKeyOverlay';
 import DownloadCenterButton from './components/DownloadCenterButton';
 import DownloadCenterModal from './components/DownloadCenterModal';
 import ChangelogModal from './components/ChangelogModal';
+import LegalPages from './components/LegalPages';
 import ToastHost from './components/ToastHost';
 import { motion, AnimatePresence, MotionConfig } from 'motion/react';
 import { BookOpen, User, Shield, Compass, LogOut, Settings as SettingsIcon, Loader2, Bell, BellRing, Heart, UserPlus, Check, Trash2, Bookmark, MessageSquare, ShieldAlert, ShieldCheck, Menu, X, PenTool, Headphones, ExternalLink, History } from 'lucide-react';
@@ -58,6 +59,20 @@ import {
   markQuotaPaused,
 } from './utils/dataCache';
 import { mongoClient } from './lib/mongoClient';
+import { isMinorFromBirthday } from './utils/ageCompliance';
+
+function applyMinorComplianceToUser(profile: AppUser): AppUser {
+  if (!isMinorFromBirthday(profile.birthday)) return profile;
+  return {
+    ...profile,
+    filterR18: true,
+    autoBlurR18: true,
+  };
+}
+
+function isDeactivatedRecord(profile?: Partial<AppUser> | null): boolean {
+  return Boolean(profile && (profile.isDeactivated || profile.status === 'deactivated'));
+}
 
 const SUPABASE_PROJECT_REF = (() => {
   try {
@@ -227,7 +242,9 @@ function parseLocationTarget(): ParsedLocationTarget {
       single === 'customer-service' ||
       single === 'profile' ||
       single === 'settings' ||
-      single === 'admin'
+      single === 'admin' ||
+      single === 'terms' ||
+      single === 'privacy'
     ) {
       return { kind: 'static-route', route: single };
     }
@@ -247,6 +264,8 @@ function resolveUrlPathForSnapshot(snapshot: AppNavSnapshot): string | null {
     profile: '/profile',
     admin: '/admin',
     settings: '/settings',
+    terms: '/terms',
+    privacy: '/privacy',
   };
 
   let routePath: string | null = null;
@@ -274,11 +293,11 @@ export default function App() {
       const stored = safeLocalStorage.getItem('secret_reading_offline_user');
       if (!stored) return null;
       const parsed = JSON.parse(stored) as AppUser;
-      if (extractBanStatusFromRecord(parsed).isBanned) {
+      if (extractBanStatusFromRecord(parsed).isBanned || isDeactivatedRecord(parsed)) {
         safeLocalStorage.removeItem('secret_reading_offline_user');
         return null;
       }
-      return parsed;
+      return applyMinorComplianceToUser(parsed);
     } catch {
       return null;
     }
@@ -340,6 +359,12 @@ export default function App() {
   const [showDownloadModal, setShowDownloadModal] = useState(false);
   const [showChangelogModal, setShowChangelogModal] = useState(false);
   const [activePostMeta, setActivePostMeta] = useState<{ id: string; isR18?: boolean } | null>(null);
+  const [settingsInitialSection, setSettingsInitialSection] = useState<SettingsSectionKey>('basic');
+
+  const openSettingsAtSection = React.useCallback((section: SettingsSectionKey = 'basic') => {
+    setSettingsInitialSection(section);
+    setRoute('settings');
+  }, []);
 
   const [subscriptionsPaused, setSubscriptionsPaused] = useState<boolean>(() =>
     typeof navigator !== 'undefined' && navigator.onLine === false
@@ -560,6 +585,17 @@ export default function App() {
     }
   }, [user]);
 
+  // Enforce minor R18 protection lock whenever hydrated user profile belongs to a minor
+  useEffect(() => {
+    if (!user || !isMinorFromBirthday(user.birthday)) return;
+    if (!getAutoBlurR18()) {
+      setAutoBlurR18(true);
+    }
+    if (user.filterR18 !== true || user.autoBlurR18 !== true) {
+      setUser((prev) => (prev ? applyMinorComplianceToUser(prev) : prev));
+    }
+  }, [user?.uid, user?.birthday, user?.filterR18, user?.autoBlurR18]);
+
   // Keep user state in sync when Onboarding, Settings, or Profile updates the profile row
   useEffect(() => {
     const handleUserUpdated = (e: Event) => {
@@ -567,7 +603,8 @@ export default function App() {
       if (!detail || !detail.uid || !detail.patch) return;
       setUser((prev) => {
         if (!prev || prev.uid !== detail.uid) return prev;
-        const merged = { ...prev, ...detail.patch };
+        const merged = applyMinorComplianceToUser({ ...prev, ...detail.patch });
+        if (isDeactivatedRecord(merged)) return null;
         if (typeof merged.autoBlurR18 === 'boolean' && getAutoBlurR18() !== merged.autoBlurR18) {
           setAutoBlurR18(merged.autoBlurR18);
         }
@@ -812,13 +849,19 @@ export default function App() {
         const target = parseLocationTarget();
         if (target?.kind === 'short-post') {
           setRoute('post-detail');
+        } else if (target?.kind === 'static-route' && (target.route === 'terms' || target.route === 'privacy')) {
+          setRoute(target.route);
         } else if (target?.kind === 'user-profile') {
           safeSessionStorage.setItem('pending_redirect_user_id', target.userId);
           setRoute('login');
         } else if (routeRef.current === 'author-profile' && selectedAuthorIdRef.current) {
           safeSessionStorage.setItem('pending_redirect_user_id', selectedAuthorIdRef.current);
           setRoute('login');
-        } else if (routeRef.current !== 'register') {
+        } else if (
+          routeRef.current !== 'register' &&
+          routeRef.current !== 'terms' &&
+          routeRef.current !== 'privacy'
+        ) {
           setRoute('login');
         }
         setAuthLoading(false);
@@ -845,7 +888,7 @@ export default function App() {
 
         if (cachedUser) {
           const cachedBan = extractBanStatusFromRecord(cachedUser);
-          if (cachedBan.isBanned) {
+          if (cachedBan.isBanned || isDeactivatedRecord(cachedUser)) {
             void forceSignOutAndClearLocalSession();
             pendingSafeModeRef.current = null;
             debouncedSyncSafeMode.cancel();
@@ -864,16 +907,20 @@ export default function App() {
             setIsPasswordRecovery(false);
             setProfileLoading(false);
             setAuthLoading(false);
-            setBanNotice({
-              message: buildBannedMessage(
-                '该账号或其关联邮箱已被封禁，无法登录',
-                cachedBan.reason,
-                cachedBan.bannedUntil
-              ),
-              reason: cachedBan.reason || undefined,
-              bannedUntil: cachedBan.bannedUntil ?? null,
-              email: cachedUser.email || nextEmail || undefined,
-            });
+            if (cachedBan.isBanned) {
+              setBanNotice({
+                message: buildBannedMessage(
+                  '该账号或其关联邮箱已被封禁，无法登录',
+                  cachedBan.reason,
+                  cachedBan.bannedUntil
+                ),
+                reason: cachedBan.reason || undefined,
+                bannedUntil: cachedBan.bannedUntil ?? null,
+                email: cachedUser.email || nextEmail || undefined,
+              });
+            } else {
+              setBanNotice(null);
+            }
             setRoute('login');
             return;
           }
@@ -882,9 +929,10 @@ export default function App() {
         const isOnAuthRoute = routeRef.current === 'login' || routeRef.current === 'register';
 
         if (cachedUser && !isOnAuthRoute) {
-          localCacheRef.current.userProfiles[nextAuthUser.id] = cachedUser;
-          localCacheRef.current.userProfiles[cachedUser.uid] = cachedUser;
-          setUser((prev) => (prev && isDeepEqual(prev, cachedUser) ? prev : cachedUser));
+          const compliantCachedUser = applyMinorComplianceToUser(cachedUser);
+          localCacheRef.current.userProfiles[nextAuthUser.id] = compliantCachedUser;
+          localCacheRef.current.userProfiles[compliantCachedUser.uid] = compliantCachedUser;
+          setUser((prev) => (prev && isDeepEqual(prev, compliantCachedUser) ? prev : compliantCachedUser));
           setProfileLoading(false);
           setAuthLoading(false);
         } else if (!isOnAuthRoute) {
@@ -929,10 +977,34 @@ export default function App() {
           href.includes('error_description=');
 
         if (hasOAuthParams) {
+          let exchangedInPopup = false;
+          let oauthErrorMsg: string | null = null;
           try {
-            await exchangeOAuthCallbackUrl(href);
-          } catch (oauthErr) {
+            const exchangedSession = await exchangeOAuthCallbackUrl(href);
+            exchangedInPopup = Boolean(exchangedSession);
+          } catch (oauthErr: any) {
             console.warn('OAuth URL callback exchange failed:', oauthErr);
+            if (href.includes('error_description=') || href.includes('error=')) {
+              oauthErrorMsg = String(oauthErr?.message || 'OAuth 授权失败');
+            }
+          }
+
+          // Notify opener window if this window is an OAuth popup BEFORE stripping params / closing
+          const oauthMessagePayload = {
+            type: 'supabase-oauth-complete',
+            exchanged: exchangedInPopup,
+            callbackUrl: exchangedInPopup ? undefined : href,
+            error: oauthErrorMsg,
+          };
+
+          try {
+            if (typeof BroadcastChannel !== 'undefined') {
+              const ch = new BroadcastChannel('yuhengge-oauth');
+              ch.postMessage(oauthMessagePayload);
+              ch.close();
+            }
+          } catch {
+            // ignore
           }
 
           // Clean OAuth parameters from address bar
@@ -943,23 +1015,13 @@ export default function App() {
             // ignore
           }
 
-          // Notify opener window if this window is an OAuth popup
-          try {
-            if (typeof BroadcastChannel !== 'undefined') {
-              const ch = new BroadcastChannel('yuhengge-oauth');
-              ch.postMessage({ type: 'supabase-oauth-complete' });
-              ch.close();
-            }
-          } catch {
-            // ignore
-          }
           if (window.opener && !window.opener.closed) {
             try {
-              window.opener.postMessage({ type: 'supabase-oauth-complete' }, window.location.origin);
+              window.opener.postMessage(oauthMessagePayload, window.location.origin);
             } catch {
               // ignore
             }
-            if (window.name === 'supabase_google_oauth') {
+            if (window.name === 'supabase_oauth_popup' || window.name === 'supabase_google_oauth') {
               window.close();
             }
           }
@@ -1044,13 +1106,42 @@ export default function App() {
 
     const fetchOrClaimProfile = async () => {
       try {
-        const nextUser = await runCachedQuery(
+        const rawUser = await runCachedQuery(
           `user_profile_${uid}`,
           { table: 'users', uid },
           async () => await verifyAndClaimAuthenticatedProfile(authUser),
           { ttlMs: 5 * 60 * 1000, forceRefresh: true }
         );
         if (disposed) return;
+
+        if (isDeactivatedRecord(rawUser)) {
+          void forceSignOutAndClearLocalSession();
+          pendingSafeModeRef.current = null;
+          debouncedSyncSafeMode.cancel();
+          resetConnectionManager();
+          clearClientDataCache();
+          localCacheRef.current = {
+            userProfiles: {},
+            notificationsByUid: {},
+            notifiedIds: new Set<string>(),
+          };
+          queryCacheRef.current = {};
+          setNotifications([]);
+          activeAuthUidRef.current = null;
+          setUser(null);
+          setAuthUser(null);
+          setIsPasswordRecovery(false);
+          setProfileLoading(false);
+          setAuthLoading(false);
+          setBackendError(null);
+          setBanNotice(null);
+          replaceNextSyncRef.current = true;
+          setRoute('login');
+          showAppToast('该账号已永久注销，无法再继续使用，如需访问请注册新账号。', 'warning');
+          return;
+        }
+
+        const nextUser = applyMinorComplianceToUser(rawUser);
 
         connectionManagerRef.current.retryCount = 0;
         setBanNotice(null);
@@ -1074,9 +1165,17 @@ export default function App() {
 
         // Skip auto-navigation if user is actively setting a new password in recovery mode
         if (!isPasswordRecoveryRef.current) {
+          const postOAuthSettingsSection = safeSessionStorage.getItem('yuhengge_post_oauth_settings_section');
           const pendingShortId = safeSessionStorage.getItem('pending_redirect_short_id');
           const pendingUserId = safeSessionStorage.getItem('pending_redirect_user_id');
-          if (pendingShortId && /^\d{6}$/.test(pendingShortId)) {
+          if (postOAuthSettingsSection) {
+            safeSessionStorage.removeItem('yuhengge_post_oauth_settings_section');
+            setSettingsInitialSection(
+              postOAuthSettingsSection === 'security' ? 'security' : 'basic'
+            );
+            setRoute('settings');
+            showAppToast('第三方身份关联状态已同步更新。', 'success');
+          } else if (pendingShortId && /^\d{6}$/.test(pendingShortId)) {
             safeSessionStorage.removeItem('pending_redirect_short_id');
             runCachedQuery(
               `post_shortId_${pendingShortId}`,
@@ -1777,12 +1876,72 @@ export default function App() {
     window.location.reload();
   };
 
-  const handleAuthSuccess = (verifiedProfile?: AppUser) => {
-    if (verifiedProfile && !extractBanStatusFromRecord(verifiedProfile).isBanned) {
-      if (verifiedProfile.uid) {
-        localCacheRef.current.userProfiles[verifiedProfile.uid] = verifiedProfile;
+  const handleAccountDeactivated = React.useCallback(async () => {
+    pendingSafeModeRef.current = null;
+    debouncedSyncSafeMode.cancel();
+    resetConnectionManager();
+    activeAuthUidRef.current = null;
+    setShowLogoutDialog(false);
+    setIsMobileMenuOpen(false);
+    setShowNotifications(false);
+
+    try {
+      await forceSignOutAndClearLocalSession();
+    } catch {
+      // Ignore sign-out errors during post-deactivation cleanup
+    }
+
+    clearClientDataCache();
+    localCacheRef.current = {
+      userProfiles: {},
+      notificationsByUid: {},
+      notifiedIds: new Set<string>(),
+    };
+    queryCacheRef.current = {};
+    setNotifications([]);
+    setUser(null);
+    setAuthUser(null);
+    setSelectedPostId(null);
+    setSelectedAuthorId(null);
+    setEditingPostId(null);
+    setActiveMessageUserId(null);
+    setIsPasswordRecovery(false);
+    setBanNotice(null);
+
+    try {
+      safeLocalStorage.clear();
+      safeSessionStorage.clear();
+    } catch {
+      // ignore storage errors
+    }
+
+    try {
+      if (window.indexedDB && typeof window.indexedDB.databases === 'function') {
+        const dbs = await window.indexedDB.databases();
+        for (const dbInfo of dbs) {
+          if (dbInfo.name) {
+            window.indexedDB.deleteDatabase(dbInfo.name);
+          }
+        }
       }
-      setUser(verifiedProfile);
+    } catch {
+      // ignore IndexedDB cleanup errors
+    }
+
+    replaceNextSyncRef.current = true;
+    setAuthLoading(false);
+    setProfileLoading(false);
+    setRoute('login');
+    showAppToast('您的账号已永久注销，感谢曾与欲衡阁同行。', 'info');
+  }, [debouncedSyncSafeMode, resetConnectionManager]);
+
+  const handleAuthSuccess = (verifiedProfile?: AppUser) => {
+    if (verifiedProfile && !extractBanStatusFromRecord(verifiedProfile).isBanned && !isDeactivatedRecord(verifiedProfile)) {
+      const compliantProfile = applyMinorComplianceToUser(verifiedProfile);
+      if (compliantProfile.uid) {
+        localCacheRef.current.userProfiles[compliantProfile.uid] = compliantProfile;
+      }
+      setUser(compliantProfile);
       setProfileLoading(false);
       setAuthLoading(false);
       setBanNotice(null);
@@ -1919,7 +2078,7 @@ export default function App() {
                     uid: authUser?.id || 'mock-admin-uid',
                     email: emailVal,
                     username: String(meta.full_name || meta.name || '特邀体验官 (本地沙盒)'),
-                    birthday: '2026-06-22',
+                    birthday: '2000-01-01',
                     avatar: String(meta.avatar_url || meta.picture || DEFAULT_AVATAR_URL),
                     role: isBootstrapOwnerEmail(emailVal) ? 'owner' : 'reader',
                     createdAt: new Date().toISOString(),
@@ -2015,6 +2174,17 @@ export default function App() {
             setIsPasswordRecovery(false);
             setRoute('home');
           }}
+        />
+      );
+    }
+
+    if (route === 'terms' || route === 'privacy') {
+      return (
+        <LegalPages
+          docType={route}
+          onSwitchDoc={(nextDoc) => setRoute(nextDoc)}
+          onBack={() => handleNavigateBack(authUser ? 'home' : 'login')}
+          isAuthenticated={Boolean(authUser)}
         />
       );
     }
@@ -2135,15 +2305,19 @@ export default function App() {
             onEditPost={handleEditPost}
             onSelectAuthor={handleSelectAuthor}
             onBack={() => handleNavigateBack('home')}
+            onOpenSettings={openSettingsAtSection}
           />
         );
       case 'settings':
         return (
           <Settings
             user={user}
+            initialSection={settingsInitialSection}
             onBack={() => handleNavigateBack('home')}
             onOpenDownloads={() => setShowDownloadModal(true)}
             onOpenChangelog={() => setShowChangelogModal(true)}
+            onAccountDeactivated={handleAccountDeactivated}
+            onOpenLegalDoc={(doc) => setRoute(doc)}
           />
         );
       case 'bookshelf':
@@ -2164,12 +2338,24 @@ export default function App() {
             onBack={() => handleNavigateBack('home')}
           />
         );
+      case 'terms':
+      case 'privacy':
+        return (
+          <LegalPages
+            docType={route}
+            onSwitchDoc={(nextDoc) => setRoute(nextDoc)}
+            onBack={() => handleNavigateBack('home')}
+            isAuthenticated={Boolean(authUser)}
+          />
+        );
       default:
         return <Home user={user} onNavigate={setRoute} onSelectPost={handleSelectPost} onSelectAuthor={handleSelectAuthor} queryWithCache={runCachedQuery} />;
     }
   };
 
+  const isLegalPage = route === 'terms' || route === 'privacy';
   const isAuthPage =
+    isLegalPage ||
     route === 'login' ||
     route === 'register' ||
     (isPasswordRecovery && Boolean(authUser)) ||
@@ -2474,7 +2660,7 @@ export default function App() {
               </div>
 
               <button
-                onClick={() => setRoute('settings')}
+                onClick={() => openSettingsAtSection('basic')}
                 title="个人资料设置"
                 className={`hidden lg:inline-flex p-2 rounded-xl transition-all cursor-pointer ${route === 'settings' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-400 hover:text-gray-600 hover:bg-gray-50'}`}
               >
@@ -2485,7 +2671,7 @@ export default function App() {
 
               <button
                 onClick={() => setShowLogoutDialog(true)}
-                title="登出当前账户"
+                title="退出当前账号"
                 className="hidden lg:inline-flex p-2 rounded-xl text-gray-400 hover:text-rose-600 hover:bg-rose-50 transition-all cursor-pointer"
                 id="logout-button-nav"
               >
@@ -2640,7 +2826,7 @@ export default function App() {
                   </button>
 
                   <button
-                    onClick={() => { setRoute('settings'); }}
+                    onClick={() => { openSettingsAtSection('basic'); }}
                     className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl text-xs font-bold transition-all cursor-pointer ${route === 'settings' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-600 hover:bg-gray-50'}`}
                   >
                     <SettingsIcon className="h-4.5 w-4.5" />
@@ -2652,7 +2838,7 @@ export default function App() {
                     className="w-full flex items-center gap-3 px-4 py-3 rounded-xl text-xs font-bold text-rose-600 hover:bg-rose-50/50 transition-all cursor-pointer text-left"
                   >
                     <LogOut className="h-4.5 w-4.5" />
-                    <span>安全注销账户</span>
+                    <span>退出当前账号</span>
                   </button>
                 </div>
 
@@ -2729,7 +2915,13 @@ export default function App() {
                 <span>GitHub Releases</span>
                 <ExternalLink className="h-3 w-3" />
               </button>
-              <button onClick={() => setRoute('settings')} className="hover:text-indigo-600 hover:underline cursor-pointer">
+              <button onClick={() => setRoute('terms')} className="hover:text-indigo-600 hover:underline cursor-pointer">
+                服务条款
+              </button>
+              <button onClick={() => setRoute('privacy')} className="hover:text-indigo-600 hover:underline cursor-pointer">
+                隐私政策
+              </button>
+              <button onClick={() => openSettingsAtSection('basic')} className="hover:text-indigo-600 hover:underline cursor-pointer">
                 个人资料设置
               </button>
             </div>
@@ -2737,7 +2929,7 @@ export default function App() {
         </footer>
       )}
 
-      {/* 安全注销确认模态框 */}
+      {/* 退出登录确认模态框 */}
       <AnimatePresence>
         {showLogoutDialog && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs" id="logout-confirm-modal">
@@ -2751,11 +2943,11 @@ export default function App() {
                 <div className="p-2.5 bg-rose-50 rounded-xl">
                   <LogOut className="h-6 w-6" />
                 </div>
-                <h3 className="text-lg font-bold text-gray-900">安全注销账号</h3>
+                <h3 className="text-lg font-bold text-gray-900">退出当前账号</h3>
               </div>
               
               <p className="text-sm text-gray-500 mb-6 leading-relaxed" id="logout-modal-desc">
-                您确定要安全退出当前阅读账号吗？此操作将妥善关闭当前的登录会话并跳转回至登录界面。
+                您确定要退出当前登录会话吗？此操作仅清除本机登录状态并跳转回登录界面，不会注销您的账号数据（如需永久销毁账号，请前往个人资料设置 → 账号安全）。
               </p>
               
               <div className="flex gap-3">
@@ -2774,7 +2966,7 @@ export default function App() {
                   className="flex-1 py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-semibold rounded-xl text-xs transition-all cursor-pointer shadow-sm shadow-rose-600/10"
                   id="confirm-logout-btn"
                 >
-                  确认登出
+                  确认退出
                 </button>
               </div>
             </motion.div>

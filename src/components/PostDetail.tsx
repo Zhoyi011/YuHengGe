@@ -7,6 +7,7 @@ import ShareCardModal from './ShareCardModal';
 import { bufferReadingMinute, flushReadingTime, calculateReaderLevel } from '../utils/readingTime';
 import {
   getCachedAuthorPosts,
+  getCachedAuthorProfile,
   getCachedHistoryProgress,
   getCachedIsFollowing,
   getCachedPostBookmarkState,
@@ -15,6 +16,8 @@ import {
   getCachedPostQuestions,
   getCachedPostReviews,
   getCachedPublishedPostsPool,
+  getCachedR18AuthorIds,
+  getCachedR18AuthorIdsSync,
   getCachedReadingMinutes,
   getCachedSeriesChapters,
   getCachedUserHistory,
@@ -37,7 +40,7 @@ import {
   upsertCachedUserBookmark,
   upsertCachedUserHistory,
 } from '../utils/dataCache';
-import { ArrowLeft, Heart, Calendar, User, Trash2, Edit, Loader2, Sparkles, AlertTriangle, CheckCircle, X, Copy, UserPlus, UserCheck, MessageSquare, Bookmark as BookmarkIcon, Check, AlertCircle, ChevronDown, Download, Star, BookOpen, Wifi, WifiOff, Smartphone, Cloud, Play, Pause, Square, Volume2, Headphones, Settings, ChevronRight, ChevronLeft, Award } from 'lucide-react';
+import { ArrowLeft, Heart, Calendar, User, Trash2, Edit, Loader2, Sparkles, AlertTriangle, CheckCircle, X, Copy, UserPlus, UserCheck, MessageSquare, Bookmark as BookmarkIcon, Check, AlertCircle, ChevronDown, Download, Star, BookOpen, Wifi, WifiOff, Smartphone, Cloud, Play, Pause, Square, Volume2, Headphones, Settings, ChevronRight, ChevronLeft, Award, ShieldAlert, Lock } from 'lucide-react';
 import ImageWrapper, { isSaveDataEnabled } from './ImageWrapper';
 import { safeLocalStorage } from '../utils/safeStorage';
 import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/cloudinary';
@@ -51,6 +54,13 @@ import { copyTextToClipboard } from '../utils/clipboard';
 import { motion, AnimatePresence } from 'motion/react';
 import { useR18Privacy } from '../utils/r18Privacy';
 import { useOverlayBackHandler } from '../utils/backNavigation';
+import {
+  getAuthorTagMeta,
+  isMinorFromBirthday,
+  isR18AuthorTag,
+  isR18FilterEnabledForUser,
+} from '../utils/ageCompliance';
+import { AuthorNoteCard } from './AuthorNoteCard';
 
 interface PostDetailProps {
   postId: string;
@@ -68,8 +78,30 @@ interface PostDetailProps {
 
 export default function PostDetail({ postId, user, onNavigate, onEditPost, onBack, onSelectPost, onStartChat, onSelectAuthor, isFocusMode = false, onToggleFocusMode, onPostLoaded }: PostDetailProps) {
   const [post, setPost] = useState<Post | null>(null);
+  const [postAuthorProfile, setPostAuthorProfile] = useState<AppUser | null>(null);
   const [loading, setLoading] = useState(true);
   const [totalReadingMinutes, setTotalReadingMinutes] = useState(0);
+
+  useEffect(() => {
+    const authorId = post?.authorId;
+    if (!authorId) {
+      setPostAuthorProfile(null);
+      return;
+    }
+    let cancelled = false;
+    getCachedAuthorProfile(authorId)
+      .then((profile) => {
+        if (!cancelled) {
+          setPostAuthorProfile(profile);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setPostAuthorProfile(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [post?.authorId]);
 
   // Fetch user reading time stats once per cache TTL (instead of permanent onSnapshot per post view)
   useEffect(() => {
@@ -1041,11 +1073,19 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
   };
 
   // Expanded state for R18 content
+  const isMinorLocked = isMinorFromBirthday(user?.birthday);
   const [isR18Expanded, setIsR18Expanded] = useState(false);
   const [showR18Warning, setShowR18Warning] = useState(false);
   const [dismissToday, setDismissToday] = useState(false);
   const [dismissPermanent, setDismissPermanent] = useState(false);
   const { safeModeEpoch } = useR18Privacy();
+
+  useEffect(() => {
+    if (isMinorLocked && post?.isR18) {
+      setIsR18Expanded(false);
+      setShowR18Warning(false);
+    }
+  }, [isMinorLocked, post?.isR18]);
 
   useEffect(() => {
     if (safeModeEpoch > 0 && post?.isR18) {
@@ -1123,7 +1163,20 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
 
   // Recommendations (raw pool cached once per post, R18 filtered synchronously in memory)
   const [recommendationPool, setRecommendationPool] = useState<Post[]>([]);
+  const [r18AuthorIds, setR18AuthorIds] = useState<string[]>(() => getCachedR18AuthorIdsSync() || []);
   const [loadingRecommendations, setLoadingRecommendations] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    getCachedR18AuthorIds()
+      .then((ids) => {
+        if (!cancelled) setR18AuthorIds(ids);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [post?.id]);
 
   // Reader Short Reviews (读后感) states
   const [shortReviews, setShortReviews] = useState<ShortReview[]>([]);
@@ -1285,13 +1338,18 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
           setPost(fullPost);
 
           if (fullPost.isR18) {
-            const warningNeeded = shouldShowR18Warning();
-            if (warningNeeded) {
-              setShowR18Warning(true);
+            if (isMinorFromBirthday(user?.birthday)) {
+              setShowR18Warning(false);
               setIsR18Expanded(false);
             } else {
-              setShowR18Warning(false);
-              setIsR18Expanded(true);
+              const warningNeeded = shouldShowR18Warning();
+              if (warningNeeded) {
+                setShowR18Warning(true);
+                setIsR18Expanded(false);
+              } else {
+                setShowR18Warning(false);
+                setIsR18Expanded(true);
+              }
             }
           }
 
@@ -1335,13 +1393,18 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
               const parsed = JSON.parse(cached) as Post;
               setPost(parsed);
               if (parsed.isR18) {
-                const warningNeeded = shouldShowR18Warning();
-                if (warningNeeded) {
-                  setShowR18Warning(true);
+                if (isMinorFromBirthday(user?.birthday)) {
+                  setShowR18Warning(false);
                   setIsR18Expanded(false);
                 } else {
-                  setShowR18Warning(false);
-                  setIsR18Expanded(true);
+                  const warningNeeded = shouldShowR18Warning();
+                  if (warningNeeded) {
+                    setShowR18Warning(true);
+                    setIsR18Expanded(false);
+                  } else {
+                    setShowR18Warning(false);
+                    setIsR18Expanded(true);
+                  }
                 }
               }
               setToastMessage({ type: 'success', text: '您当前处于离线状态，已为您加载本地缓存版本。' });
@@ -1359,13 +1422,18 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
             const parsed = JSON.parse(cached) as Post;
             setPost(parsed);
             if (parsed.isR18) {
-              const warningNeeded = shouldShowR18Warning();
-              if (warningNeeded) {
-                setShowR18Warning(true);
+              if (isMinorFromBirthday(user?.birthday)) {
+                setShowR18Warning(false);
                 setIsR18Expanded(false);
               } else {
-                setShowR18Warning(false);
-                setIsR18Expanded(true);
+                const warningNeeded = shouldShowR18Warning();
+                if (warningNeeded) {
+                  setShowR18Warning(true);
+                  setIsR18Expanded(false);
+                } else {
+                  setShowR18Warning(false);
+                  setIsR18Expanded(true);
+                }
               }
             }
             setToastMessage({ type: 'success', text: '网络连接受限，已为您加载已下载的离线版本。' });
@@ -1532,10 +1600,11 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
       };
     }
 
-    const filterR18Active = user?.filterR18 !== false;
+    const filterR18Active = isR18FilterEnabledForUser(user);
+    const r18Set = new Set(r18AuthorIds);
     const eligiblePosts = recommendationPool.filter((p) => {
       if (p.id === post.id) return false;
-      if (filterR18Active && p.isR18) return false;
+      if (filterR18Active && (p.isR18 || r18Set.has(p.authorId))) return false;
       return true;
     });
 
@@ -1570,7 +1639,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
       guessYouLikePosts: guess,
       relatedPosts: eligiblePosts.slice(0, 3),
     };
-  }, [recommendationPool, post?.id, post?.authorId, post?.tags, user?.filterR18]);
+  }, [recommendationPool, r18AuthorIds, post?.id, post?.authorId, post?.tags, user?.filterR18, user?.birthday, isMinorLocked]);
 
   // Reader Short Reviews (读后感) cached fetch (bounded to 30)
   useEffect(() => {
@@ -2565,16 +2634,53 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
 
           <div className="flex flex-wrap items-center justify-between gap-4 text-xs text-gray-500 pt-2 pb-4 border-b border-gray-100/80">
             <div className="flex flex-wrap items-center gap-4">
-              <div
-                onClick={() => {
-                  if (onSelectAuthor) onSelectAuthor(post.authorId);
-                }}
-                className="flex items-center gap-1.5 text-gray-700 font-semibold hover:text-indigo-600 transition-colors cursor-pointer"
-                title="查看作者专栏主页"
-              >
-                <User className="h-4 w-4 text-indigo-600" />
-                <span>{post.authorName}</span>
-              </div>
+              {(() => {
+                const isAuthorDeactivated = Boolean(
+                  postAuthorProfile &&
+                    (postAuthorProfile.isDeactivated || postAuthorProfile.status === 'deactivated')
+                );
+                const authorDisplayName = isAuthorDeactivated
+                  ? '已注销用户'
+                  : (postAuthorProfile?.username || post.authorName);
+                const showCreatorTag = Boolean(
+                  postAuthorProfile &&
+                    !isAuthorDeactivated &&
+                    (postAuthorProfile.role === 'author' || postAuthorProfile.role === 'owner')
+                );
+                const authorTagMeta = showCreatorTag
+                  ? getAuthorTagMeta(postAuthorProfile?.authorTag)
+                  : null;
+
+                return (
+                  <>
+                    <div
+                      onClick={() => {
+                        if (onSelectAuthor) onSelectAuthor(post.authorId);
+                      }}
+                      className="flex items-center gap-1.5 text-gray-700 font-semibold hover:text-indigo-600 transition-colors cursor-pointer"
+                      title="查看作者专栏主页"
+                    >
+                      <User className="h-4 w-4 text-indigo-600" />
+                      <span>{authorDisplayName}</span>
+                    </div>
+
+                    {isAuthorDeactivated && (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-stone-100 text-stone-500 border border-stone-200">
+                        已注销
+                      </span>
+                    )}
+
+                    {authorTagMeta && (
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${authorTagMeta.badgeClass}`}
+                        title={authorTagMeta.description}
+                      >
+                        {authorTagMeta.label}
+                      </span>
+                    )}
+                  </>
+                );
+              })()}
 
               {/* Author Level Badge */}
               <div 
@@ -2652,13 +2758,14 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
           const primaryCover = post.coverImage || post.images?.[0] || '';
           const galleryImages = (post.images || []).filter((img) => img && img !== primaryCover);
           if (!primaryCover && galleryImages.length === 0) return null;
+          const hideR18Media = Boolean(post.isR18 && (!isR18Expanded || isMinorLocked));
 
           return (
             <div className="space-y-3">
               {primaryCover && (
                 <div
                   className={`max-w-2xl mx-auto w-full aspect-video rounded-2xl overflow-hidden border border-gray-100 bg-gray-50 shadow-2xs relative transition-all duration-500 ${
-                    ((post.isR18 && !isR18Expanded) || !user)
+                    (hideR18Media || !user)
                       ? 'filter blur-3xl saturate-0 scale-95 select-none pointer-events-none'
                       : ''
                   }`}
@@ -2667,14 +2774,14 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
                     src={primaryCover}
                     alt="Post Cover Banner"
                     width={800}
-                    isR18={Boolean(post.isR18 && isR18Expanded && user)}
+                    isR18={Boolean(post.isR18 && isR18Expanded && user && !isMinorLocked)}
                     className="w-full h-full object-cover object-center select-none"
                     placeholderClassName="w-full h-full"
                   />
-                  {post.isR18 && !isR18Expanded && (
+                  {hideR18Media && (
                     <div className="absolute inset-0 bg-black/20 flex items-center justify-center p-3 text-center">
                       <span className="bg-red-600/90 text-white text-[10px] font-bold px-2 py-1 rounded-lg shadow border border-red-500 flex items-center gap-1 animate-pulse">
-                        🔞 R18 限制级内容已打码
+                        {isMinorLocked ? '🛡️ 未满 18 周岁合规保护 · R18 封面已锁定打码' : '🔞 R18 限制级内容已打码'}
                       </span>
                     </div>
                   )}
@@ -2693,7 +2800,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
                     <div
                       key={`${img.slice(0, 24)}-${idx}`}
                       className={`aspect-video rounded-xl overflow-hidden border border-gray-150/60 bg-gray-50 hover:border-indigo-200 transition-all duration-500 relative ${
-                        ((post.isR18 && !isR18Expanded) || !user)
+                        (hideR18Media || !user)
                           ? 'filter blur-2xl saturate-0 select-none pointer-events-none'
                           : ''
                       }`}
@@ -2702,7 +2809,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
                         src={img}
                         alt={`Gallery index ${idx}`}
                         width={320}
-                        isR18={Boolean(post.isR18 && isR18Expanded && user)}
+                        isR18={Boolean(post.isR18 && isR18Expanded && user && !isMinorLocked)}
                         className="w-full h-full object-cover object-center"
                         placeholderClassName="w-full h-full"
                       />
@@ -2744,6 +2851,29 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
                   </button>
                 </div>
               </div>
+            </div>
+          ) : post.isR18 && isMinorLocked ? (
+            <div className="my-8 p-8 border border-amber-200 bg-amber-50/60 rounded-3xl text-center space-y-4 shadow-xs" id="minor-r18-locked-gate">
+              <div className="mx-auto w-12 h-12 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center">
+                <Lock className="h-6 w-6" />
+              </div>
+              <div className="space-y-1.5">
+                <h4 className="text-sm font-bold text-stone-900 flex items-center justify-center gap-1.5">
+                  <ShieldAlert className="h-4 w-4 text-amber-600" />
+                  <span>未满 18 周岁 · R18 内容已受保护锁定</span>
+                </h4>
+                <p className="text-xs text-stone-600 leading-relaxed max-w-md mx-auto">
+                  根据您的出生日期年龄校验，当前账号处于未成年人健康保护模式，系统已强制屏蔽所有 R18 限制级文章正文与配图，且不可通过临时确认解除限制。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={onBack}
+                className="px-6 py-2.5 bg-stone-900 hover:bg-stone-800 text-white text-xs font-bold rounded-xl transition-all shadow-sm cursor-pointer inline-flex items-center gap-1.5"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>返回专栏广场</span>
+              </button>
             </div>
           ) : post.isR18 && !isR18Expanded ? (
             <div className="my-8 p-8 border border-red-250 bg-red-50/50 rounded-3xl text-center space-y-4 shadow-xs" id="r18-content-gate">
@@ -2868,6 +2998,26 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
         )}
       </div>
     </motion.article>
+        {/* Author Note Card ("作者的话") */}
+        {!isFocusMode &&
+          postAuthorProfile &&
+          !postAuthorProfile.isDeactivated &&
+          postAuthorProfile.status !== 'deactivated' &&
+          !(isR18FilterEnabledForUser(user) && isR18AuthorTag(postAuthorProfile)) &&
+          (postAuthorProfile.role === 'author' || postAuthorProfile.role === 'owner') &&
+          (postAuthorProfile.updatePlan || postAuthorProfile.authorSchedule) && (
+            <div className="mt-8">
+              <AuthorNoteCard
+                compact
+                authorName={postAuthorProfile.username || post.authorName}
+                authorTag={postAuthorProfile.authorTag}
+                authorSchedule={postAuthorProfile.authorSchedule}
+                updatePlan={postAuthorProfile.updatePlan}
+                theme={postAuthorProfile.authorNoteTheme}
+              />
+            </div>
+          )}
+
           {/* Reader Interactive Hub */}
         {!isFocusMode && (
           <div className="mt-10 bg-white border border-gray-200/70 rounded-3xl p-5 sm:p-6 shadow-sm text-left" id="reader-interaction-hub">
@@ -3643,7 +3793,7 @@ export default function PostDetail({ postId, user, onNavigate, onEditPost, onBac
         </div>
       )}
       {/* R18 Content Warning Modal */}
-      {showR18Warning && post?.isR18 && !isR18Expanded && (
+      {showR18Warning && post?.isR18 && !isR18Expanded && !isMinorLocked && (
         <div className="fixed inset-0 bg-black/90 backdrop-blur-md flex items-center justify-center p-4 z-50 animate-fade-in" id="r18-warning-modal">
           <div className="bg-zinc-950 border border-red-900 rounded-3xl max-w-md w-full p-6 sm:p-8 shadow-2xl space-y-6 text-center text-white">
             <div className="flex flex-col items-center gap-3">

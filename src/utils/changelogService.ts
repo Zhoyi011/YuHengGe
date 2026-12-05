@@ -1,5 +1,5 @@
 import { DEFAULT_GITHUB_REPO } from './appUpdater';
-import { isCloudBackendConfigured, postApiJson } from './apiClient';
+import { AiServiceError, summarizeChangelogAi } from '../services/aiService';
 import { safeLocalStorage } from './safeStorage';
 
 const AI_CACHE_STORAGE_KEY = 'yuhengge_changelog_ai_cache_v1';
@@ -432,35 +432,20 @@ export async function loadChangelogHistory(options?: {
   if (pendingForAi.length > 0) {
     if (!isOnline) {
       aiFallbackReason = '当前处于离线状态，未缓存版本已展示原始更新记录。';
-    } else if (!isCloudBackendConfigured()) {
-      aiFallbackReason = '当前客户端未配置云端 AI 接口地址（VITE_API_BASE_URL），已自动展示原始更新记录。';
     } else {
       try {
-        const aiResult = await postApiJson<{
-          modelUsed?: string;
-          items?: Array<{
-            batchId: string;
-            summary: string;
-            features: string[];
-            improvements: string[];
-            fixes: string[];
-          }>;
-        }>(
-          '/api/changelog/summarize',
-          {
-            batches: pendingForAi.slice(0, 6).map((b) => ({
-              batchId: b.batchId,
-              version: b.version,
-              date: b.date,
-              releaseNotes: isGenericCiReleaseBody(b.rawReleaseNotes) ? '' : b.rawReleaseNotes,
-              commits: b.commits.map((c) => ({
-                sha: c.sha,
-                message: c.message,
-                date: c.date,
-              })),
+        const aiResult = await summarizeChangelogAi(
+          pendingForAi.slice(0, 6).map((b) => ({
+            batchId: b.batchId,
+            version: b.version,
+            date: b.date,
+            releaseNotes: isGenericCiReleaseBody(b.rawReleaseNotes) ? '' : b.rawReleaseNotes,
+            commits: b.commits.map((c) => ({
+              sha: c.sha,
+              message: c.message,
+              date: c.date,
             })),
-          },
-          { fallbackError: 'AI 智能转换更新日志暂不可用，已切换为原始更新记录。' }
+          }))
         );
 
         latestAiModel = aiResult?.modelUsed;
@@ -493,7 +478,11 @@ export async function loadChangelogHistory(options?: {
 
         writeAiCacheMap(updatedCache);
       } catch (err: any) {
-        aiFallbackReason = err?.message || 'AI 服务暂不可用或请求超时，已自动展示原始更新记录。';
+        const detail =
+          err instanceof AiServiceError
+            ? err.userMessage
+            : err?.message || 'AI 服务暂不可用或请求超时';
+        aiFallbackReason = `${detail}（已自动降级为本地规则摘要）`;
       }
     }
   }

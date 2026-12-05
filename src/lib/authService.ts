@@ -1,11 +1,14 @@
-import type { Session, User as SupabaseAuthUser } from '@supabase/supabase-js';
+import type { Session, User as SupabaseAuthUser, UserIdentity } from '@supabase/supabase-js';
 import { AppUser } from '../types';
 import {
+  OAuthProviderId,
   claimOrCreateUserProfile,
   getEmailAuthRedirectUrl,
+  getOAuthProviderLabel,
   isSupabaseTransientOrRateLimitError,
+  linkOAuthIdentity,
   mapRowToAppUser,
-  signInWithGoogleOAuth,
+  signInWithOAuthProvider,
   supabase,
 } from './supabase';
 import { safeLocalStorage, safeSessionStorage } from '../utils/safeStorage';
@@ -52,7 +55,8 @@ export type AuthErrorContext =
   | 'change_password'
   | 'change_email'
   | 'email_change_otp'
-  | 'oauth';
+  | 'oauth'
+  | 'identity';
 
 export const PASSWORD_POLICY_HINT =
   '密码需至少 6 位，且同时包含大写字母、小写字母、数字和特殊符号';
@@ -285,6 +289,33 @@ export function formatSupabaseAuthError(
     return rawMsg;
   }
 
+  // Multi-identity link/unlink specific errors
+  if (
+    code === 'identity_already_exists' ||
+    combined.includes('identity_already_exists') ||
+    combined.includes('identity already exists') ||
+    combined.includes('already linked to another user')
+  ) {
+    return '该第三方账号已绑定至其他欲衡阁账号，无法重复绑定；如需换绑请先在原账号解除绑定';
+  }
+
+  if (
+    code === 'single_identity_not_deletable' ||
+    combined.includes('single_identity_not_deletable') ||
+    combined.includes('user must have at least one identity') ||
+    combined.includes('minimum number of identities')
+  ) {
+    return '当前账号仅剩余唯一登录方式，为防止无法登录，系统禁止解除最后一个身份绑定';
+  }
+
+  if (
+    code === 'manual_linking_disabled' ||
+    combined.includes('manual linking is disabled') ||
+    combined.includes('manual_linking_disabled')
+  ) {
+    return '云端认证尚未开启多身份手动绑定功能（Enable Manual Linking），请联系管理员检查 Supabase Auth 设置';
+  }
+
   // OAuth user cancellation
   if (
     code === 'user_cancelled' ||
@@ -293,9 +324,9 @@ export function formatSupabaseAuthError(
     combined.includes('canceled') ||
     combined.includes('cancelled')
   ) {
-    return context === 'register'
-      ? '您已取消 Google 授权，未能完成注册'
-      : '您已关闭登录窗口，未能完成登录';
+    if (context === 'register') return '您已取消第三方授权，未能完成注册';
+    if (context === 'identity') return '您已取消授权，身份绑定未变更';
+    return '您已关闭授权窗口，未能完成登录';
   }
 
   // OAuth / Redirect configuration
@@ -310,7 +341,7 @@ export function formatSupabaseAuthError(
   }
 
   if (combined.includes('provider is not enabled') || combined.includes('unsupported provider')) {
-    return 'Google 登录方式尚未在 Supabase 控制台启用，请改用邮箱密码登录或联系管理员';
+    return '该第三方登录渠道尚未在 Supabase 控制台启用，请改用邮箱密码或其他已启用渠道';
   }
 
   // Email & Password Auth exact mappings required by specification
@@ -337,7 +368,10 @@ export function formatSupabaseAuthError(
     if (context === 'change_email' || context === 'email_change_otp') {
       return '该邮箱已被其他账号注册占用，请更换未注册的电子邮箱';
     }
-    return '该邮箱已注册，请直接登录；若曾使用 Google 登录，可点击「忘记密码？」设置独立密码';
+    if (context === 'identity') {
+      return '该第三方账号对应的邮箱或身份已被其他账号占用，无法重复绑定';
+    }
+    return '该邮箱已注册，请直接登录；若曾通过第三方渠道登录，可点击「忘记密码？」设置独立密码';
   }
 
   if (
@@ -454,7 +488,8 @@ export function formatSupabaseAuthError(
   }
   if (context === 'change_email') return '发送换绑邮箱验证码失败，请核对邮箱后稍后重试';
   if (context === 'email_change_otp') return '换绑邮箱验证码校验失败，请核对 6 位验证码后重试';
-  if (context === 'oauth') return 'Google 授权登录失败，请稍后重试';
+  if (context === 'oauth') return '第三方授权登录失败，请稍后重试';
+  if (context === 'identity') return '账号身份绑定状态更新失败，请稍后重试';
   return '登录失败，请核对信息或稍后重试';
 }
 
@@ -1194,12 +1229,148 @@ export async function verifyEmailChangeOtp(params: {
   };
 }
 
-export async function signInWithGoogleAndVerify(): Promise<AppUser | null> {
-  const session = await signInWithGoogleOAuth();
+export interface AccountIdentityInfo {
+  id: string;
+  identityId: string;
+  provider: string;
+  providerLabel: string;
+  email?: string;
+  displayName?: string;
+  avatarUrl?: string;
+  createdAt?: string;
+  lastSignInAt?: string;
+  raw: UserIdentity;
+}
+
+function mapSupabaseIdentity(identity: UserIdentity): AccountIdentityInfo {
+  const data = (identity.identity_data || {}) as Record<string, unknown>;
+  const customClaims =
+    data.custom_claims && typeof data.custom_claims === 'object'
+      ? (data.custom_claims as Record<string, unknown>)
+      : undefined;
+  const provider = String(identity.provider || '').toLowerCase().trim() || 'unknown';
+  const email = normalizeEmail(
+    typeof data.email === 'string' ? data.email : undefined
+  );
+  const displayName = String(
+    data.full_name ||
+      data.name ||
+      data.preferred_username ||
+      data.user_name ||
+      customClaims?.global_name ||
+      ''
+  ).trim();
+  const avatarUrl = String(data.avatar_url || data.picture || '').trim();
+
+  return {
+    id: identity.id,
+    identityId: identity.identity_id || identity.id,
+    provider,
+    providerLabel: getOAuthProviderLabel(provider),
+    email: email || undefined,
+    displayName: displayName || undefined,
+    avatarUrl: avatarUrl || undefined,
+    createdAt: identity.created_at,
+    lastSignInAt: identity.last_sign_in_at,
+    raw: identity,
+  };
+}
+
+export async function signInWithProviderAndVerify(
+  provider: OAuthProviderId
+): Promise<AppUser | null> {
+  const session = await signInWithOAuthProvider(provider);
   if (!session?.user) {
     return null;
   }
   return await verifyAndClaimAuthenticatedProfile(session.user);
+}
+
+export async function signInWithGoogleAndVerify(): Promise<AppUser | null> {
+  return await signInWithProviderAndVerify('google');
+}
+
+export async function getAccountIdentities(): Promise<{
+  authUser: SupabaseAuthUser;
+  identities: AccountIdentityInfo[];
+}> {
+  const { data, error } = await supabase.auth.getUser();
+  if (error || !data.user) {
+    throw new Error('未能获取当前账号身份信息，请重新登录后重试');
+  }
+  const rawIdentities = Array.isArray(data.user.identities) ? data.user.identities : [];
+  return {
+    authUser: data.user,
+    identities: rawIdentities.map(mapSupabaseIdentity),
+  };
+}
+
+export async function linkAccountIdentity(provider: OAuthProviderId): Promise<{
+  completedImmediately: boolean;
+  identities: AccountIdentityInfo[];
+}> {
+  const { authUser, identities: existing } = await getAccountIdentities();
+  const banCheck = await verifyAuthenticatedAccountNotBanned(authUser);
+  if (banCheck.isBanned) {
+    await forceSignOutAndClearLocalSession();
+    throw new BannedAccountError(
+      buildBannedMessage('您的账号当前处于封禁状态，已强制退出登录', banCheck.reason, banCheck.bannedUntil),
+      banCheck.reason,
+      normalizeEmail(authUser.email),
+      banCheck.bannedUntil ?? null
+    );
+  }
+
+  if (existing.some((item) => item.provider === provider)) {
+    throw new Error(`您当前账号已绑定 ${getOAuthProviderLabel(provider)} 身份，无需重复绑定`);
+  }
+
+  try {
+    const session = await linkOAuthIdentity(provider);
+    if (!session) {
+      return {
+        completedImmediately: false,
+        identities: existing,
+      };
+    }
+    const refreshed = await getAccountIdentities();
+    return {
+      completedImmediately: true,
+      identities: refreshed.identities,
+    };
+  } catch (err) {
+    throw new Error(formatSupabaseAuthError(err, 'identity'));
+  }
+}
+
+export async function unlinkAccountIdentity(
+  identity: UserIdentity
+): Promise<AccountIdentityInfo[]> {
+  const { identities } = await getAccountIdentities();
+
+  if (identities.length <= 1) {
+    throw new Error(
+      '当前账号仅剩余唯一登录方式，为防止账号无法登录，禁止解除最后一个身份绑定。请先绑定其他渠道后再尝试解绑。'
+    );
+  }
+
+  const targetStillExists = identities.some(
+    (item) =>
+      item.identityId === identity.identity_id ||
+      item.id === identity.id ||
+      (item.provider === identity.provider && item.raw.identity_id === identity.identity_id)
+  );
+  if (!targetStillExists) {
+    return identities;
+  }
+
+  const { error } = await supabase.auth.unlinkIdentity(identity);
+  if (error) {
+    throw new Error(formatSupabaseAuthError(error, 'identity'));
+  }
+
+  const refreshed = await getAccountIdentities();
+  return refreshed.identities;
 }
 
 export { mapRowToAppUser };

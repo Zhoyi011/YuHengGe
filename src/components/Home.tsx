@@ -16,12 +16,15 @@ import { detectPlatformEnvironment, isSafeHttpUrl, openExternalUrl } from '../ut
 import { useR18Privacy } from '../utils/r18Privacy';
 import { getDisplayImageUrl } from '../utils/cloudinary';
 import { useOverlayBackHandler } from '../utils/backNavigation';
+import { isMinorFromBirthday, isR18FilterEnabledForUser } from '../utils/ageCompliance';
 import {
   getCachedActiveCampaignEvents,
   getCachedActiveCpPoll,
   getCachedAnnouncements,
   getCachedFollowingIds,
   getCachedHomePosts,
+  getCachedR18AuthorIds,
+  getCachedR18AuthorIdsSync,
   getCachedStoryBounties,
   getCachedTopFans,
   getCachedUserStreak,
@@ -132,8 +135,10 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor, q
   const [campaignEvents, setCampaignEvents] = useState<any[]>([]);
   const [refreshingPosts, setRefreshingPosts] = useState(false);
   const [postsRefreshTick, setPostsRefreshTick] = useState(0);
+  const [r18AuthorIds, setR18AuthorIds] = useState<string[]>(() => getCachedR18AuthorIdsSync() || []);
+  const [r18AuthorsLoaded, setR18AuthorsLoaded] = useState<boolean>(() => Boolean(getCachedR18AuthorIdsSync()));
 
-  // Load bounded published posts via shared TTL cache (eliminates per-remount onSnapshot)
+  // Load bounded published posts + R18-tagged author directory IDs in parallel
   useEffect(() => {
     let cancelled = false;
     const isManualRefresh = postsRefreshTick > 0;
@@ -158,10 +163,14 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor, q
         )
       : getCachedHomePosts(feedLimit, isManualRefresh);
 
-    loadPostsPromise
-      .then(({ posts: loadedPosts }) => {
+    const loadR18IdsPromise = getCachedR18AuthorIds(isManualRefresh).catch(() => [] as string[]);
+
+    Promise.all([loadPostsPromise, loadR18IdsPromise])
+      .then(([{ posts: loadedPosts }, loadedR18Ids]) => {
         if (cancelled) return;
         setPosts(loadedPosts);
+        setR18AuthorIds(loadedR18Ids);
+        setR18AuthorsLoaded(true);
       })
       .catch((error) => {
         if (!cancelled) {
@@ -179,6 +188,22 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor, q
       cancelled = true;
     };
   }, [feedLimit, postsRefreshTick]);
+
+  // Keep R18-tagged author IDs synchronized if an author updates their tag
+  useEffect(() => {
+    const handleUserUpdated = () => {
+      getCachedR18AuthorIds(true)
+        .then((ids) => {
+          setR18AuthorIds(ids);
+          setR18AuthorsLoaded(true);
+        })
+        .catch(() => {});
+    };
+    window.addEventListener('yuhengge:user-updated', handleUserUpdated);
+    return () => {
+      window.removeEventListener('yuhengge:user-updated', handleUserUpdated);
+    };
+  }, []);
 
   // Lazy-fetch followed author IDs only when user chooses "关注作者优先" sort
   useEffect(() => {
@@ -626,8 +651,16 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor, q
     return '晚上好 🌃';
   };
 
-  const filterR18Active = user?.filterR18 !== false; // defaults to true
+  const isMinorLocked = isMinorFromBirthday(user?.birthday);
+  const filterR18Active = isR18FilterEnabledForUser(user); // defaults to true
+  const r18AuthorIdSet = React.useMemo(() => new Set(r18AuthorIds), [r18AuthorIds]);
   const { autoBlurR18, setAutoBlurR18 } = useR18Privacy();
+
+  useEffect(() => {
+    if (isMinorLocked && !autoBlurR18) {
+      setAutoBlurR18(true);
+    }
+  }, [isMinorLocked, autoBlurR18, setAutoBlurR18]);
 
   useEffect(() => {
     if (filterR18Active && sortBy === 'r18') {
@@ -635,7 +668,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor, q
     }
   }, [filterR18Active, sortBy]);
 
-  // Recommended posts (within the last 48 hours, respecting R18 filtering)
+  // Recommended posts (within the last 48 hours, respecting R18 post & R18 author filtering)
   const recommendedPosts = posts.filter((post) => {
     if (!post.isRecommended || !post.recommendedAt) return false;
     const recommendedTime = new Date(post.recommendedAt).getTime();
@@ -643,9 +676,11 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor, q
     const hoursDiff = (nowTime - recommendedTime) / (1000 * 60 * 60);
     if (hoursDiff > 48) return false;
 
-    // Respect R18 filter
-    if (filterR18Active && post.isR18) return false;
-    if (sortBy === 'non-r18' && post.isR18) return false;
+    // Respect R18 filter (both R18 posts and posts by R18-tagged authors)
+    if (filterR18Active && (!r18AuthorsLoaded || post.isR18 || r18AuthorIdSet.has(post.authorId))) {
+      return false;
+    }
+    if (sortBy === 'non-r18' && (post.isR18 || r18AuthorIdSet.has(post.authorId))) return false;
 
     // Must be published
     if (post.status !== 'published') return false;
@@ -656,13 +691,13 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor, q
   // Apply filtering and sorting dynamically
   const filteredPosts = posts
     .filter((post) => {
-      // 1. R18 level restriction
-      if (filterR18Active && post.isR18) {
+      // 1. R18 level restriction (both R18 posts and creators tagged as R18)
+      if (filterR18Active && (!r18AuthorsLoaded || post.isR18 || r18AuthorIdSet.has(post.authorId))) {
         return false;
       }
 
-      // If the selected mode is "non-r18" (正常博文), we strictly filter out post.isR18
-      if (sortBy === 'non-r18' && post.isR18) {
+      // If the selected mode is "non-r18" (正常博文), we strictly filter out R18 posts & R18-tagged authors
+      if (sortBy === 'non-r18' && (post.isR18 || r18AuthorIdSet.has(post.authorId))) {
         return false;
       }
 
@@ -1111,7 +1146,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor, q
                 </select>
               </div>
 
-              {!filterR18Active && (
+              {!filterR18Active && !isMinorLocked && (
                 <button
                   type="button"
                   onClick={() => {
@@ -1981,6 +2016,7 @@ export default function Home({ user, onNavigate, onSelectPost, onSelectAuthor, q
 
               <div className="space-y-4 pt-1">
                 {[...posts]
+                  .filter((post) => !(filterR18Active && (post.isR18 || r18AuthorIdSet.has(post.authorId))))
                   .sort((a, b) => ((b.views || 0) + (b.likes || 0) * 5) - ((a.views || 0) + (a.likes || 0) * 5))
                   .slice(0, 3)
                   .map((post, idx) => {

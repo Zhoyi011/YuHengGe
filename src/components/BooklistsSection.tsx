@@ -3,7 +3,14 @@ import * as supabaseDb from '../lib/supabaseDb';
 import { AppUser, Booklist, Post } from '../types';
 import { Plus, Search, BookOpen, Heart, User, Calendar, Check, X, Sparkles, ChevronRight } from 'lucide-react';
 import { showAppToast } from '../utils/toast';
-import { getCachedBooklists, getCachedPublishedPostsPool, setCachedBooklists } from '../utils/dataCache';
+import {
+  getCachedBooklists,
+  getCachedPublishedPostsPool,
+  getCachedR18AuthorIds,
+  getCachedR18AuthorIdsSync,
+  setCachedBooklists,
+} from '../utils/dataCache';
+import { isR18FilterEnabledForUser } from '../utils/ageCompliance';
 
 interface BooklistsSectionProps {
   user: AppUser | null;
@@ -22,6 +29,7 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
   const [newDesc, setNewDesc] = useState('');
   const [selectedPostIds, setSelectedPostIds] = useState<string[]>([]);
   const [availablePosts, setAvailablePosts] = useState<Post[]>([]);
+  const [r18AuthorIds, setR18AuthorIds] = useState<string[]>(() => getCachedR18AuthorIdsSync() || []);
   const [postSearch, setPostSearch] = useState('');
   
   // Load booklists from TTL cache (bounded)
@@ -53,10 +61,14 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
     if (!isCreating) return;
     let cancelled = false;
 
-    getCachedPublishedPostsPool()
-      .then((posts) => {
+    Promise.all([
+      getCachedPublishedPostsPool(),
+      getCachedR18AuthorIds().catch(() => [] as string[]),
+    ])
+      .then(([posts, ids]) => {
         if (!cancelled) {
           setAvailablePosts(posts);
+          setR18AuthorIds(ids);
         }
       })
       .catch((err) => {
@@ -168,10 +180,17 @@ export default function BooklistsSection({ user, onSelectPost, personalOnly = fa
     b.username.toLowerCase().includes(searchQuery.toLowerCase())
   );
 
-  const filteredPosts = availablePosts.filter(p => 
-    p.title.toLowerCase().includes(postSearch.toLowerCase()) ||
-    p.authorName.toLowerCase().includes(postSearch.toLowerCase())
-  );
+  const filterR18Active = isR18FilterEnabledForUser(user);
+  const r18AuthorSet = new Set(r18AuthorIds);
+  const filteredPosts = availablePosts.filter((p) => {
+    if (filterR18Active && (p.isR18 || r18AuthorSet.has(p.authorId))) {
+      return false;
+    }
+    return (
+      p.title.toLowerCase().includes(postSearch.toLowerCase()) ||
+      p.authorName.toLowerCase().includes(postSearch.toLowerCase())
+    );
+  });
 
   return (
     <div className="space-y-6">

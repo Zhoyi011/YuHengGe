@@ -5,8 +5,33 @@ import dotenv from "dotenv";
 import { GoogleGenAI, Type } from "@google/genai";
 import { applyApiCors, setApiCorsHeaders } from "./api/_cors";
 import { sanitizeChangelogBatches, summarizeChangelogWithFallback } from "./api/_changelogAi";
+import { generateContentWithModelDegradation } from "./api/_geminiFallback";
 
 dotenv.config();
+
+function getCliArg(flag: string, shortFlag?: string): string | undefined {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === flag || (shortFlag && arg === shortFlag)) {
+      const next = args[i + 1];
+      if (next && !next.startsWith("-")) return next;
+    } else if (arg.startsWith(`${flag}=`)) {
+      return arg.slice(flag.length + 1);
+    }
+  }
+  return undefined;
+}
+
+const cliPortRaw = getCliArg("--port", "-p");
+const parsedCliPort = cliPortRaw ? Number(cliPortRaw) : NaN;
+const parsedEnvPort = process.env.PORT ? Number(process.env.PORT) : NaN;
+const PORT = Number.isFinite(parsedCliPort) && parsedCliPort > 0
+  ? parsedCliPort
+  : Number.isFinite(parsedEnvPort) && parsedEnvPort > 0
+    ? parsedEnvPort
+    : 3000;
+const HOST = getCliArg("--host", "-H") || process.env.HOST || "0.0.0.0";
 
 // Initialize Express
 const app = express();
@@ -15,7 +40,9 @@ app.use("/api", (req, res, next) => {
   if (applyApiCors(req, res)) return;
   next();
 });
-const PORT = Number(process.env.PORT) || 3000;
+app.get("/api/health", (_req, res) => {
+  res.status(200).json({ ok: true });
+});
 
 let cachedAi: GoogleGenAI | null = null;
 function getGeminiClient(): GoogleGenAI {
@@ -80,10 +107,9 @@ b) 用非常诚恳、温暖且尊重的语气向用户致歉，并明确告知�
       };
     });
 
-    // Call Gemini 3.5 Flash as recommended for basic Q&A
-    const response = await getGeminiClient().models.generateContent({
-      model: "gemini-3.5-flash",
-      contents: contents,
+    // Use 3-tier model degradation (3.5-flash-lite -> 3.6-flash -> 3.8-flash)
+    const { response } = await generateContentWithModelDegradation(getGeminiClient(), {
+      contents,
       config: {
         systemInstruction: systemPrompt,
         temperature: 0.7,
@@ -128,12 +154,11 @@ app.post("/api/tts/generate", async (req, res) => {
 请处理以下文本：
 ${text}`;
 
-      const cleanResponse = await getGeminiClient().models.generateContent({
-        model: "gemini-3.5-flash",
+      const { response: cleanResponse } = await generateContentWithModelDegradation(getGeminiClient(), {
         contents: preprocessPrompt,
         config: {
           temperature: 0.3,
-        }
+        },
       });
       cleanedText = cleanResponse.text || text;
     } else {
@@ -247,8 +272,7 @@ ${safeFullContent || cleanSelected}
 2. 三条建议应体现不同但都贴合全文文风的思路（例如：一条贴近原意微调得更妥帖自然，一条强化动作/神态/氛围细节或文字凝练度，一条富有文学意象与情绪余韵），避免千篇一律。
 3. 如果选中文本仅是单个词、短语或半句，replacement 也请保持相应体量或句式协调，切勿无故扩写成整段。`;
 
-    const response = await getGeminiClient().models.generateContent({
-      model: "gemini-4-hydrogen",
+    const { response, modelUsed } = await generateContentWithModelDegradation(getGeminiClient(), {
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -289,7 +313,7 @@ ${safeFullContent || cleanSelected}
       return res.status(502).json({ error: "未能解析出可用的润色建议，请重试。" });
     }
 
-    res.json({ suggestions });
+    res.json({ suggestions, modelUsed });
   } catch (error: any) {
     console.error("AI Polish Selection Error:", error);
     res.status(500).json({ error: error?.message || "AI 词句润色失败，请稍后重试。" });
@@ -357,8 +381,7 @@ ${safeContent || "（正文尚未展开，请结合系列设定与原标题构�
 2. 每个标题建议干净利落，不要外加书名号《》或序号前缀（除非系列过往标题本身习惯带章节式格式且十分自然）。
 3. 每条给出简短的 styleTag（如：延续系列韵味 / 诗意留白 / 情绪张力 / 凝练切题）及 1 句精准的命名理由 reason。`;
 
-    const response = await getGeminiClient().models.generateContent({
-      model: "gemini-4-hydrogen",
+    const { response, modelUsed } = await generateContentWithModelDegradation(getGeminiClient(), {
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -399,7 +422,7 @@ ${safeContent || "（正文尚未展开，请结合系列设定与原标题构�
       return res.status(502).json({ error: "未能解析出可用的标题建议，请重试。" });
     }
 
-    res.json({ suggestions });
+    res.json({ suggestions, modelUsed });
   } catch (error: any) {
     console.error("AI Polish Title Error:", error);
     res.status(500).json({ error: error?.message || "AI 标题润色失败，请稍后重试。" });
@@ -522,6 +545,7 @@ self.addEventListener('activate', (event) => {
     }
 
     app.use(vite.middlewares);
+    return vite;
   } else {
     console.log("Starting server in PRODUCTION mode serving built assets...");
     const distPath = path.join(process.cwd(), "dist");
@@ -550,16 +574,34 @@ self.addEventListener('activate', (event) => {
       res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
       res.sendFile(path.join(distPath, "index.html"));
     });
+    return null;
   }
 }
 
 const httpServer = http.createServer(app);
 
+httpServer.on("error", (err) => {
+  console.error("[Full-Stack Server] HTTP server error:", err);
+  process.exit(1);
+});
+
 setupVite(httpServer)
-  .then(() => {
-    httpServer.listen(PORT, "0.0.0.0", () => {
-      console.log(`[Full-Stack Server] Server running at http://0.0.0.0:${PORT}`);
+  .then((viteServer) => {
+    httpServer.listen(PORT, HOST, () => {
+      console.log(`[Full-Stack Server] Server running at http://${HOST}:${PORT}`);
     });
+
+    const shutdown = () => {
+      Promise.resolve(viteServer?.close?.())
+        .catch(() => {})
+        .finally(() => {
+          httpServer.close(() => process.exit(0));
+          setTimeout(() => process.exit(0), 1500).unref();
+        });
+    };
+
+    process.once("SIGTERM", shutdown);
+    process.once("SIGINT", shutdown);
   })
   .catch((err) => {
     console.error("[Full-Stack Server] Fatal startup error:", err);

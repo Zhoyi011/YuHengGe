@@ -11,6 +11,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { showAppToast } from '../utils/toast';
 import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/cloudinary';
 import { isBootstrapOwnerEmail } from '../lib/supabase';
+import { getAuthorTagMeta } from '../utils/ageCompliance';
 import {
   extractBanStatusFromRecord,
   formatBanDurationRemaining,
@@ -1261,8 +1262,12 @@ export default function Admin({ user, onNavigate, onSelectPost, onSelectAuthor, 
                 ) : (
                   paginatedUsersList.map((target) => {
                     const banInfo = extractBanStatusFromRecord(target);
+                    const isDeactivated = Boolean(target.isDeactivated || target.status === 'deactivated');
+                    const tagMeta = (target.role === 'author' || target.role === 'owner') && !isDeactivated
+                      ? getAuthorTagMeta(target.authorTag)
+                      : null;
                     return (
-                  <tr key={target.uid} className={`transition-colors ${banInfo.isBanned ? 'bg-rose-50/25 hover:bg-rose-50/40' : 'hover:bg-gray-50/50'}`}>
+                  <tr key={target.uid} className={`transition-colors ${isDeactivated ? 'bg-stone-50/70 opacity-75' : banInfo.isBanned ? 'bg-rose-50/25 hover:bg-rose-50/40' : 'hover:bg-gray-50/50'}`}>
                     <td className="py-4 px-6 flex items-center gap-3">
                       <img
                         src={getDisplayImageUrl(target.avatar, {
@@ -1277,8 +1282,17 @@ export default function Admin({ user, onNavigate, onSelectPost, onSelectAuthor, 
                         referrerPolicy="no-referrer"
                       />
                       <div className="min-w-0">
-                        <span className="font-semibold text-gray-900 block truncate">{target.username}</span>
-                        {banInfo.isBanned && (
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-semibold text-gray-900 block truncate">
+                            {isDeactivated ? '已注销用户' : target.username}
+                          </span>
+                          {isDeactivated && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-stone-200 text-stone-700 font-bold text-[10px] shrink-0">
+                              已注销
+                            </span>
+                          )}
+                        </div>
+                        {banInfo.isBanned && !isDeactivated && (
                           <div className="mt-1 space-y-0.5 text-[11px] text-rose-700">
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-100 text-rose-800 font-bold text-[10px]">
                               <Clock className="h-3 w-3" />
@@ -1296,23 +1310,32 @@ export default function Admin({ user, onNavigate, onSelectPost, onSelectAuthor, 
                         )}
                       </div>
                     </td>
-                    <td className="py-4 px-6 text-gray-600">{target.email}</td>
+                    <td className="py-4 px-6 text-gray-600">{isDeactivated ? '—' : target.email}</td>
                     <td className="py-4 px-6">
                       <div className="space-y-1">
-                        <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold uppercase tracking-wide ${
-                          target.role === 'owner' ? 'bg-indigo-100 text-indigo-800' :
-                          target.role === 'author' ? 'bg-emerald-100 text-emerald-800' :
-                          'bg-gray-100 text-gray-700'
-                        }`}>
-                          {target.role === 'owner' ? '创办者/超级管理员' :
-                           target.role === 'author' ? (
-                             target.level === 'vip' ? '👑 特邀作家' :
-                             target.level === 'signed' ? '✒️ 签约作家' :
-                             '📖 普通作家'
-                           ) : '普通读者'}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold uppercase tracking-wide ${
+                            isDeactivated ? 'bg-stone-100 text-stone-500' :
+                            target.role === 'owner' ? 'bg-indigo-100 text-indigo-800' :
+                            target.role === 'author' ? 'bg-emerald-100 text-emerald-800' :
+                            'bg-gray-100 text-gray-700'
+                          }`}>
+                            {isDeactivated ? '已注销账号' :
+                             target.role === 'owner' ? '创办者/超级管理员' :
+                             target.role === 'author' ? (
+                               target.level === 'vip' ? '👑 特邀作家' :
+                               target.level === 'signed' ? '✒️ 签约作家' :
+                               '📖 普通作家'
+                             ) : '普通读者'}
+                          </span>
+                          {tagMeta && (
+                            <span className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold ${tagMeta.badgeClass}`}>
+                              {tagMeta.label}
+                            </span>
+                          )}
+                        </div>
                         
-                        {target.role === 'author' && (
+                        {target.role === 'author' && !isDeactivated && (
                           <div className="flex items-center gap-1 mt-1">
                             <span className="text-[10px] font-bold text-gray-400">等级:</span>
                             <select
@@ -1342,7 +1365,9 @@ export default function Admin({ user, onNavigate, onSelectPost, onSelectAuthor, 
                       {new Date(target.createdAt).toLocaleDateString()}
                     </td>
                     <td className="py-4 px-6 text-right">
-                      {target.role === 'owner' ? (
+                      {isDeactivated ? (
+                        <span className="text-xs text-stone-400 italic font-semibold">账号已永久注销</span>
+                      ) : target.role === 'owner' ? (
                         <span className="text-xs text-gray-400 italic font-semibold">超级管理员（我）</span>
                       ) : (
                         <div className="flex justify-end items-center gap-2">
@@ -1400,8 +1425,12 @@ export default function Admin({ user, onNavigate, onSelectPost, onSelectAuthor, 
             ) : (
               paginatedUsersList.map((target) => {
                 const banInfo = extractBanStatusFromRecord(target);
+                const isDeactivated = Boolean(target.isDeactivated || target.status === 'deactivated');
+                const tagMeta = (target.role === 'author' || target.role === 'owner') && !isDeactivated
+                  ? getAuthorTagMeta(target.authorTag)
+                  : null;
                 return (
-                <div key={target.uid} className={`p-4 rounded-xl border shadow-sm space-y-3 ${banInfo.isBanned ? 'bg-rose-50/35 border-rose-200' : 'bg-white border-gray-100'}`}>
+                <div key={target.uid} className={`p-4 rounded-xl border shadow-sm space-y-3 ${isDeactivated ? 'bg-stone-50/75 border-stone-200 opacity-75' : banInfo.isBanned ? 'bg-rose-50/35 border-rose-200' : 'bg-white border-gray-100'}`}>
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2.5">
                       <img
@@ -1417,17 +1446,28 @@ export default function Admin({ user, onNavigate, onSelectPost, onSelectAuthor, 
                         referrerPolicy="no-referrer"
                       />
                       <div>
-                        <h4 className="font-bold text-gray-950 text-sm">{target.username}</h4>
+                        <div className="flex items-center gap-1.5">
+                          <h4 className="font-bold text-gray-950 text-sm">
+                            {isDeactivated ? '已注销用户' : target.username}
+                          </h4>
+                          {isDeactivated && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-stone-200 text-stone-700 font-bold text-[9px]">
+                              已注销
+                            </span>
+                          )}
+                        </div>
                         <p className="text-[10px] text-gray-400 font-mono">{new Date(target.createdAt).toLocaleDateString()} 注册</p>
                       </div>
                     </div>
                     <div className="flex flex-col items-end gap-1">
                       <span className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide ${
+                        isDeactivated ? 'bg-stone-100 text-stone-500' :
                         target.role === 'owner' ? 'bg-indigo-100 text-indigo-800' :
                         target.role === 'author' ? 'bg-emerald-100 text-emerald-800' :
                         'bg-gray-100 text-gray-700'
                       }`}>
-                        {target.role === 'owner' ? '管理员' : 
+                        {isDeactivated ? '已注销' :
+                         target.role === 'owner' ? '管理员' : 
                          target.role === 'author' ? (
                            target.level === 'vip' ? '👑 特邀作者' :
                            target.level === 'signed' ? '✒️ 签约作者' :
@@ -1435,7 +1475,13 @@ export default function Admin({ user, onNavigate, onSelectPost, onSelectAuthor, 
                          ) : '读者'}
                       </span>
 
-                      {target.role === 'author' && (
+                      {tagMeta && (
+                        <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-bold ${tagMeta.badgeClass}`}>
+                          {tagMeta.label}
+                        </span>
+                      )}
+
+                      {target.role === 'author' && !isDeactivated && (
                         <select
                           value={target.level || 'normal'}
                           onChange={async (e) => {
@@ -1459,7 +1505,7 @@ export default function Admin({ user, onNavigate, onSelectPost, onSelectAuthor, 
                     </div>
                   </div>
 
-                  {banInfo.isBanned && (
+                  {banInfo.isBanned && !isDeactivated && (
                     <div className="rounded-xl bg-rose-50 border border-rose-200/80 p-2.5 text-[11px] text-rose-800 space-y-1">
                       <div className="flex items-center justify-between gap-2 font-bold">
                         <span className="inline-flex items-center gap-1 text-rose-700">
@@ -1479,9 +1525,11 @@ export default function Admin({ user, onNavigate, onSelectPost, onSelectAuthor, 
                   )}
                   
                   <div className="text-xs text-gray-650 border-t border-gray-100 pt-2.5 flex items-center justify-between gap-2">
-                    <span className="truncate max-w-[150px] font-medium">{target.email}</span>
+                    <span className="truncate max-w-[150px] font-medium">{isDeactivated ? '—' : target.email}</span>
                     <div className="flex flex-wrap gap-2.5">
-                      {target.role === 'owner' ? (
+                      {isDeactivated ? (
+                        <span className="text-[11px] text-stone-400 italic font-semibold">账号已永久注销</span>
+                      ) : target.role === 'owner' ? (
                         <span className="text-[11px] text-gray-400 italic font-semibold">超级管理员（我）</span>
                       ) : (
                         <>

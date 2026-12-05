@@ -103,6 +103,28 @@ export async function getAuthorsDirectory(limitCount = 100): Promise<AppUser[]> 
     .filter((u) => !u.isDeactivated && u.status !== 'deactivated');
 }
 
+export async function getR18AuthorIds(): Promise<string[]> {
+  const { data, error } = await supabase
+    .from('users')
+    .select('id')
+    .eq('author_tag', 'r18')
+    .limit(500);
+  if (error) {
+    const code = String((error as any).code || '').toUpperCase();
+    const msg = String(error.message || '').toLowerCase();
+    if (
+      code === '42703' ||
+      code === 'PGRST204' ||
+      msg.includes('column') ||
+      msg.includes('schema cache')
+    ) {
+      return [];
+    }
+    throw error;
+  }
+  return (data || []).map((row: any) => String(row.id || '')).filter(Boolean);
+}
+
 export async function getUsersForMessaging(limitCount = 100): Promise<AppUser[]> {
   const { data, error } = await supabase
     .from('users')

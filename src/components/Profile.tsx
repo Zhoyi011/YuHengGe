@@ -1,9 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import * as supabaseDb from '../lib/supabaseDb';
 import { AppUser, Post, Follow, AuthorApplication, UserStreak } from '../types';
-import { User, BookOpen, Clock, Edit2, Heart, PenTool, X, Loader2, Sparkles, Cloud, CheckCircle, AlertCircle, BarChart3, Flame, Award, Check, ArrowLeft } from 'lucide-react';
+import { User, BookOpen, Clock, Edit2, Heart, PenTool, X, Loader2, Sparkles, Cloud, CheckCircle, AlertCircle, BarChart3, Flame, Award, Check, ArrowLeft, Settings as SettingsIcon } from 'lucide-react';
 import ImageWrapper from './ImageWrapper';
 import AuthorReportSection from './AuthorReportSection';
+import { AuthorNoteCard } from './AuthorNoteCard';
+import type { SettingsSectionKey } from './Settings';
+import { getAuthorTagMeta } from '../utils/ageCompliance';
 import { performDailyCheckIn, getLocalDateString } from '../utils/checkInHelper';
 import { getDriveAccessToken, connectGoogleDrive, searchOrCreateFolder, backupPostToDrive } from '../utils/googleDrive';
 import { motion, AnimatePresence } from 'motion/react';
@@ -29,9 +32,10 @@ interface ProfileProps {
   onEditPost: (postId: string) => void;
   onSelectAuthor?: (authorId: string) => void;
   onBack?: () => void;
+  onOpenSettings?: (section?: SettingsSectionKey) => void;
 }
 
-export default function Profile({ user, onNavigate, onSelectPost, onEditPost, onSelectAuthor, onBack }: ProfileProps) {
+export default function Profile({ user, onNavigate, onSelectPost, onEditPost, onSelectAuthor, onBack, onOpenSettings }: ProfileProps) {
   const [myPosts, setMyPosts] = useState<Post[]>([]);
   const [loading, setLoading] = useState(true);
   const [followersCount, setFollowersCount] = useState(0);
@@ -540,11 +544,22 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
             />
 
             <div className="space-y-3 text-center md:text-left flex-grow">
-              <div className="flex flex-col sm:flex-row items-center gap-2 sm:gap-3 justify-center md:justify-start">
+              <div className="flex flex-col sm:flex-row items-center gap-2 sm:gap-3 justify-center md:justify-start flex-wrap">
                 <h2 className={nameClass}>
                   {user.username}
                 </h2>
                 {levelBadge}
+                {(isAuthor || isOwner) && (() => {
+                  const tagMeta = getAuthorTagMeta(user.authorTag);
+                  return (
+                    <span
+                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold ${tagMeta.badgeClass}`}
+                      title={tagMeta.description}
+                    >
+                      {tagMeta.label}
+                    </span>
+                  );
+                })()}
               </div>
 
               <p className={textClass}>
@@ -622,6 +637,37 @@ export default function Profile({ user, onNavigate, onSelectPost, onEditPost, on
           </div>
         );
       })()}
+
+      {/* Creator Note & Classification Preview Card */}
+      {(user.role === 'author' || user.role === 'owner') && (
+        <div className="bg-white rounded-3xl border border-gray-100 p-5 sm:p-6 shadow-xs space-y-3.5 text-left">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Sparkles className="h-4 w-4 text-amber-600" />
+              <h3 className="font-display font-bold text-gray-900 text-sm">
+                作者展示卡片 · 主页预览
+              </h3>
+            </div>
+            <button
+              type="button"
+              onClick={() => (onOpenSettings ? onOpenSettings('creator') : onNavigate('settings'))}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200/80 text-xs font-bold transition-colors cursor-pointer"
+            >
+              <SettingsIcon className="h-3.5 w-3.5" />
+              <span>编辑作者的话与卡片样式</span>
+            </button>
+          </div>
+          <AuthorNoteCard
+            compact
+            authorName={user.username}
+            authorTag={user.authorTag}
+            authorSchedule={user.authorSchedule}
+            updatePlan={user.updatePlan}
+            theme={user.authorNoteTheme}
+            emptyFallback="您尚未填写作者的话与更新频率，点击右上角即可前往创作者名片设置完善。"
+          />
+        </div>
+      )}
 
       {/* 连续阅读打卡与成就荣誉勋章展示 */}
       {(() => {

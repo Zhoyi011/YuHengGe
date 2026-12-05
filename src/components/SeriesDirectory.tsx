@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Post, AppUser } from '../types';
 import { BookOpen, Check, ArrowRight, ShieldAlert, Lock, AlertCircle, Sparkles } from 'lucide-react';
+import { isMinorFromBirthday } from '../utils/ageCompliance';
 
 interface SeriesDirectoryProps {
   seriesId: string;
@@ -27,7 +28,8 @@ export default function SeriesDirectory({
 
   if (chapters.length === 0) return null;
 
-  const isR18FilterActive = user?.filterR18 !== false;
+  const isMinorLocked = isMinorFromBirthday(user?.birthday);
+  const isR18FilterActive = isMinorLocked || user?.filterR18 !== false;
   const hasR18Chapters = chapters.some(ch => ch.isR18);
   const hiddenR18Count = isR18FilterActive ? chapters.filter(ch => ch.isR18).length : 0;
 
@@ -111,7 +113,11 @@ export default function SeriesDirectory({
           <div className="bg-amber-50/80 border border-amber-200/70 rounded-xl px-3 py-2 text-[11px] text-amber-800 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 font-medium">
               <ShieldAlert className="h-3.5 w-3.5 text-amber-600 shrink-0" />
-              <span>已开启 R-18 过滤保护，本系列共 {hiddenR18Count} 个敏感章节已自动为您隐藏遮罩。</span>
+              <span>
+                {isMinorLocked
+                  ? `已启用未成年人合规保护（未满 18 周岁自动锁定），本系列共 ${hiddenR18Count} 个 R-18 敏感章节已强制隐藏遮罩。`
+                  : `已开启 R-18 过滤保护，本系列共 ${hiddenR18Count} 个敏感章节已自动为您隐藏遮罩。`}
+              </span>
             </div>
           </div>
         )}
@@ -149,7 +155,11 @@ export default function SeriesDirectory({
               key={ch.id}
               onClick={() => {
                 if (isHiddenByR18) {
-                  showToast("🛡️ 已开启 R-18 过滤保护，部分敏感章节已自动为您隐藏");
+                  showToast(
+                    isMinorLocked
+                      ? "🛡️ 未满 18 周岁账号已强制锁定 R-18 合规保护，敏感章节不可访问"
+                      : "🛡️ 已开启 R-18 过滤保护，部分敏感章节已自动为您隐藏"
+                  );
                   return;
                 }
                 onSelectPost(ch.id);

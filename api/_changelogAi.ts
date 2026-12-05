@@ -2,7 +2,6 @@ import { GoogleGenAI, Type } from "@google/genai";
 
 export const DEFAULT_CHANGELOG_MODELS = [
   "gemini-3.5-flash-lite",
-  "gemini-3.1-flash-lite",
   "gemini-3.6-flash",
   "gemini-3.8-flash",
 ];
@@ -12,7 +11,7 @@ const RETRY_DELAY_MS = 1500;
 const MAX_ATTEMPTS_PER_MODEL = 2;
 const TOTAL_CHAIN_TIMEOUT_MS = 45000;
 
-const RETIRED_MODEL_REGEX = /^(gemini-1\.|gemini-2\.0|gemini-pro$)/i;
+const RETIRED_MODEL_REGEX = /^(gemini-4-hydrogen$|gemini-1\.|gemini-2\.0|gemini-pro$)/i;
 const NON_TEXT_MULTIMODAL_REGEX = /(image|tts|live|transcribe|translate|embedding|audio|omni|veo|lyria|genie)/i;
 
 export interface ChangelogCommitInput {

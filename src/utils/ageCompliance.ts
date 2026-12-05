@@ -130,7 +130,24 @@ export function getEffectiveR18Preferences(user?: Pick<AppUser, 'birthday' | 'fi
 }
 
 export function normalizeAuthorTag(tag?: string | null): AuthorTagType {
-  return tag === 'r18' ? 'r18' : 'all_ages';
+  return String(tag || '').trim().toLowerCase() === 'r18' ? 'r18' : 'all_ages';
+}
+
+export function isR18AuthorTag(author?: Pick<AppUser, 'authorTag'> | null): boolean {
+  return normalizeAuthorTag(author?.authorTag) === 'r18';
+}
+
+export function isR18FilterEnabledForUser(
+  user?: Pick<AppUser, 'birthday' | 'filterR18' | 'autoBlurR18'> | null
+): boolean {
+  return getEffectiveR18Preferences(user).filterR18;
+}
+
+export function shouldFilterR18Author(
+  author?: Pick<AppUser, 'authorTag'> | null,
+  viewer?: Pick<AppUser, 'birthday' | 'filterR18' | 'autoBlurR18'> | null
+): boolean {
+  return isR18FilterEnabledForUser(viewer) && isR18AuthorTag(author);
 }
 
 export function normalizeAuthorNoteTheme(theme?: string | null): AuthorNoteTheme {

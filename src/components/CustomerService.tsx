@@ -3,7 +3,7 @@ import * as supabaseDb from '../lib/supabaseDb';
 import { AppUser } from '../types';
 import { MessageSquare, Send, Loader2, ArrowLeft, Bot, HelpCircle, Headphones, Check, ShieldAlert } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { postApiJson } from '../utils/apiClient';
+import { askCustomerServiceAi, AiServiceError } from '../services/aiService';
 import { getCachedOwnerInfo } from '../utils/dataCache';
 import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/cloudinary';
 
@@ -155,15 +155,10 @@ export default function CustomerService({ user, onNavigate, onStartChat, onBack 
         content: m.content
       }));
 
-      const data = await postApiJson<{ text?: string }>(
-        '/api/customer-service/chat',
-        { messages: history },
-        { fallbackError: '智能客服暂时无法回应，请稍后重试。' }
-      );
-      const botText =
-        typeof data.text === 'string' && data.text.trim()
-          ? data.text
-          : '客服助手暂时无法回应，请重试或前往私信联系创办者。';
+      const data = await askCustomerServiceAi(history);
+      const botText = data.text.trim()
+        ? data.text
+        : '客服助手暂时无法回应，请重试或前往私信联系创办者。';
 
       setIsTyping(false);
 
@@ -180,18 +175,25 @@ export default function CustomerService({ user, onNavigate, onStartChat, onBack 
       if (botText.includes('[TRANS_TO_HUMAN]') && !transferredToHuman) {
         await executeHumanTransfer(userMsg.content, botMsg.content);
       }
-    } catch (error) {
+    } catch (error: any) {
       console.error("Chat error:", error);
       setIsTyping(false);
+      const friendlyDetail =
+        error instanceof AiServiceError
+          ? error.userMessage
+          : typeof error?.message === 'string' && error.message.trim()
+            ? error.message
+            : '智能客服通道暂时不可用，请稍后重试。';
       setMessages(prev => [
         ...prev,
         {
           id: `error-${Date.now()}`,
           role: 'assistant',
-          content: '抱歉，智能客服通道出现网络抖动。您可以直接前往「私人来信」给我们的创办者（站长 zhoyilee@gmail.com）发信进行人工处理。',
+          content: `${friendlyDetail}\n\n您仍可点击左侧「自助操作与使用指南」查看常见问题，或点击右上角「直接联系创办者」向站长（zhoyilee@gmail.com）发送私人来信。`,
           timestamp: new Date()
         }
       ]);
+      triggerToast('error', friendlyDetail);
     }
   };
 
