@@ -45,8 +45,6 @@ jobs:
           VITE_GOOGLE_DRIVE_CLIENT_ID: ${{ secrets.VITE_GOOGLE_DRIVE_CLIENT_ID || vars.VITE_GOOGLE_DRIVE_CLIENT_ID }}
           VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL }}
           VITE_PUBLIC_WEB_ORIGIN: ${{ vars.VITE_PUBLIC_WEB_ORIGIN }}
-          VITE_CLOUDINARY_CLOUD_NAME: ${{ secrets.VITE_CLOUDINARY_CLOUD_NAME || vars.VITE_CLOUDINARY_CLOUD_NAME || 'rneqomyp' }}
-          VITE_CLOUDINARY_UPLOAD_PRESET: ${{ secrets.VITE_CLOUDINARY_UPLOAD_PRESET || vars.VITE_CLOUDINARY_UPLOAD_PRESET || 'yuhengge_global' }}
         run: |
           if [ -z "$VITE_SUPABASE_URL" ] || [ -z "$VITE_SUPABASE_PUBLISHABLE_KEY" ]; then
             echo "::notice::VITE_SUPABASE_URL or VITE_SUPABASE_PUBLISHABLE_KEY is not set in repository vars/secrets; using built-in public fallback if configured."
