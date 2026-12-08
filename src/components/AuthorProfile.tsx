@@ -6,7 +6,7 @@ import ImageWrapper from './ImageWrapper';
 import ImageUploader from './ImageUploader';
 import { motion, AnimatePresence } from 'motion/react';
 import { showAppToast } from '../utils/toast';
-import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl, isPersistedImageUrl } from '../utils/cloudinary';
+import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl, isPersistedImageUrl } from '../utils/imageUtils';
 import { extractBanStatusFromRecord } from '../lib/authService';
 import { useOverlayBackHandler } from '../utils/backNavigation';
 import {
@@ -1860,7 +1860,7 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
               />
             </div>
 
-            {/* Screenshot Evidence Uploader (Cloudinary yuhengge/reports) */}
+            {/* Screenshot Evidence Uploader (Base64) */}
             <div className="space-y-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-gray-700 flex items-center gap-1.5">
@@ -1880,12 +1880,11 @@ export default function AuthorProfile({ authorId, user, onNavigate, onSelectPost
               {reportEvidenceUrls.length < 5 && (
                 <ImageUploader
                   scene="report"
-                  folder="yuhengge/reports"
                   enableCrop={false}
                   multiple={true}
                   allowUrlInput={false}
-                  maxOutputDim={1600}
-                  label="上传证据截图（将安全托管至云端图床）"
+                  maxOutputDim={1440}
+                  label="上传证据截图（将自动压缩为 Base64 保存）"
                   onUploadSuccess={(secureUrl) => {
                     if (!isPersistedImageUrl(secureUrl)) return;
                     setReportEvidenceUrls((prev) => {

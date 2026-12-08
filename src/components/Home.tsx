@@ -14,7 +14,7 @@ import { showAppToast } from '../utils/toast';
 import { safeLocalStorage } from '../utils/safeStorage';
 import { detectPlatformEnvironment, isSafeHttpUrl, openExternalUrl } from '../utils/platform';
 import { useR18Privacy } from '../utils/r18Privacy';
-import { getDisplayImageUrl } from '../utils/cloudinary';
+import { getDisplayImageUrl } from '../utils/imageUtils';
 import { useOverlayBackHandler } from '../utils/backNavigation';
 import { isMinorFromBirthday, isR18FilterEnabledForUser } from '../utils/ageCompliance';
 import {

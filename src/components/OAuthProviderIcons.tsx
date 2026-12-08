@@ -44,6 +44,16 @@ export const OAUTH_PROVIDERS_CONFIG: OAuthProviderVisualConfig[] = [
   },
 ];
 
+export function getProviderBadgeClass(provider: string): string {
+  const key = String(provider).toLowerCase().trim();
+  const matched = OAUTH_PROVIDERS_CONFIG.find((cfg) => cfg.id === key);
+  if (matched) return matched.badgeClass;
+  if (key === 'email') {
+    return 'bg-[#f6efe4] dark:bg-amber-950/35 border-[#e3d4be] dark:border-amber-800/50 text-[#7c2d12] dark:text-amber-200';
+  }
+  return 'bg-stone-100 dark:bg-stone-800 border-stone-200 dark:border-stone-700 text-stone-700 dark:text-stone-300';
+}
+
 export function ProviderBrandIcon({
   provider,
   className = 'h-4 w-4 shrink-0',

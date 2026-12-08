@@ -70,11 +70,10 @@ import {
   markQuotaPaused,
 } from '../utils/dataCache';
 import {
+  convertImageInputToBase64,
   DEFAULT_AVATAR_FALLBACK_URL,
   getDisplayImageUrl,
-  isDataImageUri,
-  uploadImageToCloudinary,
-} from '../utils/cloudinary';
+} from '../utils/imageUtils';
 import {
   AUTHOR_NOTE_THEMES,
   AUTHOR_SCHEDULE_PRESETS,
@@ -549,11 +548,6 @@ export default function Settings({
 
     if (!username.trim()) {
       setError('显示昵称不能为空');
-      setActiveSection('basic');
-      return;
-    }
-    if (isDataImageUri(avatar)) {
-      setError('头像必须为有效的云端图片链接，不支持保存 Base64 编码，请重新上传头像');
       setActiveSection('basic');
       return;
     }
@@ -1271,7 +1265,7 @@ export default function Settings({
                   <div className="text-center sm:text-left space-y-2 flex-1 min-w-0">
                     <h4 className="text-xs font-bold text-stone-800">头像预览与裁剪</h4>
                     <p className="text-[11px] text-stone-500 leading-relaxed">
-                      支持 PNG / JPG / WebP / GIF 格式，上传或裁剪后将自动托管至云端图床
+                      支持 PNG / JPG / WebP / GIF 格式，上传或裁剪后将自动压缩并保存为 Base64
                     </p>
                     {avatar && (
                       <button
@@ -1282,7 +1276,7 @@ export default function Settings({
                       >
                         <Crop className="h-3.5 w-3.5" />
                         <span>
-                          {isUploadingCroppedAvatar ? '正在上传裁剪头像...' : '重新剪裁当前头像'}
+                          {isUploadingCroppedAvatar ? '正在处理裁剪头像...' : '重新剪裁当前头像'}
                         </span>
                       </button>
                     )}
@@ -2643,14 +2637,14 @@ export default function Settings({
               setIsUploadingCroppedAvatar(true);
               setError(null);
               try {
-                const uploaded = await uploadImageToCloudinary(cropped, {
+                const processed = await convertImageInputToBase64(cropped, {
                   scene: 'avatar',
                   filename: `avatar_${user.uid}_${Date.now()}`,
                   maxDimension: 512,
                 });
-                setAvatar(uploaded.secureUrl);
+                setAvatar(processed.dataUrl);
               } catch (uploadErr: any) {
-                setError(uploadErr?.message || '裁剪后头像上传失败，请重试');
+                setError(uploadErr?.message || '裁剪后头像处理失败，请重试');
               } finally {
                 setIsUploadingCroppedAvatar(false);
               }

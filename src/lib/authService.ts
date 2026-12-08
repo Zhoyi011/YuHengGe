@@ -1260,7 +1260,13 @@ function mapSupabaseIdentity(identity: UserIdentity): AccountIdentityInfo {
       customClaims?.global_name ||
       ''
   ).trim();
-  const avatarUrl = String(data.avatar_url || data.picture || '').trim();
+  const avatarRaw =
+    typeof data.avatar_url === 'string'
+      ? data.avatar_url
+      : typeof data.picture === 'string'
+        ? data.picture
+        : '';
+  const avatarUrl = avatarRaw.trim();
 
   return {
     id: identity.id,

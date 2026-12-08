@@ -425,6 +425,7 @@ export default function IdentityBindingManager({
             })}
           </div>
         )}
+
       </div>
     </div>
   );

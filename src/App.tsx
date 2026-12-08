@@ -52,7 +52,7 @@ import { CURRENT_APP_VERSION, getGitHubReleasesPageUrl } from './utils/appUpdate
 import { detectPlatformEnvironment, openDownloadUrl } from './utils/platform';
 import { showAppToast } from './utils/toast';
 import { getAutoBlurR18, setAutoBlurR18, triggerSafeModeReset } from './utils/r18Privacy';
-import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from './utils/cloudinary';
+import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from './utils/imageUtils';
 import {
   clearClientDataCache,
   isQuotaPaused,
@@ -971,59 +971,61 @@ export default function App() {
           setIsPasswordRecovery(true);
         }
 
+        const currentUrl = new URL(href);
+        const searchParams = currentUrl.searchParams;
+        const hashParams = new URLSearchParams(
+          currentUrl.hash && currentUrl.hash.startsWith('#') ? currentUrl.hash.slice(1) : ''
+        );
+
         const hasOAuthParams =
-          href.includes('code=') ||
-          href.includes('access_token=') ||
-          href.includes('error_description=');
+          searchParams.has('code') ||
+          searchParams.has('error') ||
+          searchParams.has('error_description') ||
+          hashParams.has('access_token') ||
+          hashParams.has('error') ||
+          hashParams.has('error_description');
 
         if (hasOAuthParams) {
-          let exchangedInPopup = false;
-          let oauthErrorMsg: string | null = null;
-          try {
-            const exchangedSession = await exchangeOAuthCallbackUrl(href);
-            exchangedInPopup = Boolean(exchangedSession);
-          } catch (oauthErr: any) {
-            console.warn('OAuth URL callback exchange failed:', oauthErr);
-            if (href.includes('error_description=') || href.includes('error=')) {
-              oauthErrorMsg = String(oauthErr?.message || 'OAuth 授权失败');
-            }
-          }
+          const urlErrorRaw =
+            searchParams.get('error_description') ||
+            searchParams.get('error') ||
+            hashParams.get('error_description') ||
+            hashParams.get('error');
 
-          // Notify opener window if this window is an OAuth popup BEFORE stripping params / closing
-          const oauthMessagePayload = {
-            type: 'supabase-oauth-complete',
-            exchanged: exchangedInPopup,
-            callbackUrl: exchangedInPopup ? undefined : href,
-            error: oauthErrorMsg,
-          };
-
-          try {
-            if (typeof BroadcastChannel !== 'undefined') {
-              const ch = new BroadcastChannel('yuhengge-oauth');
-              ch.postMessage(oauthMessagePayload);
-              ch.close();
-            }
-          } catch {
-            // ignore
-          }
-
-          // Clean OAuth parameters from address bar
-          try {
-            const cleanUrl = `${window.location.pathname || '/'}`;
-            window.history.replaceState(window.history.state, '', cleanUrl);
-          } catch {
-            // ignore
-          }
-
-          if (window.opener && !window.opener.closed) {
+          if (urlErrorRaw) {
+            let decodedErr = urlErrorRaw;
             try {
-              window.opener.postMessage(oauthMessagePayload, window.location.origin);
+              decodedErr = decodeURIComponent(urlErrorRaw);
             } catch {
-              // ignore
+              // keep raw message
             }
-            if (window.name === 'supabase_oauth_popup' || window.name === 'supabase_google_oauth') {
-              window.close();
+            console.error('OAuth 登录错误详情:', {
+              error: searchParams.get('error') || hashParams.get('error'),
+              error_description: decodedErr,
+              callbackUrl: window.location.origin + window.location.pathname,
+            });
+            showAppToast(decodedErr || '第三方授权未能完成，请重试', 'error');
+          } else {
+            try {
+              await exchangeOAuthCallbackUrl(href);
+            } catch (oauthErr) {
+              console.error('OAuth 登录错误详情:', oauthErr);
+              showAppToast('第三方授权校验失败，请重试', 'error');
             }
+          }
+
+          try {
+            const cleanUrl = new URL(window.location.href.split('#')[0]);
+            for (const key of ['code', 'state', 'error', 'error_code', 'error_description']) {
+              cleanUrl.searchParams.delete(key);
+            }
+            window.history.replaceState(
+              window.history.state,
+              '',
+              `${cleanUrl.pathname || '/'}${cleanUrl.search}`
+            );
+          } catch {
+            // ignore
           }
         }
 

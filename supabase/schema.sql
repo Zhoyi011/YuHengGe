@@ -1459,10 +1459,13 @@ BEGIN
     IF v_raw_url = '' THEN
       CONTINUE;
     END IF;
-    IF v_raw_url ~* '^(data:|blob:|javascript:)' THEN
-      RAISE EXCEPTION '证据图片必须上传至云端图床，不支持 Base64 或本地临时链接';
+    IF v_raw_url ~* '^(blob:|javascript:|vbscript:)' THEN
+      RAISE EXCEPTION '证据图片不支持本地临时链接或不安全协议，请重新上传截图';
     END IF;
-    IF NOT (v_raw_url ~* '^https?://') THEN
+    IF NOT (
+      v_raw_url ~* '^https?://'
+      OR v_raw_url ~* '^data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+$'
+    ) THEN
       RAISE EXCEPTION '证据图片地址格式无效，请重新上传截图';
     END IF;
     v_clean_urls := array_append(v_clean_urls, v_raw_url);

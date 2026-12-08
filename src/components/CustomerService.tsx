@@ -5,7 +5,7 @@ import { MessageSquare, Send, Loader2, ArrowLeft, Bot, HelpCircle, Headphones, C
 import { motion, AnimatePresence } from 'motion/react';
 import { askCustomerServiceAi, AiServiceError } from '../services/aiService';
 import { getCachedOwnerInfo } from '../utils/dataCache';
-import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/cloudinary';
+import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/imageUtils';
 
 interface CustomerServiceProps {
   user: AppUser | null;

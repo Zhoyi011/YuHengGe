@@ -6,6 +6,7 @@ import { GoogleGenAI, Type } from "@google/genai";
 import { applyApiCors, setApiCorsHeaders } from "./api/_cors";
 import { sanitizeChangelogBatches, summarizeChangelogWithFallback } from "./api/_changelogAi";
 import { generateContentWithModelDegradation } from "./api/_geminiFallback";
+import { ImageProxyError, proxyRemoteImageToDataUrl } from "./api/_imageProxy";
 
 dotenv.config();
 
@@ -449,6 +450,26 @@ app.post("/api/changelog/summarize", async (req, res) => {
     console.error("AI Changelog Summarize Error:", error);
     return res.status(502).json({
       error: error?.message || "AI 转换更新日志暂时不可用，已自动切换为原始更新记录。",
+    });
+  }
+});
+
+// SSRF-safe Remote Image Fetch Proxy (resolves third-party image CORS restrictions cleanly)
+app.post("/api/proxy-image", async (req, res) => {
+  try {
+    const url = typeof req.body?.url === "string" ? req.body.url.trim() : "";
+    if (!url) {
+      return res.status(400).json({ error: "缺少图片地址参数 url" });
+    }
+    const result = await proxyRemoteImageToDataUrl(url);
+    return res.status(200).json(result);
+  } catch (error: any) {
+    if (error instanceof ImageProxyError) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    console.error("Express Image Proxy Error:", error);
+    return res.status(502).json({
+      error: error?.message || "代理拉取远程图片失败，请稍后重试。",
     });
   }
 });

@@ -12,7 +12,7 @@ import { getDriveAccessToken, connectGoogleDrive, searchOrCreateFolder, backupPo
 import { motion, AnimatePresence } from 'motion/react';
 import ConfirmModal from './ConfirmModal';
 import { showAppToast } from '../utils/toast';
-import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/cloudinary';
+import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/imageUtils';
 import { useOverlayBackHandler } from '../utils/backNavigation';
 import {
   getCachedAuthorAllPosts,

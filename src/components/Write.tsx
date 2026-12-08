@@ -64,15 +64,14 @@ import ImageCropper from './ImageCropper';
 import MarkdownRenderer from './MarkdownRenderer';
 import { motion, AnimatePresence } from 'motion/react';
 import { TAG_CATEGORIES, AVAILABLE_TAGS } from '../utils/tagConstants';
-import { IMAGE_ACCEPT_TYPES, isSupportedImageFile } from '../utils/imageUtils';
 import {
-  containsDataImageUri,
+  convertImageInputToBase64,
   getDisplayImageUrl,
-  isDataImageUri,
+  IMAGE_ACCEPT_TYPES,
   isPersistedImageUrl,
+  isSupportedImageFile,
   sanitizePersistedImageUrl,
-  uploadImageToCloudinary,
-} from '../utils/cloudinary';
+} from '../utils/imageUtils';
 import { AiServiceError, polishSelectionAi, polishTitleAi } from '../services/aiService';
 import { safeLocalStorage } from '../utils/safeStorage';
 import { useOverlayBackHandler } from '../utils/backNavigation';
@@ -704,11 +703,6 @@ export default function Write({ user, draftId, onNavigate, onBack }: WriteProps)
       }
       const existingShortId = shortIdRef.current;
 
-      if (isDataImageUri(coverImage) || images.some(isDataImageUri) || containsDataImageUri(content)) {
-        setSaveStatus('error');
-        return false;
-      }
-
       const payload = {
         id: currentPostIdRef.current,
         title: title || '未命名草稿',
@@ -795,10 +789,6 @@ export default function Write({ user, draftId, onNavigate, onBack }: WriteProps)
     if (selectedTags.length < 3) {
       showToast(`请至少选择 3 个分类标签（当前已选 ${selectedTags.length} 个）`, 'error');
       setShowTagModal(true);
-      return;
-    }
-    if (isDataImageUri(coverImage) || images.some(isDataImageUri) || containsDataImageUri(content)) {
-      showToast('检测到未上传的本地 Base64 图片编码，请改用图片上传或外部链接后再发布。', 'error');
       return;
     }
 
@@ -924,7 +914,7 @@ export default function Write({ user, draftId, onNavigate, onBack }: WriteProps)
     }
   };
 
-  // Upload an image file to Cloudinary and insert Markdown at cursor
+  // Compress an image file to Base64 and insert Markdown at cursor
   const uploadAndInsertEditorImage = async (file: File, customAlt?: string) => {
     if (!isSupportedImageFile(file)) {
       showToast('不支持此图片格式，请选择 JPG / PNG / WebP / GIF / AVIF / BMP / SVG。', 'error');
@@ -932,18 +922,18 @@ export default function Write({ user, draftId, onNavigate, onBack }: WriteProps)
     }
     setIsUploadingEditorImage(true);
     try {
-      const uploaded = await uploadImageToCloudinary(file, {
+      const processed = await convertImageInputToBase64(file, {
         scene: 'post',
         filename: file.name,
-        maxDimension: 1800,
+        maxDimension: 1440,
       });
 
       const altText = (customAlt || file.name.replace(/\.[^/.]+$/, '') || '插图').trim();
-      insertTextAtCursor(`\n![${altText}](${uploaded.secureUrl})\n`);
-      setImages((prev) => (prev.includes(uploaded.secureUrl) ? prev : [...prev, uploaded.secureUrl]));
-      showToast('图片已上传至云端并插入正文', 'success');
+      insertTextAtCursor(`\n![${altText}](${processed.dataUrl})\n`);
+      setImages((prev) => (prev.includes(processed.dataUrl) ? prev : [...prev, processed.dataUrl]));
+      showToast('图片已压缩处理为 Base64 并插入正文', 'success');
     } catch (err: any) {
-      showToast(err?.message || '图片上传失败，请稍后重试。', 'error');
+      showToast(err?.message || '图片处理失败，请稍后重试。', 'error');
     } finally {
       setIsUploadingEditorImage(false);
     }
@@ -2076,7 +2066,7 @@ export default function Write({ user, draftId, onNavigate, onBack }: WriteProps)
                         onClick={() => {
                           const trimmed = quickImageUrl.trim();
                           if (!isPersistedImageUrl(trimmed)) {
-                            showToast('请输入有效的 http:// 或 https:// 图片地址（不支持 Base64 编码）', 'error');
+                            showToast('请输入有效的 http://、https:// 或 Base64 图片地址', 'error');
                             return;
                           }
                           insertTextAtCursor(`\n![${quickImageAlt.trim() || '插图'}](${trimmed})\n`);
@@ -2314,7 +2304,7 @@ export default function Write({ user, draftId, onNavigate, onBack }: WriteProps)
                           className="inline-flex items-center gap-1 px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[10px] font-bold cursor-pointer disabled:opacity-50"
                         >
                           <Crop className="h-3 w-3" />
-                          {isUploadingCroppedImage ? '上传中...' : '裁切封面'}
+                          {isUploadingCroppedImage ? '处理中...' : '裁切封面'}
                         </button>
                       )}
                       {coverImage && (
@@ -2952,19 +2942,19 @@ export default function Write({ user, draftId, onNavigate, onBack }: WriteProps)
               const target = croppingTarget;
               setCroppingTarget(null);
               setIsUploadingCroppedImage(true);
-              showToast('正在将裁切后的图片上传至云端...', 'info');
+              showToast('正在压缩处理裁切后的图片...', 'info');
 
               try {
-                const uploaded = await uploadImageToCloudinary(croppedBase64, {
+                const processed = await convertImageInputToBase64(croppedBase64, {
                   scene: target.mode === 'cover' ? 'cover' : 'post',
                   filename: `${target.mode}_${currentPostIdRef.current}_${Date.now()}`,
-                  maxDimension: 1600,
+                  maxDimension: target.mode === 'cover' ? 1200 : 1440,
                 });
-                const nextUrl = uploaded.secureUrl;
+                const nextUrl = processed.dataUrl;
 
                 if (target.mode === 'cover') {
                   setCoverImage(nextUrl);
-                  showToast('封面图片已裁切并上传同步', 'success');
+                  showToast('封面图片已裁切并保存为 Base64', 'success');
                 } else if (typeof target.index === 'number') {
                   const oldUrl = images[target.index];
                   setImages((prev) => prev.map((item, i) => (i === target.index ? nextUrl : item)));
@@ -2974,10 +2964,10 @@ export default function Write({ user, draftId, onNavigate, onBack }: WriteProps)
                   if (oldUrl && content.includes(oldUrl)) {
                     applyContentChange(content.split(oldUrl).join(nextUrl), true);
                   }
-                  showToast('配图裁切完成并已上传同步', 'success');
+                  showToast('配图裁切完成并已保存为 Base64', 'success');
                 }
               } catch (err: any) {
-                showToast(err?.message || '裁切图片上传失败，请稍后重试', 'error');
+                showToast(err?.message || '裁切图片处理失败，请稍后重试', 'error');
               } finally {
                 setIsUploadingCroppedImage(false);
               }

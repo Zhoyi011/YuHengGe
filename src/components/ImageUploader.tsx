@@ -3,15 +3,13 @@ import { Upload, Loader2, AlertCircle, Link2, Check } from 'lucide-react';
 import { AnimatePresence } from 'motion/react';
 import ImageCropper, { CropAspectPreset } from './ImageCropper';
 import {
+  convertImageInputToBase64,
   IMAGE_ACCEPT_TYPES,
+  ImageUploadScene,
+  isPersistedImageUrl,
   isSupportedImageFile,
   readFileAsDataUrl,
 } from '../utils/imageUtils';
-import {
-  CloudinaryUploadScene,
-  isPersistedImageUrl,
-  uploadImageToCloudinary,
-} from '../utils/cloudinary';
 
 interface ImageUploaderProps {
   onUploadSuccess: (url: string) => void;
@@ -23,7 +21,7 @@ interface ImageUploaderProps {
   cropShape?: 'rect' | 'circle';
   maxOutputDim?: number;
   allowUrlInput?: boolean;
-  scene?: CloudinaryUploadScene;
+  scene?: ImageUploadScene;
   folder?: string;
 }
 
@@ -38,7 +36,6 @@ export default function ImageUploader({
   maxOutputDim = 1200,
   allowUrlInput = false,
   scene = 'other',
-  folder,
 }: ImageUploaderProps) {
   const [activeUploads, setActiveUploads] = useState(0);
   const loading = activeUploads > 0;
@@ -85,24 +82,23 @@ export default function ImageUploader({
     }
 
     for (const file of validFiles) {
-      await uploadInput(file, file.name);
+      await processInput(file, file.name);
     }
   };
 
-  const uploadInput = async (input: File | string, filename?: string) => {
+  const processInput = async (input: File | string, filename?: string) => {
     setActiveUploads((prev) => prev + 1);
     setError(null);
 
     try {
-      const result = await uploadImageToCloudinary(input, {
+      const result = await convertImageInputToBase64(input, {
         scene,
-        folder,
         filename,
         maxDimension: maxOutputDim,
       });
-      onUploadSuccess(result.secureUrl);
+      onUploadSuccess(result.dataUrl);
     } catch (err: any) {
-      setError(err?.message || '图片上传失败，请稍后重试');
+      setError(err?.message || '图片压缩或编码失败，请稍后重试');
     } finally {
       setActiveUploads((prev) => Math.max(0, prev - 1));
     }
@@ -110,13 +106,13 @@ export default function ImageUploader({
 
   const handleCropComplete = async (croppedBase64: string) => {
     setCropSourceUrl(null);
-    await uploadInput(croppedBase64, `${scene}_${Date.now()}`);
+    await processInput(croppedBase64, `${scene}_${Date.now()}`);
   };
 
   const handleAddExternalUrl = () => {
     const trimmed = externalUrl.trim();
     if (!isPersistedImageUrl(trimmed)) {
-      setError('请输入有效的 http:// 或 https:// 图片链接（不支持粘贴 Base64 图片编码）');
+      setError('请输入有效的 http://、https:// 或 Base64 图片地址');
       return;
     }
     setError(null);
@@ -205,7 +201,7 @@ export default function ImageUploader({
         {loading ? (
           <div className="flex flex-col items-center space-y-2">
             <Loader2 className="h-7 w-7 text-indigo-600 animate-spin" />
-            <span className="text-xs text-gray-500 font-semibold">正在上传至云端图床...</span>
+            <span className="text-xs text-gray-500 font-semibold">正在压缩处理为 Base64 图片...</span>
           </div>
         ) : (
           <div className="text-center space-y-1.5">
@@ -214,7 +210,7 @@ export default function ImageUploader({
             </div>
             <p className="text-xs font-bold text-gray-700">点击选择或拖拽图片到这里</p>
             <p className="text-[11px] text-gray-400">
-              支持 PNG / JPG / WebP / GIF / AVIF / SVG，自动上传至云端并返回安全外链
+              支持 PNG / JPG / WebP / GIF / AVIF / SVG，自动压缩优化并保存为 Base64
             </p>
           </div>
         )}

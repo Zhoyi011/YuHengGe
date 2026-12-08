@@ -26,11 +26,11 @@ import {
   mapSeriesToRow,
 } from './supabase';
 import {
-  assertNoDataImageUri,
+  assertSafePersistedImageUri,
   assertSafeMarkdownImages,
   isPersistedImageUrl,
   sanitizePersistedImageUrl,
-} from '../utils/cloudinary';
+} from '../utils/imageUtils';
 
 export const mapNotificationRowFromRealtime = mapRowToNotification;
 import {
@@ -168,7 +168,7 @@ export async function getOwnerUser(): Promise<AppUser | null> {
 
 export async function updateUser(uid: string, patch: Partial<AppUser>): Promise<void> {
   if (patch.avatar !== undefined) {
-    assertNoDataImageUri(patch.avatar, '用户头像');
+    assertSafePersistedImageUri(patch.avatar, '用户头像');
   }
 
   const normalizedPatch: Partial<AppUser> = { ...patch };
@@ -440,9 +440,9 @@ export async function getPublishedPostsBySeries(seriesId: string, limitCount = 1
 }
 
 export async function upsertPost(post: Partial<Post> & { id: string }): Promise<void> {
-  assertNoDataImageUri(post.coverImage, '文章封面');
-  assertNoDataImageUri(post.images, '文章配图');
-  assertNoDataImageUri(post.authorAvatar, '作者头像');
+  assertSafePersistedImageUri(post.coverImage, '文章封面');
+  assertSafePersistedImageUri(post.images, '文章配图');
+  assertSafePersistedImageUri(post.authorAvatar, '作者头像');
   assertSafeMarkdownImages(post.content, '文章正文');
   const row = mapPostToRow(post);
   const { error } = await supabase.from('posts').upsert(row, { onConflict: 'id' });
@@ -450,9 +450,9 @@ export async function upsertPost(post: Partial<Post> & { id: string }): Promise<
 }
 
 export async function updatePost(postId: string, patch: Partial<Post>): Promise<void> {
-  assertNoDataImageUri(patch.coverImage, '文章封面');
-  assertNoDataImageUri(patch.images, '文章配图');
-  assertNoDataImageUri(patch.authorAvatar, '作者头像');
+  assertSafePersistedImageUri(patch.coverImage, '文章封面');
+  assertSafePersistedImageUri(patch.images, '文章配图');
+  assertSafePersistedImageUri(patch.authorAvatar, '作者头像');
   assertSafeMarkdownImages(patch.content, '文章正文');
   const row = mapPostToRow(patch);
   if (Object.keys(row).length === 0) return;
@@ -471,7 +471,7 @@ export async function updatePostsAuthorMeta(
   authorAvatar?: string
 ): Promise<void> {
   if (authorAvatar !== undefined) {
-    assertNoDataImageUri(authorAvatar, '作者头像');
+    assertSafePersistedImageUri(authorAvatar, '作者头像');
   }
   const patch: Record<string, unknown> = { author_name: authorName };
   if (authorAvatar !== undefined) {
@@ -540,7 +540,7 @@ export async function getSeriesByAuthor(authorId: string, limitCount = 30): Prom
 }
 
 export async function createSeries(series: Series): Promise<Series> {
-  assertNoDataImageUri(series.coverImage, '系列封面');
+  assertSafePersistedImageUri(series.coverImage, '系列封面');
   const row = mapSeriesToRow(series);
   const { data, error } = await supabase
     .from('series')
@@ -552,7 +552,7 @@ export async function createSeries(series: Series): Promise<Series> {
 }
 
 export async function updateSeries(seriesId: string, patch: Partial<Series>): Promise<void> {
-  assertNoDataImageUri(patch.coverImage, '系列封面');
+  assertSafePersistedImageUri(patch.coverImage, '系列封面');
   const row = mapSeriesToRow(patch);
   const { error } = await supabase.from('series').update(row).eq('id', seriesId);
   if (error) throw error;
@@ -1251,10 +1251,10 @@ export interface SubmitUserReportResult {
 export async function submitUserReport(
   params: SubmitUserReportParams
 ): Promise<SubmitUserReportResult> {
-  assertNoDataImageUri(params.evidenceUrls, '举报截图证据');
+  assertSafePersistedImageUri(params.evidenceUrls, '举报截图证据');
   const cleanUrls = (params.evidenceUrls || [])
     .map((u) => String(u || '').trim())
-    .filter((u) => u && isPersistedImageUrl(u) && /^https?:\/\//i.test(u));
+    .filter((u) => u && isPersistedImageUrl(u));
 
   if (params.reportCategory === 'secondary_ban_evasion') {
     if (!params.details.trim()) {
@@ -1282,10 +1282,11 @@ export async function submitUserReport(
       code === '42883' ||
       code === 'PGRST202' ||
       msg.toLowerCase().includes('could not find the function') ||
-      msg.toLowerCase().includes('does not exist')
+      msg.toLowerCase().includes('does not exist') ||
+      msg.includes('不支持 Base64')
     ) {
       throw new Error(
-        '数据库尚未更新用户举报与二次封禁联动函数，请先在 Supabase SQL Editor 运行最新的 supabase/schema.sql 脚本'
+        '数据库举报函数尚未更新以支持 Base64 截图证据，请在 Supabase SQL Editor 运行最新的 supabase/schema.sql 脚本'
       );
     }
     throw new Error(msg || '提交举报失败，请稍后重试');

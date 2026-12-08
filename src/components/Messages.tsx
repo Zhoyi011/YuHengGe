@@ -6,7 +6,7 @@ import { ArrowLeft, Loader2, Send, MessageSquare, BellOff } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { showAppToast } from '../utils/toast';
 import { getCachedUserProfilesByIds, getCachedUsersForMessaging } from '../utils/dataCache';
-import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/cloudinary';
+import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/imageUtils';
 import { useOverlayBackHandler } from '../utils/backNavigation';
 
 interface MessagesProps {

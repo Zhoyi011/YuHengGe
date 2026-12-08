@@ -2,10 +2,9 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
-  CloudUpload,
   Database,
   ExternalLink,
-  FolderOpen,
+  FileImage,
   Loader2,
   Play,
   RefreshCw,
@@ -15,7 +14,6 @@ import {
   TestTube2,
   Trash2,
 } from 'lucide-react';
-import { getCloudinaryConfig } from '../utils/cloudinary';
 import {
   MIGRATION_TABLE_TARGETS,
   MigrationLogEntry,
@@ -29,8 +27,6 @@ import {
 import { showAppToast } from '../utils/toast';
 
 export default function Base64MigrationPanel() {
-  const cloudinaryConfig = useMemo(() => getCloudinaryConfig(), []);
-
   const [selectedTables, setSelectedTables] = useState<MigrationTableName[]>(() =>
     MIGRATION_TABLE_TARGETS.map((t) => t.table)
   );
@@ -101,10 +97,10 @@ export default function Base64MigrationPanel() {
         totalPendingImages: result.totalPendingImages,
       }));
       if (result.totalPendingImages === 0) {
-        showAppToast('扫描完成，未发现需要迁移的 Base64 历史图片', 'success');
+        showAppToast('扫描完成，未发现需要迁回 Base64 的 Cloudinary 图片', 'success');
       } else {
         showAppToast(
-          `扫描完成：共发现 ${result.totalPendingRecords} 条记录（${result.totalPendingImages} 张 Base64 图片）待迁移`,
+          `扫描完成：共发现 ${result.totalPendingRecords} 条记录（${result.totalPendingImages} 张 Cloudinary 图片）待迁回 Base64`,
           'info'
         );
       }
@@ -133,7 +129,7 @@ export default function Base64MigrationPanel() {
     }
 
     if (currentScan.totalPendingImages === 0) {
-      showAppToast('当前所选表中没有待迁移的 data:image/ 图片', 'info');
+      showAppToast('当前所选表中没有待迁回 Base64 的 res.cloudinary.com 图片', 'info');
       return;
     }
 
@@ -180,7 +176,7 @@ export default function Base64MigrationPanel() {
         );
       } else {
         showAppToast(
-          `全量迁移完成：成功 ${finalProgress.succeededImages} 张，跳过 ${finalProgress.skippedImages} 张，失败 ${finalProgress.failedImages} 张`,
+          `全量迁回完成：成功 ${finalProgress.succeededImages} 张，跳过 ${finalProgress.skippedImages} 张，失败 ${finalProgress.failedImages} 张`,
           finalProgress.failedImages > 0 ? 'warning' : 'success'
         );
       }
@@ -234,27 +230,28 @@ export default function Base64MigrationPanel() {
 
   return (
     <div className="space-y-6 text-left">
-      {/* Header & Cloudinary Configuration Summary */}
+      {/* Header & Strategy Summary */}
       <div className="bg-white border border-gray-100 rounded-2xl shadow-sm p-5 sm:p-6 space-y-5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="space-y-1">
             <div className="flex items-center gap-2.5">
               <div className="p-2 rounded-xl bg-indigo-50 text-indigo-600">
-                <CloudUpload className="h-5 w-5" />
+                <FileImage className="h-5 w-5" />
               </div>
               <div>
                 <h3 className="font-display font-bold text-gray-900 text-base sm:text-lg">
-                  历史 Base64 图片迁移工具（一次性）
+                  Cloudinary 图片迁回 Base64 工具（逆向迁移）
                 </h3>
                 <p className="text-xs text-gray-500">
-                  分页扫描 Supabase 中以{' '}
+                  分页扫描 Supabase 中残存的{' '}
                   <code className="px-1.5 py-0.5 bg-gray-100 rounded text-gray-700 font-mono">
-                    data:image/
+                    res.cloudinary.com
                   </code>{' '}
-                  开头的历史图片，直传 Cloudinary 后回写{' '}
+                  图片外链，抓取并压缩为{' '}
                   <code className="px-1.5 py-0.5 bg-gray-100 rounded text-gray-700 font-mono">
-                    secure_url
-                  </code>
+                    data:image/...;base64
+                  </code>{' '}
+                  回写数据库
                 </p>
               </div>
             </div>
@@ -278,11 +275,11 @@ export default function Base64MigrationPanel() {
             <button
               type="button"
               onClick={() => void handleStartMigration('single')}
-              disabled={isScanning || isRunning || !cloudinaryConfig.isConfigured}
+              disabled={isScanning || isRunning}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-50 border border-amber-200 hover:bg-amber-100 text-amber-800 text-xs font-semibold transition-colors disabled:opacity-50 cursor-pointer"
             >
               <TestTube2 className="h-3.5 w-3.5" />
-              试跑单条迁移
+              试跑单条迁回
             </button>
 
             {isRunning ? (
@@ -298,54 +295,49 @@ export default function Base64MigrationPanel() {
               <button
                 type="button"
                 onClick={() => void handleStartMigration('all')}
-                disabled={isScanning || !cloudinaryConfig.isConfigured}
+                disabled={isScanning}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition-colors shadow-sm disabled:opacity-50 cursor-pointer"
               >
                 <Play className="h-3.5 w-3.5 fill-current" />
-                开始全量迁移
+                开始全量迁回 Base64
               </button>
             )}
           </div>
         </div>
 
-        {/* Config & Safety Grid */}
+        {/* Policy & Safety Grid */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-gray-100">
-          <div className="p-3.5 rounded-xl bg-gray-50 border border-gray-100 space-y-1">
-            <div className="text-[11px] font-bold text-gray-500 flex items-center gap-1.5">
-              <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
-              Cloudinary Unsigned 直传配置
-            </div>
-            <div className="text-xs text-gray-800 font-mono">
-              Cloud: <span className="font-semibold">{cloudinaryConfig.cloudName}</span>
-            </div>
-            <div className="text-xs text-gray-800 font-mono">
-              Preset: <span className="font-semibold">{cloudinaryConfig.uploadPreset}</span>
-            </div>
-          </div>
-
-          <div className="p-3.5 rounded-xl bg-gray-50 border border-gray-100 space-y-1">
-            <div className="text-[11px] font-bold text-gray-500 flex items-center gap-1.5">
-              <FolderOpen className="h-3.5 w-3.5 text-indigo-600" />
-              语义化 Folder 自动分类
-            </div>
-            <div className="text-[11px] text-gray-700 leading-relaxed">
-              头像 → <code className="font-mono text-indigo-700">yuhengge/avatars</code>
-              <br />
-              封面 → <code className="font-mono text-indigo-700">yuhengge/covers</code>
-              <br />
-              文章配图/正文 → <code className="font-mono text-indigo-700">yuhengge/posts</code>
-            </div>
-          </div>
-
-          <div className="p-3.5 rounded-xl bg-emerald-50/60 border border-emerald-100 space-y-1">
+          <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-100 space-y-1">
             <div className="text-[11px] font-bold text-emerald-800 flex items-center gap-1.5">
-              <Database className="h-3.5 w-3.5 text-emerald-600" />
-              安全回写与容错机制
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+              Cloudinary 上传已全面终止
             </div>
             <p className="text-[11px] text-emerald-800/90 leading-relaxed">
-              仅筛选 <code className="font-mono">data:image/</code> 数据；已是{' '}
-              <code className="font-mono">https://</code> 或默认头像的记录绝不触碰；遇损坏
-              Base64 自动记录原因并跳过继续。
+              所有新上传的头像、文章封面、正文插图与举报截图已统一取消图床上传，直接在客户端压缩并保存为 Base64。
+            </p>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-gray-50 border border-gray-100 space-y-1">
+            <div className="text-[11px] font-bold text-gray-500 flex items-center gap-1.5">
+              <FileImage className="h-3.5 w-3.5 text-indigo-600" />
+              按场景分级压缩体积控制
+            </div>
+            <div className="text-[11px] text-gray-700 leading-relaxed">
+              头像 → <code className="font-mono text-indigo-700">≤ 512px / 180KB</code>
+              <br />
+              封面 → <code className="font-mono text-indigo-700">≤ 1200px / 380KB</code>
+              <br />
+              正文配图/证据 → <code className="font-mono text-indigo-700">≤ 1440px / 420KB</code>
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-gray-50 border border-gray-100 space-y-1">
+            <div className="text-[11px] font-bold text-gray-700 flex items-center gap-1.5">
+              <Database className="h-3.5 w-3.5 text-indigo-600" />
+              安全回写与容错机制
+            </div>
+            <p className="text-[11px] text-gray-600 leading-relaxed">
+              仅筛选 <code className="font-mono">res.cloudinary.com</code> 链接；已是 Base64 或普通外链（如 Unsplash）绝不触碰；遇失效资源自动记录并跳过继续。
             </p>
           </div>
         </div>
@@ -354,7 +346,7 @@ export default function Base64MigrationPanel() {
       {/* Live Progress Counters */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="bg-white border border-gray-100 rounded-2xl p-4 shadow-2xs">
-          <div className="text-[11px] font-bold text-gray-400">待迁移图片总数</div>
+          <div className="text-[11px] font-bold text-gray-400">待迁回图片总数</div>
           <div className="mt-1.5 text-2xl font-bold font-display text-gray-900">
             {scanResult ? scanResult.totalPendingImages : progress.totalPendingImages}
           </div>
@@ -366,7 +358,7 @@ export default function Base64MigrationPanel() {
         </div>
 
         <div className="bg-white border border-gray-100 rounded-2xl p-4 shadow-2xs">
-          <div className="text-[11px] font-bold text-emerald-600">成功迁移并回写</div>
+          <div className="text-[11px] font-bold text-emerald-600">成功转换并回写</div>
           <div className="mt-1.5 text-2xl font-bold font-display text-emerald-700">
             {progress.succeededImages}
           </div>
@@ -376,7 +368,7 @@ export default function Base64MigrationPanel() {
         </div>
 
         <div className="bg-white border border-gray-100 rounded-2xl p-4 shadow-2xs">
-          <div className="text-[11px] font-bold text-amber-600">损坏或格式跳过</div>
+          <div className="text-[11px] font-bold text-amber-600">失效或格式跳过</div>
           <div className="mt-1.5 text-2xl font-bold font-display text-amber-700">
             {progress.skippedImages}
           </div>
@@ -384,7 +376,7 @@ export default function Base64MigrationPanel() {
         </div>
 
         <div className="bg-white border border-gray-100 rounded-2xl p-4 shadow-2xs">
-          <div className="text-[11px] font-bold text-rose-600">上传或回写失败</div>
+          <div className="text-[11px] font-bold text-rose-600">抓取或回写失败</div>
           <div className="mt-1.5 text-2xl font-bold font-display text-rose-700">
             {progress.failedImages}
           </div>
@@ -406,7 +398,7 @@ export default function Base64MigrationPanel() {
               )}
               <span>
                 {isRunning
-                  ? `正在串行迁移（${progress.mode === 'single' ? '单条试跑' : '全量执行'}）：${progress.currentTable || '-'} / ${progress.currentRecordLabel || '-'}`
+                  ? `正在串行迁回 Base64（${progress.mode === 'single' ? '单条试跑' : '全量执行'}）：${progress.currentTable || '-'} / ${progress.currentRecordLabel || '-'}`
                   : progress.phase === 'stopped'
                     ? '迁移已停止'
                     : '迁移批次执行结束'}
@@ -438,10 +430,10 @@ export default function Base64MigrationPanel() {
         <div className="p-4 sm:p-5 border-b border-gray-100 flex items-center justify-between gap-3">
           <div>
             <h4 className="font-display font-semibold text-gray-900 text-sm">
-              扫描范围与各表待迁移统计
+              扫描范围与各表待迁回统计
             </h4>
             <p className="text-xs text-gray-400 mt-0.5">
-              可勾选指定表进行试跑或全量迁移；支持分页游标读取，避免单次拉取过大 Base64 负载。
+              可勾选指定表进行试跑或全量迁回；采用游标分页读取并按场景压缩 Base64 体积。
             </p>
           </div>
           <button
@@ -459,8 +451,8 @@ export default function Base64MigrationPanel() {
             <thead>
               <tr className="bg-gray-50/75 border-b border-gray-100 text-gray-500 font-bold">
                 <th className="py-3 px-4 w-10">选定</th>
-                <th className="py-3 px-4">数据表与语义说明</th>
-                <th className="py-3 px-4">目标 Cloudinary Folder</th>
+                <th className="py-3 px-4">数据表与字段说明</th>
+                <th className="py-3 px-4">Base64 压缩规格</th>
                 <th className="py-3 px-4 text-right">待迁移记录</th>
                 <th className="py-3 px-4 text-right">待迁移图片</th>
                 <th className="py-3 px-4">扫描状态</th>
@@ -494,7 +486,7 @@ export default function Base64MigrationPanel() {
                       </div>
                     </td>
                     <td className="py-3 px-4 font-mono text-[11px] text-indigo-700">
-                      {target.folderHint}
+                      {target.specHint}
                     </td>
                     <td className="py-3 px-4 text-right font-mono font-semibold text-gray-800">
                       {summary ? summary.pendingRecords : '-'}
@@ -517,10 +509,10 @@ export default function Base64MigrationPanel() {
                         summary.warning ? (
                           <span className="text-rose-600 font-medium">{summary.warning}</span>
                         ) : summary.pendingImages === 0 ? (
-                          <span className="text-emerald-600 font-medium">已全部为安全链接</span>
+                          <span className="text-emerald-600 font-medium">已无 Cloudinary 外链</span>
                         ) : (
                           <span className="text-amber-700 font-medium">
-                            待迁移 {summary.pendingImages} 项
+                            待迁回 {summary.pendingImages} 项
                           </span>
                         )
                       ) : (
@@ -540,10 +532,10 @@ export default function Base64MigrationPanel() {
         <div className="p-4 sm:p-5 border-b border-gray-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h4 className="font-display font-semibold text-gray-900 text-sm">
-              迁移明细日志（{logs.length} 条）
+              迁回明细日志（{logs.length} 条）
             </h4>
             <p className="text-xs text-gray-400 mt-0.5">
-              实时记录每条图片的上传 Folder、回写链接或跳过/失败原因。
+              实时记录每条 Cloudinary 图片的原链接、压缩后 Base64 体积与回写结果。
             </p>
           </div>
           <div className="inline-flex bg-gray-100 p-1 rounded-xl text-xs gap-1 self-start">
@@ -581,7 +573,7 @@ export default function Base64MigrationPanel() {
           {filteredLogs.length === 0 ? (
             <div className="py-12 text-center text-xs text-gray-400">
               {logs.length === 0
-                ? '暂无迁移执行日志，可先点击「扫描待迁移记录」或「试跑单条迁移」。'
+                ? '暂无迁移执行日志，可先点击「扫描待迁移记录」或「试跑单条迁回」。'
                 : '当前筛选分类下暂无日志记录。'}
             </div>
           ) : (
@@ -615,23 +607,29 @@ export default function Base64MigrationPanel() {
                       [{entry.recordLabel}] (ID: {entry.recordId})
                     </span>
                     <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 font-mono text-[11px]">
-                      {entry.folder}
+                      {entry.scene}
                     </span>
                     {entry.reusedFromCache && (
-                      <span className="text-[11px] text-gray-400">复用同批次上传链接</span>
+                      <span className="text-[11px] text-gray-400">复用同批次转换结果</span>
                     )}
                   </div>
 
-                  {entry.secureUrl && (
+                  {entry.sourceUrl && (
                     <a
-                      href={entry.secureUrl}
+                      href={entry.sourceUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 text-[11px] text-indigo-600 hover:underline font-mono break-all"
+                      className="inline-flex items-center gap-1 text-[11px] text-gray-500 hover:text-indigo-600 hover:underline font-mono break-all"
                     >
-                      {entry.secureUrl}
+                      原链接：{entry.sourceUrl}
                       <ExternalLink className="h-3 w-3 shrink-0" />
                     </a>
+                  )}
+
+                  {entry.convertedPreview && (
+                    <div className="text-[11px] text-emerald-700 font-mono break-all">
+                      已回写：{entry.convertedPreview}
+                    </div>
                   )}
 
                   {entry.reason && (
@@ -654,7 +652,7 @@ export default function Base64MigrationPanel() {
         <div className="space-y-1">
           <div className="font-semibold text-gray-800">迁移完成后一键移除说明</div>
           <p className="leading-relaxed">
-            确认待迁移图片总数清零后，只需删除{' '}
+            确认待迁回图片总数清零后，只需删除{' '}
             <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-gray-200">
               src/utils/base64Migration.ts
             </code>{' '}

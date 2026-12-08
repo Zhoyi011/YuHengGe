@@ -9,7 +9,7 @@ import Base64MigrationPanel from './Base64MigrationPanel';
 import { Sparkles } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { showAppToast } from '../utils/toast';
-import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/cloudinary';
+import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/imageUtils';
 import { isBootstrapOwnerEmail } from '../lib/supabase';
 import { getAuthorTagMeta } from '../utils/ageCompliance';
 import {
@@ -2230,7 +2230,7 @@ export default function Admin({ user, onNavigate, onSelectPost, onSelectAuthor, 
               <div>
                 <h3 className="font-display font-semibold text-gray-900">举报审核与二次封禁审计中心</h3>
                 <p className="text-xs text-gray-400 mt-1">
-                  集中核查博文举报、用户主页举报与二次举报（防封禁开小号）自动联动封禁日志，支持审阅 Cloudinary 截图证据并处置。
+                  集中核查博文举报、用户主页举报与二次举报（防封禁开小号）自动联动封禁日志，支持审阅举报截图证据并处置。
                 </p>
               </div>
 

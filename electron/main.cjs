@@ -78,6 +78,11 @@ function isAuthPopupUrl(urlString) {
       urlString === 'about:blank' ||
       host === 'accounts.google.com' ||
       host.endsWith('.google.com') ||
+      host.endsWith('.googleusercontent.com') ||
+      host === 'github.com' ||
+      host.endsWith('.github.com') ||
+      host === 'discord.com' ||
+      host.endsWith('.discord.com') ||
       host.endsWith('.supabase.co') ||
       host === 'yuhengge.vercel.app' ||
       host === 'localhost' ||
@@ -222,6 +227,12 @@ function createWindow(startUrl) {
       childWindow.webContents.setUserAgent(cleanUa);
     }
   });
+
+  const cleanMainUa = mainWindow.webContents
+    .getUserAgent()
+    .replace(/Electron\/\S+\s*/gi, '')
+    .replace(/yuhengge-reading\/\S+\s*/gi, '');
+  mainWindow.webContents.setUserAgent(cleanMainUa);
 
   mainWindow.loadURL(startUrl);
 

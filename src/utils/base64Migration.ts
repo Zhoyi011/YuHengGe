@@ -1,10 +1,9 @@
 import { supabase } from '../lib/supabase';
 import {
-  dataUrlToFile,
-  getCloudinaryConfig,
+  fetchRemoteImageAsBase64,
+  ImageUploadScene,
   isDataImageUri,
-  uploadImageToCloudinary,
-} from './cloudinary';
+} from './imageUtils';
 
 export type MigrationTableName =
   | 'users'
@@ -19,12 +18,13 @@ export type MigrationTableName =
   | 'bookmarks'
   | 'history'
   | 'messages'
-  | 'follows';
+  | 'follows'
+  | 'reports';
 
 export interface TableMigrationTarget {
   table: MigrationTableName;
   label: string;
-  folderHint: string;
+  specHint: string;
   columns: string[];
 }
 
@@ -32,87 +32,93 @@ export const MIGRATION_TABLE_TARGETS: TableMigrationTarget[] = [
   {
     table: 'users',
     label: '用户头像 (users.avatar)',
-    folderHint: 'yuhengge/avatars',
+    specHint: '头像 · ≤512px / 180KB',
     columns: ['avatar'],
   },
   {
     table: 'posts',
     label: '文章封面 / 作者头像 / 配图与正文内嵌图 (posts)',
-    folderHint: 'yuhengge/covers · yuhengge/avatars · yuhengge/posts',
+    specHint: '封面 ≤1200px · 正文配图 ≤1440px',
     columns: ['cover_image', 'author_avatar', 'images', 'content'],
   },
   {
     table: 'series',
     label: '连载专题封面 (series.cover_image)',
-    folderHint: 'yuhengge/covers',
+    specHint: '封面 · ≤1200px / 380KB',
     columns: ['cover_image'],
   },
   {
     table: 'comments',
     label: '评论区头像 (comments.avatar)',
-    folderHint: 'yuhengge/avatars',
+    specHint: '头像 · ≤512px / 180KB',
     columns: ['avatar'],
   },
   {
     table: 'short_reviews',
     label: '短评头像 (short_reviews.avatar)',
-    folderHint: 'yuhengge/avatars',
+    specHint: '头像 · ≤512px / 180KB',
     columns: ['avatar'],
   },
   {
     table: 'questions',
     label: '读者提问头像 (questions.avatar)',
-    folderHint: 'yuhengge/avatars',
+    specHint: '头像 · ≤512px / 180KB',
     columns: ['avatar'],
   },
   {
     table: 'story_bounties',
     label: '求文悬赏头像 (story_bounties)',
-    folderHint: 'yuhengge/avatars',
+    specHint: '头像 · ≤512px / 180KB',
     columns: ['avatar', 'claims'],
   },
   {
     table: 'booklists',
     label: '书单创建者头像 (booklists.user_avatar)',
-    folderHint: 'yuhengge/avatars',
+    specHint: '头像 · ≤512px / 180KB',
     columns: ['user_avatar'],
   },
   {
     table: 'notifications',
     label: '通知发送者头像 (notifications.sender_avatar)',
-    folderHint: 'yuhengge/avatars',
+    specHint: '头像 · ≤512px / 180KB',
     columns: ['sender_avatar'],
   },
   {
     table: 'bookmarks',
     label: '书签封面缓存 (bookmarks)',
-    folderHint: 'yuhengge/covers',
+    specHint: '封面 · ≤1200px / 380KB',
     columns: ['cover_image', 'post_cover'],
   },
   {
     table: 'history',
     label: '阅读历史封面缓存 (history.cover_image)',
-    folderHint: 'yuhengge/covers',
+    specHint: '封面 · ≤1200px / 380KB',
     columns: ['cover_image'],
   },
   {
     table: 'messages',
     label: '私信收发头像 (messages)',
-    folderHint: 'yuhengge/avatars',
+    specHint: '头像 · ≤512px / 180KB',
     columns: ['sender_avatar', 'recipient_avatar'],
   },
   {
     table: 'follows',
     label: '关注关系头像快照 (follows)',
-    folderHint: 'yuhengge/avatars',
+    specHint: '头像 · ≤512px / 180KB',
     columns: ['follower_avatar', 'following_avatar'],
+  },
+  {
+    table: 'reports',
+    label: '举报记录头像与截图证据 (reports)',
+    specHint: '证据 · ≤1440px / 420KB',
+    columns: ['target_user_avatar', 'evidence_urls'],
   },
 ];
 
 export interface TableScanSummary {
   table: MigrationTableName;
   label: string;
-  folderHint: string;
+  specHint: string;
   pendingRecords: number;
   pendingImages: number;
   scannedRows: number;
@@ -135,10 +141,11 @@ export interface MigrationLogEntry {
   column: string;
   recordId: string;
   recordLabel: string;
-  folder: string;
+  scene: ImageUploadScene;
   status: MigrationLogStatus;
-  secureUrl?: string;
-  originalPreview?: string;
+  sourceUrl?: string;
+  convertedPreview?: string;
+  convertedBytes?: number;
   reason?: string;
   reusedFromCache?: boolean;
 }
@@ -159,17 +166,24 @@ export interface MigrationRunProgress {
 interface PendingFieldItem {
   key: string;
   column: string;
-  folder: string;
-  dataUrl: string;
+  scene: ImageUploadScene;
+  sourceUrl: string;
+  arrayField?: 'images' | 'evidence_urls';
   arrayIndex?: number;
   claimIndex?: number;
   inlineStart?: number;
   inlineEnd?: number;
 }
 
-const INLINE_DATA_IMAGE_REGEX = /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi;
+const CLOUDINARY_HOST_REGEX = /^https?:\/\/res\.cloudinary\.com\//i;
+const INLINE_CLOUDINARY_URL_REGEX = /https?:\/\/res\.cloudinary\.com\/[^\s)"'\]<>`]+/gi;
 
-function buildFieldFolder(table: MigrationTableName, column: string): string {
+function isCloudinaryUrl(value?: string | null): boolean {
+  const trimmed = (value || '').trim();
+  return CLOUDINARY_HOST_REGEX.test(trimmed);
+}
+
+function resolveFieldScene(table: MigrationTableName, column: string): ImageUploadScene {
   if (
     column === 'avatar' ||
     column === 'author_avatar' ||
@@ -178,17 +192,21 @@ function buildFieldFolder(table: MigrationTableName, column: string): string {
     column === 'recipient_avatar' ||
     column === 'follower_avatar' ||
     column === 'following_avatar' ||
+    column === 'target_user_avatar' ||
     column === 'claims'
   ) {
-    return 'yuhengge/avatars';
+    return 'avatar';
   }
   if (column === 'cover_image' || column === 'post_cover') {
-    return 'yuhengge/covers';
+    return 'cover';
+  }
+  if (column === 'evidence_urls') {
+    return 'report';
   }
   if (table === 'posts' && (column === 'images' || column === 'content')) {
-    return 'yuhengge/posts';
+    return 'post';
   }
-  return 'yuhengge/general';
+  return 'general';
 }
 
 function getRecordLabel(table: MigrationTableName, row: Record<string, any>): string {
@@ -197,9 +215,7 @@ function getRecordLabel(table: MigrationTableName, row: Record<string, any>): st
     case 'users':
       return String(row.username || row.email || id);
     case 'posts':
-      return String(row.title || id);
     case 'series':
-      return String(row.title || id);
     case 'booklists':
       return String(row.title || id);
     case 'story_bounties':
@@ -207,6 +223,8 @@ function getRecordLabel(table: MigrationTableName, row: Record<string, any>): st
     case 'bookmarks':
     case 'history':
       return String(row.post_title || id);
+    case 'reports':
+      return String(row.target_username || row.post_title || row.reason || id);
     default:
       return String(row.username || row.sender_name || row.follower_name || id);
   }
@@ -240,31 +258,33 @@ function getRowSelectColumns(table: MigrationTableName): string {
       return 'id, sender_name, sender_avatar, recipient_avatar';
     case 'follows':
       return 'id, follower_name, follower_avatar, following_avatar';
+    case 'reports':
+      return 'id, target_username, post_title, reason, target_user_avatar, evidence_urls';
   }
 }
 
-function buildPostgrestDataImageOrFilter(table: MigrationTableName): string | null {
+function buildPostgrestCloudinaryOrFilter(table: MigrationTableName): string | null {
   switch (table) {
     case 'users':
-      return 'avatar.ilike.%data:image/%';
+      return 'avatar.ilike.%res.cloudinary.com%';
     case 'series':
     case 'history':
-      return 'cover_image.ilike.%data:image/%';
+      return 'cover_image.ilike.%res.cloudinary.com%';
     case 'comments':
     case 'short_reviews':
     case 'questions':
-      return 'avatar.ilike.%data:image/%';
+      return 'avatar.ilike.%res.cloudinary.com%';
     case 'booklists':
-      return 'user_avatar.ilike.%data:image/%';
+      return 'user_avatar.ilike.%res.cloudinary.com%';
     case 'notifications':
-      return 'sender_avatar.ilike.%data:image/%';
+      return 'sender_avatar.ilike.%res.cloudinary.com%';
     case 'bookmarks':
-      return 'cover_image.ilike.%data:image/%,post_cover.ilike.%data:image/%';
+      return 'cover_image.ilike.%res.cloudinary.com%,post_cover.ilike.%res.cloudinary.com%';
     case 'messages':
-      return 'sender_avatar.ilike.%data:image/%,recipient_avatar.ilike.%data:image/%';
+      return 'sender_avatar.ilike.%res.cloudinary.com%,recipient_avatar.ilike.%res.cloudinary.com%';
     case 'follows':
-      return 'follower_avatar.ilike.%data:image/%,following_avatar.ilike.%data:image/%';
-    // posts (text[] images) & story_bounties (jsonb claims) are scanned via keyset pagination directly
+      return 'follower_avatar.ilike.%res.cloudinary.com%,following_avatar.ilike.%res.cloudinary.com%';
+    // posts (text[] images + content), story_bounties (jsonb claims), reports (text[] evidence_urls) scan via keyset pagination directly
     default:
       return null;
   }
@@ -281,14 +301,15 @@ function extractPendingItemsFromRow(
   for (const col of target.columns) {
     const val = row[col];
 
-    if (col === 'images' && Array.isArray(val)) {
+    if ((col === 'images' || col === 'evidence_urls') && Array.isArray(val)) {
       val.forEach((entry, idx) => {
-        if (typeof entry === 'string' && isDataImageUri(entry)) {
+        if (typeof entry === 'string' && isCloudinaryUrl(entry)) {
           items.push({
             key: `${col}[${idx}]`,
             column: col,
-            folder: buildFieldFolder(table, col),
-            dataUrl: entry.trim(),
+            scene: resolveFieldScene(table, col),
+            sourceUrl: entry.trim(),
+            arrayField: col,
             arrayIndex: idx,
           });
         }
@@ -298,13 +319,14 @@ function extractPendingItemsFromRow(
 
     if (col === 'claims' && Array.isArray(val)) {
       val.forEach((claim, idx) => {
-        const claimAvatar = claim && typeof claim === 'object' ? (claim as Record<string, any>).avatar : undefined;
-        if (typeof claimAvatar === 'string' && isDataImageUri(claimAvatar)) {
+        const claimAvatar =
+          claim && typeof claim === 'object' ? (claim as Record<string, any>).avatar : undefined;
+        if (typeof claimAvatar === 'string' && isCloudinaryUrl(claimAvatar)) {
           items.push({
             key: `claims[${idx}].avatar`,
             column: 'claims',
-            folder: buildFieldFolder(table, 'claims'),
-            dataUrl: claimAvatar.trim(),
+            scene: resolveFieldScene(table, 'claims'),
+            sourceUrl: claimAvatar.trim(),
             claimIndex: idx,
           });
         }
@@ -312,16 +334,16 @@ function extractPendingItemsFromRow(
       continue;
     }
 
-    if (col === 'content' && typeof val === 'string' && val.includes('data:image/')) {
-      const regex = new RegExp(INLINE_DATA_IMAGE_REGEX.source, 'gi');
+    if (col === 'content' && typeof val === 'string' && val.includes('res.cloudinary.com')) {
+      const regex = new RegExp(INLINE_CLOUDINARY_URL_REGEX.source, 'gi');
       let match: RegExpExecArray | null;
       let matchIndex = 0;
       while ((match = regex.exec(val)) !== null) {
         items.push({
           key: `content#${matchIndex}`,
           column: 'content',
-          folder: buildFieldFolder(table, 'content'),
-          dataUrl: match[0],
+          scene: resolveFieldScene(table, 'content'),
+          sourceUrl: match[0],
           inlineStart: match.index,
           inlineEnd: match.index + match[0].length,
         });
@@ -330,12 +352,12 @@ function extractPendingItemsFromRow(
       continue;
     }
 
-    if (typeof val === 'string' && isDataImageUri(val)) {
+    if (typeof val === 'string' && isCloudinaryUrl(val)) {
       items.push({
         key: col,
         column: col,
-        folder: buildFieldFolder(table, col),
-        dataUrl: val.trim(),
+        scene: resolveFieldScene(table, col),
+        sourceUrl: val.trim(),
       });
     }
   }
@@ -346,15 +368,13 @@ function extractPendingItemsFromRow(
 function classifyErrorStatus(message: string): 'skipped' | 'failed' {
   const lower = message.toLowerCase();
   if (
-    lower.includes('base64') ||
-    lower.includes('atob') ||
+    lower.includes('http 404') ||
+    lower.includes('http 410') ||
     lower.includes('格式无效') ||
     lower.includes('内容为空') ||
-    lower.includes('字节长度为 0') ||
+    lower.includes('不支持') ||
     lower.includes('已跳过') ||
-    lower.includes('invalid image') ||
-    lower.includes('unsupported image') ||
-    lower.includes('corrupt') ||
+    lower.includes('empty_image') ||
     lower.includes('decode')
   ) {
     return 'skipped';
@@ -377,7 +397,7 @@ async function fetchTableKeysetPage(
   pageSize: number
 ): Promise<Record<string, any>[]> {
   const selectCols = getRowSelectColumns(table);
-  const orFilter = buildPostgrestDataImageOrFilter(table);
+  const orFilter = buildPostgrestCloudinaryOrFilter(table);
 
   let currentLimit = pageSize;
   while (currentLimit >= 1) {
@@ -470,7 +490,7 @@ export async function scanPendingBase64Records(options?: {
     const summary: TableScanSummary = {
       table: target.table,
       label: target.label,
-      folderHint: target.folderHint,
+      specHint: target.specHint,
       pendingRecords,
       pendingImages,
       scannedRows,
@@ -503,11 +523,6 @@ export async function runBase64Migration(
   progress: MigrationRunProgress;
   logs: MigrationLogEntry[];
 }> {
-  const { cloudName, uploadPreset } = getCloudinaryConfig();
-  if (!cloudName || !uploadPreset) {
-    throw new Error('Cloudinary 配置缺失（需 Cloud Name 与 Unsigned Upload Preset）');
-  }
-
   const selectedTables =
     options.tables && options.tables.length > 0
       ? MIGRATION_TABLE_TARGETS.filter((t) => options.tables!.includes(t.table))
@@ -525,8 +540,8 @@ export async function runBase64Migration(
   };
 
   const logs: MigrationLogEntry[] = [];
-  // Reuse identical Base64 uploads within the same folder during this run
-  const uploadedCache = new Map<string, string>();
+  // Reuse identical converted Base64 payloads within the same scene budget during this run
+  const convertedCache = new Map<string, { dataUrl: string; bytes: number }>();
   let singleRunCompletedRecord = false;
 
   const emitProgress = () => {
@@ -574,60 +589,72 @@ export async function runBase64Migration(
 
           const rowPatch: Record<string, any> = {};
           const nextImages = Array.isArray(row.images) ? [...row.images] : null;
+          const nextEvidenceUrls = Array.isArray(row.evidence_urls) ? [...row.evidence_urls] : null;
           const nextClaims = Array.isArray(row.claims)
             ? row.claims.map((c: any) => (c && typeof c === 'object' ? { ...c } : c))
             : null;
-          const inlineReplacements: { start: number; end: number; url: string }[] = [];
+          const inlineReplacements: { start: number; end: number; dataUrl: string }[] = [];
           const pendingRowLogs: MigrationLogEntry[] = [];
           let rowHasSuccess = false;
 
           for (const item of items) {
             if (options.signal?.aborted) break;
 
-            const cacheKey = `${item.folder}::${item.dataUrl}`;
-            const previewSlice = `${item.dataUrl.slice(0, 48)}... (${Math.round(item.dataUrl.length / 1024)} KB)`;
+            const cacheKey = `${item.scene}::${item.sourceUrl}`;
 
             try {
-              let secureUrl = uploadedCache.get(cacheKey);
+              let converted = convertedCache.get(cacheKey);
               let reusedFromCache = false;
 
-              if (secureUrl) {
+              if (converted) {
                 reusedFromCache = true;
               } else {
-                const safeSlug = rowId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 32) || 'item';
+                const safeSlug = rowId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 28) || 'item';
                 const safeCol = item.key.replace(/[^A-Za-z0-9_-]/g, '_');
-                const file = dataUrlToFile(item.dataUrl, `mig_${target.table}_${safeSlug}_${safeCol}`);
-
-                const uploadRes = await uploadImageToCloudinary(file, {
-                  folder: item.folder,
-                  filename: `mig_${safeSlug}_${safeCol}`,
+                const res = await fetchRemoteImageAsBase64(item.sourceUrl, {
+                  scene: item.scene,
+                  filename: `b64_${target.table}_${safeSlug}_${safeCol}`,
                 });
-                secureUrl = uploadRes.secureUrl;
-                uploadedCache.set(cacheKey, secureUrl);
+                converted = { dataUrl: res.dataUrl, bytes: res.bytes };
+                convertedCache.set(cacheKey, converted);
               }
 
-              // Double guard: only write valid https:// URLs
-              if (!secureUrl || !/^https:\/\//i.test(secureUrl) || isDataImageUri(secureUrl)) {
-                throw new Error('上传结果非有效 HTTPS secure_url，已阻止回写');
+              // Double guard: only write valid Base64 Data URIs without res.cloudinary.com
+              if (
+                !converted.dataUrl ||
+                !isDataImageUri(converted.dataUrl) ||
+                converted.dataUrl.includes('res.cloudinary.com')
+              ) {
+                throw new Error('转换结果非有效 Base64 Data URI，已阻止回写');
               }
 
-              if (item.arrayIndex !== undefined && nextImages) {
-                nextImages[item.arrayIndex] = secureUrl;
+              if (item.arrayField === 'images' && item.arrayIndex !== undefined && nextImages) {
+                nextImages[item.arrayIndex] = converted.dataUrl;
                 rowPatch.images = nextImages;
+              } else if (
+                item.arrayField === 'evidence_urls' &&
+                item.arrayIndex !== undefined &&
+                nextEvidenceUrls
+              ) {
+                nextEvidenceUrls[item.arrayIndex] = converted.dataUrl;
+                rowPatch.evidence_urls = nextEvidenceUrls;
               } else if (item.claimIndex !== undefined && nextClaims) {
                 if (nextClaims[item.claimIndex] && typeof nextClaims[item.claimIndex] === 'object') {
-                  nextClaims[item.claimIndex].avatar = secureUrl;
+                  nextClaims[item.claimIndex].avatar = converted.dataUrl;
                   rowPatch.claims = nextClaims;
                 }
               } else if (item.inlineStart !== undefined && item.inlineEnd !== undefined) {
                 inlineReplacements.push({
                   start: item.inlineStart,
                   end: item.inlineEnd,
-                  url: secureUrl,
+                  dataUrl: converted.dataUrl,
                 });
               } else {
-                rowPatch[item.column] = secureUrl;
+                rowPatch[item.column] = converted.dataUrl;
               }
+
+              const kb = Math.max(1, Math.round(converted.bytes / 1024));
+              const mimePrefix = converted.dataUrl.slice(0, 38);
 
               rowHasSuccess = true;
               pendingRowLogs.push({
@@ -637,10 +664,11 @@ export async function runBase64Migration(
                 column: item.key,
                 recordId: rowId,
                 recordLabel,
-                folder: item.folder,
+                scene: item.scene,
                 status: 'success',
-                secureUrl,
-                originalPreview: previewSlice,
+                sourceUrl: item.sourceUrl,
+                convertedPreview: `${mimePrefix}... (${kb} KB)`,
+                convertedBytes: converted.bytes,
                 reusedFromCache,
               });
             } catch (err) {
@@ -661,9 +689,9 @@ export async function runBase64Migration(
                 column: item.key,
                 recordId: rowId,
                 recordLabel,
-                folder: item.folder,
+                scene: item.scene,
                 status: errStatus,
-                originalPreview: previewSlice,
+                sourceUrl: item.sourceUrl,
                 reason,
               });
               emitProgress();
@@ -676,7 +704,7 @@ export async function runBase64Migration(
             let nextContent = row.content;
             for (const rep of sorted) {
               nextContent =
-                nextContent.slice(0, rep.start) + rep.url + nextContent.slice(rep.end);
+                nextContent.slice(0, rep.start) + rep.dataUrl + nextContent.slice(rep.end);
             }
             rowPatch.content = nextContent;
           }
@@ -716,7 +744,7 @@ export async function runBase64Migration(
                 pushLog({
                   ...logEntry,
                   status: 'failed',
-                  reason: `图床上传成功，但数据库回写失败：${dbReason}`,
+                  reason: `Base64 转换成功，但数据库回写失败：${dbReason}`,
                 });
               }
               emitProgress();
@@ -726,9 +754,6 @@ export async function runBase64Migration(
               }
             }
           } else if (options.mode === 'single' && items.length > 0) {
-            // Single test run encountered a record where all fields were corrupted/skipped;
-            // keep going only if user wants? Actually stopping or continuing to find 1 valid item is helpful,
-            // wait: stopping after 1 attempted record avoids runaway retries if first record was broken.
             singleRunCompletedRecord = true;
           }
         }
@@ -748,7 +773,7 @@ export async function runBase64Migration(
         column: '*',
         recordId: '-',
         recordLabel: target.label,
-        folder: target.folderHint,
+        scene: 'general',
         status: 'failed',
         reason: `扫描或分页读取表 ${target.table} 失败：${reason}`,
       });

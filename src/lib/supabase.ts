@@ -122,68 +122,160 @@ export function isSupabaseTransientOrRateLimitError(err: unknown): boolean {
   );
 }
 
+export interface ResolvedAuthEnvironment {
+  kind: 'capacitor-native' | 'desktop-app' | 'web-browser';
+  redirectTo: string;
+  isNativeDeepLink: boolean;
+  protocol: string;
+  origin: string;
+}
+
+const DEFAULT_PRODUCTION_ORIGIN = 'https://yuhengge.vercel.app/';
+
 export function getWebOAuthRedirectUrl(): string {
   if (typeof window === 'undefined') {
-    return 'https://yuhengge.vercel.app';
+    return DEFAULT_PRODUCTION_ORIGIN;
   }
-  return window.location.origin;
+
+  const protocol = window.location?.protocol || '';
+  const origin = window.location?.origin || '';
+  if ((protocol !== 'http:' && protocol !== 'https:') || !origin || origin === 'null') {
+    return DEFAULT_PRODUCTION_ORIGIN;
+  }
+
+  try {
+    const currentUrl = new URL(window.location.href.split('#')[0]);
+    for (const key of ['code', 'state', 'error', 'error_code', 'error_description']) {
+      currentUrl.searchParams.delete(key);
+    }
+    const pathname = currentUrl.pathname || '/';
+    const search = currentUrl.search || '';
+    const trailingSlashPath = pathname.endsWith('/') ? pathname : `${pathname}/`;
+    if (search) {
+      return `${origin}${trailingSlashPath}${search}`;
+    }
+    return `${origin}${trailingSlashPath}`;
+  } catch {
+    const rawPath = window.location?.pathname || '/';
+    const trailingSlashPath = rawPath.endsWith('/') ? rawPath : `${rawPath}/`;
+    return `${origin}${trailingSlashPath}`;
+  }
+}
+
+export function resolveAuthEnvironment(): ResolvedAuthEnvironment {
+  if (typeof window === 'undefined') {
+    return {
+      kind: 'web-browser',
+      redirectTo: DEFAULT_PRODUCTION_ORIGIN,
+      isNativeDeepLink: false,
+      protocol: 'https:',
+      origin: DEFAULT_PRODUCTION_ORIGIN,
+    };
+  }
+
+  let isCapacitorNative = false;
+  try {
+    isCapacitorNative = Capacitor.isNativePlatform();
+  } catch {
+    isCapacitorNative = false;
+  }
+
+  const protocol = window.location?.protocol || '';
+  const rawOrigin = window.location?.origin || '';
+  const hasValidHttpOrigin =
+    (protocol === 'http:' || protocol === 'https:') &&
+    Boolean(rawOrigin) &&
+    rawOrigin !== 'null';
+
+  const winAny = window as unknown as {
+    __TAURI__?: unknown;
+    __TAURI_INTERNALS__?: unknown;
+  };
+  const isTauriApp = Boolean(winAny.__TAURI__ || winAny.__TAURI_INTERNALS__);
+
+  let isDesktopApp = false;
+  try {
+    isDesktopApp = detectPlatformEnvironment().isDesktopApp || isTauriApp;
+  } catch {
+    isDesktopApp = isTauriApp;
+  }
+
+  // Capacitor APK 及自定义协议桌面容器（如 Tauri）保留自定义深层链接协议
+  if (isCapacitorNative || (isDesktopApp && !hasValidHttpOrigin)) {
+    return {
+      kind: isCapacitorNative ? 'capacitor-native' : 'desktop-app',
+      redirectTo: NATIVE_OAUTH_REDIRECT_URL,
+      isNativeDeepLink: true,
+      protocol,
+      origin: hasValidHttpOrigin ? rawOrigin : NATIVE_OAUTH_REDIRECT_URL,
+    };
+  }
+
+  // 网页端（AI Studio 预览 *.run.app / 本地 localhost / 正式线上 vercel.app）传递当前完整页面路径（不含 #hash）
+  const dynamicRedirectTo = getWebOAuthRedirectUrl();
+
+  return {
+    kind: isDesktopApp ? 'desktop-app' : 'web-browser',
+    redirectTo: dynamicRedirectTo,
+    isNativeDeepLink: false,
+    protocol,
+    origin: rawOrigin,
+  };
+}
+
+export function getOAuthRedirectUrl(): string {
+  return resolveAuthEnvironment().redirectTo;
 }
 
 export function getEmailAuthRedirectUrl(): string {
-  try {
-    if (Capacitor.isNativePlatform()) {
-      return NATIVE_OAUTH_REDIRECT_URL;
-    }
-  } catch {
-    // ignore non-native runtime
-  }
-  return getWebOAuthRedirectUrl();
-}
-
-function shouldUsePopupForWebOAuth(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    const env = detectPlatformEnvironment();
-    if (env.isDesktopApp) return true;
-    return window.self !== window.top;
-  } catch {
-    return true;
-  }
+  return resolveAuthEnvironment().redirectTo;
 }
 
 export async function exchangeOAuthCallbackUrl(callbackUrl: string): Promise<Session | null> {
-  try {
-    const parsed = new URL(callbackUrl);
-    const code = parsed.searchParams.get('code');
-    if (code) {
-      const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+  const parsed = new URL(callbackUrl);
+
+  const oauthError =
+    parsed.searchParams.get('error_description') ||
+    parsed.searchParams.get('error');
+  if (oauthError) {
+    throw new Error(decodeURIComponent(oauthError));
+  }
+
+  const code = parsed.searchParams.get('code');
+  if (code) {
+    const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+    if (!error && data.session) {
+      return data.session;
+    }
+    // `detectSessionInUrl: true` may have already consumed the single-use PKCE code milliseconds earlier
+    const { data: existing } = await supabase.auth.getSession();
+    if (existing.session) {
+      return existing.session;
+    }
+    if (error) {
+      throw error;
+    }
+  }
+
+  if (parsed.hash && parsed.hash.length > 1) {
+    const hashParams = new URLSearchParams(parsed.hash.slice(1));
+    const hashError =
+      hashParams.get('error_description') || hashParams.get('error');
+    if (hashError) {
+      throw new Error(decodeURIComponent(hashError));
+    }
+    const access_token = hashParams.get('access_token');
+    const refresh_token = hashParams.get('refresh_token');
+    if (access_token && refresh_token) {
+      const { data, error } = await supabase.auth.setSession({
+        access_token,
+        refresh_token,
+      });
       if (error) throw error;
       return data.session;
     }
-
-    if (parsed.hash && parsed.hash.length > 1) {
-      const hashParams = new URLSearchParams(parsed.hash.slice(1));
-      const access_token = hashParams.get('access_token');
-      const refresh_token = hashParams.get('refresh_token');
-      if (access_token && refresh_token) {
-        const { data, error } = await supabase.auth.setSession({
-          access_token,
-          refresh_token,
-        });
-        if (error) throw error;
-        return data.session;
-      }
-    }
-
-    const oauthError =
-      parsed.searchParams.get('error_description') ||
-      parsed.searchParams.get('error');
-    if (oauthError) {
-      throw new Error(decodeURIComponent(oauthError));
-    }
-  } catch (err) {
-    throw err;
   }
+
   return null;
 }
 
@@ -204,7 +296,7 @@ export function getOAuthProviderLabel(provider: OAuthProviderId | string): strin
   }
 }
 
-function getOAuthQueryParams(provider: OAuthProviderId): Record<string, string> | undefined {
+export function getOAuthQueryParams(provider: OAuthProviderId): Record<string, string> | undefined {
   if (provider === 'google') {
     return {
       prompt: 'select_account',
@@ -214,279 +306,68 @@ function getOAuthQueryParams(provider: OAuthProviderId): Record<string, string> 
   return undefined;
 }
 
-async function runOAuthPopupFlow(
-  authorizeUrl: string,
-  providerLabel: string,
-  flowMode: 'signin' | 'link'
-): Promise<Session | null> {
-  const width = 540;
-  const height = 680;
-  const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
-  const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
-  const popup = window.open(
-    authorizeUrl,
-    'supabase_oauth_popup',
-    `width=${width},height=${height},left=${left},top=${top},menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes`
-  );
-
-  if (!popup) {
-    if (window.self === window.top) {
-      window.location.assign(authorizeUrl);
-      return null;
-    }
-    throw new Error('浏览器拦截了授权弹窗，请允许本网站弹出窗口后重试。');
-  }
-
-  return await new Promise<Session | null>((resolve, reject) => {
-    let settled = false;
-    let finishing = false;
-    let pollTimer: number | null = null;
-    let timeoutTimer: number | null = null;
-    let channel: BroadcastChannel | null = null;
-
-    const cleanup = () => {
-      if (pollTimer !== null) window.clearInterval(pollTimer);
-      if (timeoutTimer !== null) window.clearTimeout(timeoutTimer);
-      window.removeEventListener('message', onWindowMessage);
-      window.removeEventListener('storage', onStorageChange);
-      if (channel) {
-        try {
-          channel.close();
-        } catch {
-          // ignore
-        }
-      }
-    };
-
-    const finishWithCallback = async (options?: {
-      callbackUrl?: string;
-      exchangedInPopup?: boolean;
-    }) => {
-      if (settled || finishing) return;
-      finishing = true;
-
-      try {
-        let exchangedSession: Session | null = null;
-
-        if (!options?.exchangedInPopup && options?.callbackUrl) {
-          exchangedSession = await exchangeOAuthCallbackUrl(options.callbackUrl).catch(() => null);
-        }
-
-        if (flowMode === 'link' && !exchangedSession) {
-          await supabase.auth.refreshSession().catch(() => {});
-        }
-
-        const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
-        if (sessionErr) {
-          settled = true;
-          cleanup();
-          reject(sessionErr);
-          return;
-        }
-
-        settled = true;
-        cleanup();
-        try {
-          if (!popup.closed) popup.close();
-        } catch {
-          // ignore
-        }
-        resolve(exchangedSession || sessionData.session || null);
-      } catch (err) {
-        settled = true;
-        cleanup();
-        try {
-          if (!popup.closed) popup.close();
-        } catch {
-          // ignore
-        }
-        reject(err);
-      }
-    };
-
-    const failWithError = (message: string) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      try {
-        if (!popup.closed) popup.close();
-      } catch {
-        // ignore
-      }
-      reject(new Error(message));
-    };
-
-    const onWindowMessage = (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
-      if (event.data && event.data.type === 'supabase-oauth-complete') {
-        if (event.data.error) {
-          failWithError(String(event.data.error));
-          return;
-        }
-        void finishWithCallback({
-          callbackUrl:
-            typeof event.data.callbackUrl === 'string' ? event.data.callbackUrl : undefined,
-          exchangedInPopup: Boolean(event.data.exchanged),
-        });
-      }
-    };
-
-    const onStorageChange = (event: StorageEvent) => {
-      if (event.key && event.key.includes('auth-token') && event.newValue) {
-        void finishWithCallback({ exchangedInPopup: true });
-      }
-    };
-
-    window.addEventListener('message', onWindowMessage);
-    window.addEventListener('storage', onStorageChange);
-
-    if (typeof BroadcastChannel !== 'undefined') {
-      try {
-        channel = new BroadcastChannel('yuhengge-oauth');
-        channel.onmessage = (event) => {
-          if (event.data && event.data.type === 'supabase-oauth-complete') {
-            if (event.data.error) {
-              failWithError(String(event.data.error));
-              return;
-            }
-            void finishWithCallback({
-              callbackUrl:
-                typeof event.data.callbackUrl === 'string' ? event.data.callbackUrl : undefined,
-              exchangedInPopup: Boolean(event.data.exchanged),
-            });
-          }
-        };
-      } catch {
-        channel = null;
-      }
-    }
-
-    let sameOriginCallbackSeenAt: number | null = null;
-    let fallbackExchanged = false;
-
-    pollTimer = window.setInterval(async () => {
-      if (settled || finishing) return;
-      try {
-        const href = popup.location?.href;
-        if (href && href.startsWith(window.location.origin)) {
-          if (href.includes('error_description=') || href.includes('error=')) {
-            const parsedErr = new URL(href);
-            const msg =
-              parsedErr.searchParams.get('error_description') ||
-              parsedErr.searchParams.get('error') ||
-              `${providerLabel} 授权失败。`;
-            failWithError(decodeURIComponent(msg));
-            return;
-          }
-
-          if (href.includes('code=') || href.includes('access_token=')) {
-            if (flowMode === 'signin') {
-              const { data: existingSession } = await supabase.auth.getSession();
-              if (existingSession.session) {
-                await finishWithCallback({ exchangedInPopup: true });
-                return;
-              }
-            }
-            if (sameOriginCallbackSeenAt === null) {
-              sameOriginCallbackSeenAt = Date.now();
-            } else if (!fallbackExchanged && Date.now() - sameOriginCallbackSeenAt > 1200) {
-              fallbackExchanged = true;
-              await finishWithCallback({ callbackUrl: href, exchangedInPopup: false });
-              return;
-            }
-          }
-        }
-      } catch {
-        // Cross-origin while user is on provider / Supabase auth screens
-      }
-
-      if (popup.closed && !finishing && !settled) {
-        if (flowMode === 'link') {
-          await supabase.auth.refreshSession().catch(() => {});
-          settled = true;
-          cleanup();
-          const { data: sessionData } = await supabase.auth.getSession();
-          resolve(sessionData.session || null);
-          return;
-        }
-
-        const { data: sessionData } = await supabase.auth.getSession();
-        if (sessionData.session) {
-          await finishWithCallback({ exchangedInPopup: true });
-        } else {
-          failWithError(`您已取消 ${providerLabel} 登录。`);
-        }
-      }
-    }, 320);
-
-    timeoutTimer = window.setTimeout(() => {
-      failWithError(`${providerLabel} 授权超时，请重试。`);
-    }, 180000);
-  });
-}
-
 export async function signInWithOAuthProvider(
   provider: OAuthProviderId
 ): Promise<Session | null> {
   const providerLabel = getOAuthProviderLabel(provider);
   const queryParams = getOAuthQueryParams(provider);
+  const authEnv = resolveAuthEnvironment();
+  const redirectUrl = authEnv.redirectTo;
 
-  let isNative = false;
+  console.log('当前使用的 redirectTo:', redirectUrl);
+  console.info('[欲衡阁 Auth] 发起 OAuth 登录 (Redirect 模式):', {
+    provider,
+    environment: authEnv.kind,
+    redirectTo: redirectUrl,
+    isNativeDeepLink: authEnv.isNativeDeepLink,
+  });
+
   try {
-    isNative = Capacitor.isNativePlatform();
-  } catch {
-    isNative = false;
-  }
-
-  if (isNative) {
-    const { data, error } = await supabase.auth.signInWithOAuth({
-      provider,
-      options: {
-        redirectTo: NATIVE_OAUTH_REDIRECT_URL,
-        skipBrowserRedirect: true,
-        ...(queryParams ? { queryParams } : {}),
-      },
-    });
-    if (error) throw error;
-    if (!data?.url) {
-      throw new Error(`未能生成 ${providerLabel} 登录授权链接，请稍后重试。`);
+    // 1) 原生深层链接容器（Capacitor APK / 自定义协议桌面端）：生成授权链接后交由系统浏览器打开，再经深层链接回调应用
+    if (authEnv.isNativeDeepLink) {
+      const { data, error } = await supabase.auth.signInWithOAuth({
+        provider,
+        options: {
+          redirectTo: redirectUrl,
+          skipBrowserRedirect: true,
+          ...(queryParams ? { queryParams } : {}),
+        },
+      });
+      if (error) {
+        console.error('OAuth 登录错误详情:', error);
+        throw error;
+      }
+      if (!data?.url) {
+        throw new Error(`未能生成 ${providerLabel} 登录授权链接，请稍后重试。`);
+      }
+      await Browser.open({
+        url: data.url,
+        presentationStyle: 'popover',
+      });
+      return null;
     }
-    await Browser.open({
-      url: data.url,
-      presentationStyle: 'popover',
-    });
-    return null;
-  }
 
-  const redirectTo = getWebOAuthRedirectUrl();
-  const usePopup = shouldUsePopupForWebOAuth();
-
-  if (!usePopup) {
+    // 2) Web 端（Vercel 正式服 / AI Studio 预览环境 *.run.app / localhost / Electron 本地服务）：
+    // 统一采用当前页直接跳转模式（skipBrowserRedirect: false），规避弹窗隔离与沙箱拦截问题
     const { error } = await supabase.auth.signInWithOAuth({
       provider,
       options: {
-        redirectTo,
+        redirectTo: redirectUrl,
+        skipBrowserRedirect: false,
         ...(queryParams ? { queryParams } : {}),
       },
     });
-    if (error) throw error;
+
+    if (error) {
+      console.error('OAuth 登录错误详情:', error);
+      throw error;
+    }
+
     return null;
+  } catch (err) {
+    console.error('OAuth 登录错误详情:', err);
+    throw err;
   }
-
-  const { data, error } = await supabase.auth.signInWithOAuth({
-    provider,
-    options: {
-      redirectTo,
-      skipBrowserRedirect: true,
-      ...(queryParams ? { queryParams } : {}),
-    },
-  });
-  if (error) throw error;
-  if (!data?.url) {
-    throw new Error(`未能获取 ${providerLabel} OAuth 授权地址。`);
-  }
-
-  return await runOAuthPopupFlow(data.url, providerLabel, 'signin');
 }
 
 export async function signInWithGoogleOAuth(): Promise<Session | null> {
@@ -498,68 +379,60 @@ export async function linkOAuthIdentity(
 ): Promise<Session | null> {
   const providerLabel = getOAuthProviderLabel(provider);
   const queryParams = getOAuthQueryParams(provider);
+  const authEnv = resolveAuthEnvironment();
+  const redirectUrl = authEnv.redirectTo;
 
-  let isNative = false;
+  console.log('当前使用的 redirectTo (身份绑定):', redirectUrl);
+
   try {
-    isNative = Capacitor.isNativePlatform();
-  } catch {
-    isNative = false;
-  }
-
-  if (isNative) {
-    const { data, error } = await supabase.auth.linkIdentity({
-      provider,
-      options: {
-        redirectTo: NATIVE_OAUTH_REDIRECT_URL,
-        skipBrowserRedirect: true,
-        ...(queryParams ? { queryParams } : {}),
-      },
-    });
-    if (error) throw error;
-    if (!data?.url) {
-      throw new Error(`未能生成 ${providerLabel} 账号绑定链接，请稍后重试。`);
+    if (authEnv.isNativeDeepLink) {
+      const { data, error } = await supabase.auth.linkIdentity({
+        provider,
+        options: {
+          redirectTo: redirectUrl,
+          skipBrowserRedirect: true,
+          ...(queryParams ? { queryParams } : {}),
+        },
+      });
+      if (error) {
+        console.error('OAuth 登录错误详情 (身份绑定):', error);
+        throw error;
+      }
+      if (!data?.url) {
+        throw new Error(`未能生成 ${providerLabel} 账号绑定链接，请稍后重试。`);
+      }
+      await Browser.open({
+        url: data.url,
+        presentationStyle: 'popover',
+      });
+      return null;
     }
-    await Browser.open({
-      url: data.url,
-      presentationStyle: 'popover',
-    });
-    return null;
-  }
 
-  const redirectTo = getWebOAuthRedirectUrl();
-  const usePopup = shouldUsePopupForWebOAuth();
-
-  if (!usePopup) {
     try {
       window.sessionStorage.setItem('yuhengge_post_oauth_settings_section', 'security');
     } catch {
       // ignore storage errors
     }
+
     const { error } = await supabase.auth.linkIdentity({
       provider,
       options: {
-        redirectTo,
+        redirectTo: redirectUrl,
+        skipBrowserRedirect: false,
         ...(queryParams ? { queryParams } : {}),
       },
     });
-    if (error) throw error;
+
+    if (error) {
+      console.error('OAuth 登录错误详情 (身份绑定):', error);
+      throw error;
+    }
+
     return null;
+  } catch (err) {
+    console.error('OAuth 登录错误详情 (身份绑定):', err);
+    throw err;
   }
-
-  const { data, error } = await supabase.auth.linkIdentity({
-    provider,
-    options: {
-      redirectTo,
-      skipBrowserRedirect: true,
-      ...(queryParams ? { queryParams } : {}),
-    },
-  });
-  if (error) throw error;
-  if (!data?.url) {
-    throw new Error(`未能获取 ${providerLabel} 身份绑定地址。`);
-  }
-
-  return await runOAuthPopupFlow(data.url, providerLabel, 'link');
 }
 
 export async function claimOrCreateUserProfile(): Promise<AppUser> {

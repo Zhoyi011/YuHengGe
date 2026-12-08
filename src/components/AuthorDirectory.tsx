@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { AppUser } from '../types';
 import { Search, Sparkles, Clock, ChevronRight } from 'lucide-react';
 import { getCachedAuthorsDirectory } from '../utils/dataCache';
-import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/cloudinary';
+import { DEFAULT_AVATAR_FALLBACK_URL, getDisplayImageUrl } from '../utils/imageUtils';
 import {
   getAuthorTagMeta,
   isR18AuthorTag,

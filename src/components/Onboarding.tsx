@@ -19,8 +19,7 @@ import { mongoClient } from '../lib/mongoClient';
 import {
   DEFAULT_AVATAR_FALLBACK_URL,
   getDisplayImageUrl,
-  isDataImageUri,
-} from '../utils/cloudinary';
+} from '../utils/imageUtils';
 import { calculateAgeFromBirthday, isMinorFromBirthday } from '../utils/ageCompliance';
 
 interface OnboardingProps {
@@ -79,10 +78,6 @@ export default function Onboarding({ user, onComplete }: OnboardingProps) {
     }
     if (!avatar || !hasUploadedAvatar) {
       setError("请通过下方的上传器裁剪并上传您的个性化头像（必须）");
-      return;
-    }
-    if (isDataImageUri(avatar)) {
-      setError("头像链接必须为有效的云端图片地址，不支持保存 Base64 编码，请重新上传头像");
       return;
     }
 

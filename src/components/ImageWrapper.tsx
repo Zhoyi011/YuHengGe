@@ -2,10 +2,6 @@ import React, { useState, useEffect, useRef } from 'react';
 import { ImageIcon, Loader2, X, ZoomIn, RotateCw, Eye, EyeOff } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { normalizeImageUrl } from '../utils/imageUtils';
-import {
-  getCloudinaryPlaceholderUrl,
-  optimizeCloudinaryImageUrl,
-} from '../utils/cloudinary';
 import { useR18Privacy } from '../utils/r18Privacy';
 import { useOverlayBackHandler } from '../utils/backNavigation';
 
@@ -106,9 +102,6 @@ export function getOptimizedImageUrl(
   options: { width?: number; height?: number; quality?: number | 'auto'; crop?: 'fill' | 'scale' | 'fit' | 'thumb' }
 ): string {
   if (!src) return '';
-  if (src.includes('res.cloudinary.com')) {
-    return optimizeCloudinaryImageUrl(src, options);
-  }
   if (src.includes('images.unsplash.com')) {
     return optimizeUnsplashUrl(src, options);
   }
@@ -120,9 +113,6 @@ export function getOptimizedImageUrl(
  */
 export function getLQIPUrl(src: string): string {
   if (!src) return '';
-  if (src.includes('res.cloudinary.com')) {
-    return getCloudinaryPlaceholderUrl(src);
-  }
   if (src.includes('images.unsplash.com')) {
     return getUnsplashLQIPUrl(src);
   }
